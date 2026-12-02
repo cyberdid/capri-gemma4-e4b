@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Generated datasets, training outputs, checkpoints & model weights
+data/
+eval_runs/
+deploy/
+outputs/
+checkpoints/
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# Secrets & local credentials
+.env
+.env.*
+*sa-key*.json
+*credentials*.json
+token.json
+*.pem
+*.key
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

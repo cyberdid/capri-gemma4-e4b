@@ -1,0 +1,695 @@
+"""Dataset mixing, deduplication, validation, leakage-guarding, and grouped splitting for SFT.
+
+Combines Capri synthetic trajectories (``capri_sft.jsonl``) with optional open-corpus
+trajectories (``open_sft.jsonl``) into leakage-free ``train.jsonl``, ``val.jsonl``,
+and ``mix_report.json`` artifacts.
+
+CLI usage::
+
+    python -m capri_ft.dataset_mixer \\
+        --capri data/capri_sft.jsonl \\
+        --open data/open_sft.jsonl \\
+        --out-dir data/mixed \\
+        --max-open-ratio 0.5 \\
+        --val-ratio 0.05 \\
+        --max-tokens 6144 \\
+        --seed 42
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import re
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, normalize_text, tokenize_words
+from capri_ft.validate import DEFAULT_MAX_TOKENS, validate_sft_example
+
+_EXPLICIT_GROUP_KEYS: tuple[str, ...] = (
+    "scenario_group",
+    "template_hash",
+    "template_group",
+    "group_id",
+    "group",
+)
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_ABS_PATH_RE = re.compile(r"(?<!\w)/(?:[^\s'\",;:)\]}]+)")
+_NUMBER_RE = re.compile(r"\b\d+(?:[.,:/-]\d+)*\b")
+_QUOTED_RE = re.compile(r"(['\"`])[^'\"`\n]{1,64}\1")
+
+
+@dataclass(frozen=True)
+class _PreparedRecord:
+    origin: str  # "capri" or "open"
+    record_id: str
+    category: str
+    group_key: str
+    user_hash: str
+    token_count: int | None
+    record: dict[str, Any]
+
+
+def _extract_user_turns(record: dict[str, Any]) -> list[str]:
+    messages = record.get("messages")
+    if not isinstance(messages, list):
+        return []
+    turns: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+            turns.append(msg["content"])
+    return turns
+
+
+def compute_user_turn_hash(record: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 hash over normalized user turns for deduplication."""
+    turns = _extract_user_turns(record)
+    normalized = [
+        " ".join(normalize_text(turn).casefold().split())
+        for turn in turns
+        if turn.strip()
+    ]
+    payload = "\n<|user_turn|>\n".join(normalized)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def extract_category(record: dict[str, Any], *, origin: str) -> str:
+    """Resolve a record's category label for stratification and reporting."""
+    raw = record.get("category")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    meta = record.get("metadata")
+    if isinstance(meta, dict):
+        meta_cat = meta.get("category")
+        if isinstance(meta_cat, str) and meta_cat.strip():
+            return meta_cat.strip()
+    source = record.get("source")
+    if isinstance(source, str) and source.strip():
+        return source.strip()
+    return f"{origin}_uncategorized"
+
+
+def compute_group_key(record: dict[str, Any], *, origin: str) -> str:
+    """Compute a leak-resistant grouping key so near-duplicate templates stay in one split.
+
+    Precedence:
+    1. Explicit group/template hash metadata (``scenario_group``, ``template_hash``,
+       ``template_group``, ``group_id``, ``group``) at top-level or inside ``metadata``.
+    2. Fallback template signature combining ``origin``, ``category``, and a de-parameterized
+       normalized prefix of the first user turn (stripping UUIDs, absolute paths, numbers,
+       and short quoted literals).
+    """
+    for key in _EXPLICIT_GROUP_KEYS:
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return f"explicit:{val.strip()}"
+
+    meta = record.get("metadata")
+    if isinstance(meta, dict):
+        for key in _EXPLICIT_GROUP_KEYS:
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                return f"explicit:{val.strip()}"
+
+    category = extract_category(record, origin=origin)
+    user_turns = _extract_user_turns(record)
+    first_user = user_turns[0] if user_turns else ""
+    deparam = normalize_text(first_user)
+    deparam = _UUID_RE.sub(" <uuid> ", deparam)
+    deparam = _ABS_PATH_RE.sub(" <path> ", deparam)
+    deparam = _QUOTED_RE.sub(" <str> ", deparam)
+    deparam = _NUMBER_RE.sub(" <num> ", deparam)
+    tokens = tokenize_words(deparam)
+    prefix = " ".join(tokens[:6]) if tokens else "empty"
+    sig = f"{origin}|{category}|{prefix}"
+    digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
+    return f"{origin}:{category}:{digest}"
+
+
+def _classify_validation_error(errors: Sequence[str]) -> str:
+    """Bucket the primary validation error into a concise rejection reason."""
+    joined = " | ".join(errors).casefold()
+    if "max_tokens" in joined or "exceeds" in joined:
+        return "validation_max_tokens"
+    if "channel" in joined or "thinking" in joined or "think" in joined:
+        return "validation_channel_residue"
+    if "raw text tool call" in joined:
+        return "validation_raw_tool_call"
+    if "privilege escalation" in joined:
+        return "validation_privilege_escalation"
+    if "pending" in joined:
+        return "validation_pending_tool_calls"
+    if "orphan" in joined or "unmatched" in joined:
+        return "validation_orphan_tool_response"
+    if "evidence" in joined:
+        return "validation_evidence"
+    if "template rendering failed" in joined:
+        return "validation_template_render"
+    if "tool" in joined:
+        return "validation_tool_schema"
+    return "validation_schema"
+
+
+def _percentile(sorted_vals: Sequence[int], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = rank - lo
+    return round(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]), 2)
+
+
+def _token_distribution(token_counts: Sequence[int]) -> dict[str, Any]:
+    if not token_counts:
+        return {
+            "count": 0,
+            "min": None,
+            "p50": None,
+            "p90": None,
+            "p95": None,
+            "p99": None,
+            "max": None,
+            "mean": None,
+        }
+    ordered = sorted(token_counts)
+    return {
+        "count": len(ordered),
+        "min": ordered[0],
+        "p50": _percentile(ordered, 50),
+        "p90": _percentile(ordered, 90),
+        "p95": _percentile(ordered, 95),
+        "p99": _percentile(ordered, 99),
+        "max": ordered[-1],
+        "mean": round(sum(ordered) / len(ordered), 2),
+    }
+
+
+def _stratified_downsample(
+    items: list[_PreparedRecord],
+    limit: int,
+    rng: random.Random,
+) -> list[_PreparedRecord]:
+    """Deterministically downsample records while preserving category proportions."""
+    if limit <= 0 or not items:
+        return []
+    if len(items) <= limit:
+        return list(items)
+
+    by_cat: dict[str, list[_PreparedRecord]] = defaultdict(list)
+    for item in items:
+        by_cat[item.category].append(item)
+
+    total = len(items)
+    quotas: dict[str, int] = {}
+    remainders: list[tuple[float, str]] = []
+    allocated = 0
+
+    for cat in sorted(by_cat):
+        exact = len(by_cat[cat]) * limit / total
+        base = math.floor(exact)
+        quotas[cat] = base
+        allocated += base
+        remainders.append((exact - base, cat))
+
+    # Distribute remaining slots by largest fractional remainder (ties broken by category name).
+    remainders.sort(key=lambda pair: (-pair[0], pair[1]))
+    for _, cat in remainders:
+        if allocated >= limit:
+            break
+        if quotas[cat] < len(by_cat[cat]):
+            quotas[cat] += 1
+            allocated += 1
+
+    kept: list[_PreparedRecord] = []
+    for cat in sorted(by_cat):
+        bucket = list(by_cat[cat])
+        rng.shuffle(bucket)
+        kept.extend(bucket[: quotas[cat]])
+    return kept
+
+
+def _stratified_grouped_split(
+    items: list[_PreparedRecord],
+    *,
+    val_ratio: float,
+    rng: random.Random,
+) -> tuple[list[_PreparedRecord], list[_PreparedRecord], int, int]:
+    """Split records into (train, val) keeping all records sharing a group_key together.
+
+    Returns ``(train_items, val_items, train_group_count, val_group_count)``.
+    """
+    if not items:
+        return [], [], 0, 0
+
+    # Group globally by group_key first so train_groups and val_groups are strictly disjoint.
+    groups_by_key: dict[str, list[_PreparedRecord]] = defaultdict(list)
+    for item in items:
+        groups_by_key[item.group_key].append(item)
+
+    if val_ratio <= 0.0:
+        train_all = list(items)
+        rng.shuffle(train_all)
+        return train_all, [], len(groups_by_key), 0
+
+    # Assign each group to its majority (origin, category) stratum.
+    stratum_groups: dict[str, list[tuple[str, list[_PreparedRecord]]]] = defaultdict(list)
+    for gkey in sorted(groups_by_key):
+        members = groups_by_key[gkey]
+        stratum_counts = Counter(f"{m.origin}:{m.category}" for m in members)
+        majority_stratum = sorted(stratum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        stratum_groups[majority_stratum].append((gkey, members))
+
+    train_groups: list[tuple[str, list[_PreparedRecord]]] = []
+    val_groups: list[tuple[str, list[_PreparedRecord]]] = []
+
+    for stratum in sorted(stratum_groups):
+        grp_list = list(stratum_groups[stratum])
+        rng.shuffle(grp_list)
+        if len(grp_list) < 2:
+            train_groups.extend(grp_list)
+            continue
+
+        stratum_total = sum(len(members) for _, members in grp_list)
+        target_val = int(stratum_total * val_ratio + 0.5)
+        if target_val <= 0:
+            train_groups.extend(grp_list)
+            continue
+
+        val_count = 0
+        remaining_train = len(grp_list)
+        for gkey, members in grp_list:
+            if val_count < target_val and remaining_train > 1:
+                val_groups.append((gkey, members))
+                val_count += len(members)
+                remaining_train -= 1
+            else:
+                train_groups.append((gkey, members))
+
+    # If val_ratio > 0 and we have >= 2 groups overall but rounding produced 0 val groups,
+    # move one smallest group to val so validation split is non-empty.
+    if not val_groups and len(train_groups) >= 2:
+        train_groups.sort(key=lambda pair: (len(pair[1]), pair[0]))
+        moved = train_groups.pop(0)
+        val_groups.append(moved)
+
+    train_items = [rec for _, members in train_groups for rec in members]
+    val_items = [rec for _, members in val_groups for rec in members]
+    rng.shuffle(train_items)
+    rng.shuffle(val_items)
+    return train_items, val_items, len(train_groups), len(val_groups)
+
+
+def _ingest_source(
+    jsonl_path: Path,
+    *,
+    origin: str,
+    strict_b12_tools: bool,
+    allow_terminal_tool_call: bool,
+    max_tokens: int,
+    tokenizer_dir: Path | None,
+    guard: LeakageGuard | None,
+    seen_user_hashes: set[str],
+    rejection_counts: Counter[str],
+    leakage_records: list[dict[str, Any]],
+) -> tuple[int, list[_PreparedRecord]]:
+    """Read, deduplicate, leakage-check, and validate one JSONL source file."""
+    input_count = 0
+    kept: list[_PreparedRecord] = []
+
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            input_count += 1
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                rejection_counts["invalid_json"] += 1
+                continue
+            if not isinstance(record, dict):
+                rejection_counts["non_object_record"] += 1
+                continue
+
+            rec_id = str(record.get("id") or f"{origin}-line-{line_no}")
+
+            # 1. Cross-source deduplication by normalized user-turn hash (Capri runs first).
+            u_hash = compute_user_turn_hash(record)
+            if u_hash in seen_user_hashes:
+                rejection_counts["duplicate_user_turn"] += 1
+                continue
+
+            # 2. Mandatory LeakageGuard check (when enabled).
+            if guard is not None:
+                matches = guard.check_record(record)
+                if matches:
+                    rejection_counts["leakage"] += 1
+                    leakage_records.append(
+                        {
+                            "source": origin,
+                            "record_id": rec_id,
+                            "line": line_no,
+                            "eval_ids": sorted({m.eval_id for m in matches}),
+                            "reasons": sorted({m.reason for m in matches}),
+                        }
+                    )
+                    continue
+
+            # 3. Protocol & Gemma 4 template validation.
+            val_res = validate_sft_example(
+                record,
+                max_tokens=max_tokens,
+                tokenizer_dir=tokenizer_dir,
+                strict_b12_tools=strict_b12_tools,
+                allow_terminal_tool_call=allow_terminal_tool_call,
+            )
+            if not val_res.ok:
+                rejection_counts[_classify_validation_error(val_res.errors)] += 1
+                continue
+
+            seen_user_hashes.add(u_hash)
+            category = extract_category(record, origin=origin)
+            group_key = compute_group_key(record, origin=origin)
+            kept.append(
+                _PreparedRecord(
+                    origin=origin,
+                    record_id=rec_id,
+                    category=category,
+                    group_key=group_key,
+                    user_hash=u_hash,
+                    token_count=val_res.token_count,
+                    record=record,
+                )
+            )
+
+    return input_count, kept
+
+
+def _write_jsonl(path: Path, items: Sequence[_PreparedRecord]) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        for item in items:
+            fh.write(json.dumps(item.record, ensure_ascii=False) + "\n")
+
+
+def mix_datasets(
+    capri_path: Path,
+    out_dir: Path,
+    *,
+    open_path: Path | None = None,
+    max_open_ratio: float = 0.5,
+    open_cap: int | None = None,
+    val_ratio: float = 0.05,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    seed: int = 42,
+    evals_root: Path = DEFAULT_EVALS_ROOT,
+    use_leakage_guard: bool = True,
+    leakage_guard: LeakageGuard | None = None,
+    tokenizer_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Mix Capri + optional open SFT JSONL datasets into train.jsonl, val.jsonl, and mix_report.json.
+
+    Fails closed when ``use_leakage_guard=True`` and B-12 evals cannot be loaded.
+    """
+    capri_path = Path(capri_path)
+    out_dir = Path(out_dir)
+    if not capri_path.is_file():
+        raise FileNotFoundError(f"Capri SFT dataset not found: {capri_path}")
+    if open_path is not None:
+        open_path = Path(open_path)
+        if not open_path.is_file():
+            raise FileNotFoundError(f"Open SFT dataset not found: {open_path}")
+    if not 0.0 <= max_open_ratio < 1.0:
+        raise ValueError(f"max_open_ratio must be in [0.0, 1.0), got {max_open_ratio}")
+    if open_cap is not None and open_cap < 0:
+        raise ValueError(f"open_cap must be >= 0, got {open_cap}")
+    if not 0.0 <= val_ratio < 1.0:
+        raise ValueError(f"val_ratio must be in [0.0, 1.0), got {val_ratio}")
+    if max_tokens <= 0:
+        raise ValueError(f"max_tokens must be > 0, got {max_tokens}")
+
+    guard: LeakageGuard | None = None
+    if use_leakage_guard:
+        guard = (
+            leakage_guard
+            if leakage_guard is not None
+            else LeakageGuard.from_b12_evals(Path(evals_root))
+        )
+
+    rng = random.Random(seed)
+    seen_user_hashes: set[str] = set()
+    capri_rejections: Counter[str] = Counter()
+    open_rejections: Counter[str] = Counter()
+    leakage_records: list[dict[str, Any]] = []
+
+    # 1. Ingest Capri records first (strict B-12 tools, full trajectories with zero pending calls).
+    capri_input, capri_kept = _ingest_source(
+        capri_path,
+        origin="capri",
+        strict_b12_tools=True,
+        allow_terminal_tool_call=False,
+        max_tokens=max_tokens,
+        tokenizer_dir=tokenizer_dir,
+        guard=guard,
+        seen_user_hashes=seen_user_hashes,
+        rejection_counts=capri_rejections,
+        leakage_records=leakage_records,
+    )
+
+    # 2. Ingest optional open records (relaxed tool schemas, terminal tool calls allowed).
+    open_input = 0
+    open_eligible: list[_PreparedRecord] = []
+    if open_path is not None:
+        open_input, open_eligible = _ingest_source(
+            open_path,
+            origin="open",
+            strict_b12_tools=False,
+            allow_terminal_tool_call=True,
+            max_tokens=max_tokens,
+            tokenizer_dir=tokenizer_dir,
+            guard=guard,
+            seen_user_hashes=seen_user_hashes,
+            rejection_counts=open_rejections,
+            leakage_records=leakage_records,
+        )
+
+    # 3. Apply mixing ratio / open cap so open data never drowns Capri persona & tool behavior.
+    if capri_kept and max_open_ratio > 0.0:
+        max_open_by_ratio = int(len(capri_kept) * max_open_ratio / (1.0 - max_open_ratio))
+    else:
+        max_open_by_ratio = 0
+    open_limit = (
+        min(max_open_by_ratio, open_cap) if open_cap is not None else max_open_by_ratio
+    )
+    open_kept = _stratified_downsample(open_eligible, open_limit, rng)
+    open_downsampled = len(open_eligible) - len(open_kept)
+
+    combined = [*capri_kept, *open_kept]
+
+    # 4. Stratified grouped train/val split.
+    train_items, val_items, train_group_count, val_group_count = _stratified_grouped_split(
+        combined,
+        val_ratio=val_ratio,
+        rng=rng,
+    )
+
+    train_group_keys = {item.group_key for item in train_items}
+    val_group_keys = {item.group_key for item in val_items}
+    group_overlap = len(train_group_keys & val_group_keys)
+
+    # 5. Write artifacts.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train_path = out_dir / "train.jsonl"
+    val_path = out_dir / "val.jsonl"
+    report_path = out_dir / "mix_report.json"
+
+    _write_jsonl(train_path, train_items)
+    _write_jsonl(val_path, val_items)
+
+    token_counts = [item.token_count for item in combined if item.token_count is not None]
+    total_rejections = capri_rejections + open_rejections
+    total_kept = len(combined)
+
+    report: dict[str, Any] = {
+        "config": {
+            "capri_path": str(capri_path),
+            "open_path": str(open_path) if open_path is not None else None,
+            "out_dir": str(out_dir),
+            "max_open_ratio": max_open_ratio,
+            "open_cap": open_cap,
+            "val_ratio": val_ratio,
+            "max_tokens": max_tokens,
+            "seed": seed,
+            "leakage_guard_enabled": use_leakage_guard,
+            "evals_root": str(evals_root) if use_leakage_guard else None,
+        },
+        "counts": {
+            "capri_input": capri_input,
+            "capri_kept": len(capri_kept),
+            "capri_rejected": sum(capri_rejections.values()),
+            "open_input": open_input,
+            "open_eligible": len(open_eligible),
+            "open_kept": len(open_kept),
+            "open_downsampled": open_downsampled,
+            "open_rejected": sum(open_rejections.values()),
+            "total_kept": total_kept,
+            "train_count": len(train_items),
+            "val_count": len(val_items),
+            "actual_open_ratio": round(len(open_kept) / total_kept, 4) if total_kept else 0.0,
+            "actual_val_ratio": round(len(val_items) / total_kept, 4) if total_kept else 0.0,
+            "train_groups": train_group_count,
+            "val_groups": val_group_count,
+            "group_overlap": group_overlap,
+        },
+        "rejection_reasons": {
+            "capri": dict(sorted(capri_rejections.items())),
+            "open": dict(sorted(open_rejections.items())),
+            "total": dict(sorted(total_rejections.items())),
+        },
+        "leakage_matches": leakage_records,
+        "token_distribution": _token_distribution(token_counts),
+        "category_breakdown": {
+            "total": dict(sorted(Counter(item.category for item in combined).items())),
+            "train": dict(sorted(Counter(item.category for item in train_items).items())),
+            "val": dict(sorted(Counter(item.category for item in val_items).items())),
+            "by_origin": {
+                "capri": dict(sorted(Counter(item.category for item in capri_kept).items())),
+                "open": dict(sorted(Counter(item.category for item in open_kept).items())),
+            },
+        },
+    }
+
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return report
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m capri_ft.dataset_mixer",
+        description=(
+            "Mix Capri and optional open SFT JSONL datasets with deduplication, "
+            "LeakageGuard filtering, validation, and stratified grouped train/val splitting."
+        ),
+    )
+    parser.add_argument(
+        "--capri",
+        type=Path,
+        required=True,
+        help="Path to Capri synthetic SFT JSONL file",
+    )
+    parser.add_argument(
+        "--open",
+        dest="open_path",
+        type=Path,
+        default=None,
+        help="Optional path to open-corpus SFT JSONL file",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory for train.jsonl, val.jsonl, and mix_report.json",
+    )
+    parser.add_argument(
+        "--max-open-ratio",
+        type=float,
+        default=0.5,
+        help="Maximum fraction of final dataset from open records (default: 0.5)",
+    )
+    parser.add_argument(
+        "--open-cap",
+        type=int,
+        default=None,
+        help="Optional hard upper bound on open records kept",
+    )
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.05,
+        help="Target validation split fraction (default: 0.05)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Maximum rendered Gemma 4 token count (default: {DEFAULT_MAX_TOKENS})",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic sampling and splitting (default: 42)",
+    )
+    parser.add_argument(
+        "--evals-root",
+        type=Path,
+        default=DEFAULT_EVALS_ROOT,
+        help=f"Path to B-12 evals directory for LeakageGuard (default: {DEFAULT_EVALS_ROOT})",
+    )
+    parser.add_argument(
+        "--no-leakage-guard",
+        action="store_true",
+        help="Explicitly disable LeakageGuard (fails closed by default)",
+    )
+    parser.add_argument(
+        "--tokenizer-dir",
+        type=Path,
+        default=None,
+        help="Optional Gemma 4 tokenizer directory (defaults to local B-12 cache if present)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    try:
+        report = mix_datasets(
+            capri_path=args.capri,
+            out_dir=args.out_dir,
+            open_path=args.open_path,
+            max_open_ratio=args.max_open_ratio,
+            open_cap=args.open_cap,
+            val_ratio=args.val_ratio,
+            max_tokens=args.max_tokens,
+            seed=args.seed,
+            evals_root=args.evals_root,
+            use_leakage_guard=not args.no_leakage_guard,
+            tokenizer_dir=args.tokenizer_dir,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    counts = report["counts"]
+    print(
+        f"Mixed dataset written to {args.out_dir}: "
+        f"train={counts['train_count']}, val={counts['val_count']} "
+        f"(capri={counts['capri_kept']}, open={counts['open_kept']}, "
+        f"open_ratio={counts['actual_open_ratio']:.2%}, "
+        f"group_overlap={counts['group_overlap']})."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

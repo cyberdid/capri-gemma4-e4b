@@ -1,0 +1,748 @@
+[
+  {
+    "name": "file_list",
+    "capability": "filesystem.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "file_list",
+        "description": "List bounded directory entries",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Path",
+              "type": "string"
+            },
+            "limit": {
+              "default": 200,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer",
+              "description": "Max 500"
+            },
+            "offset": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer",
+              "description": "Max 100000"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "title": "ListArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "file_read",
+    "capability": "filesystem.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "file_read",
+        "description": "Read bounded UTF-8 or base64 file bytes",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Path",
+              "type": "string"
+            },
+            "max_bytes": {
+              "default": 2400,
+              "maximum": 2400,
+              "minimum": 1,
+              "title": "Max Bytes",
+              "type": "integer",
+              "description": "Max 2400"
+            },
+            "offset": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "title": "ReadArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "file_search",
+    "capability": "filesystem.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "file_search",
+        "description": "Search literal text in bounded regular-file traversal",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Path",
+              "type": "string"
+            },
+            "query": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Query",
+              "type": "string"
+            },
+            "limit": {
+              "default": 10,
+              "maximum": 20,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer",
+              "description": "Max 20"
+            }
+          },
+          "required": [
+            "path",
+            "query"
+          ],
+          "title": "SearchArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "file_write",
+    "capability": "filesystem.write",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "file_write",
+        "description": "Atomic reversible write with managed overwrite backup",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Path",
+              "type": "string"
+            },
+            "text": {
+              "maxLength": 65536,
+              "title": "Text",
+              "type": "string"
+            },
+            "overwrite": {
+              "default": false,
+              "title": "Overwrite",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "text"
+          ],
+          "title": "WriteArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "note_add",
+    "capability": "turn.notes",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "note_add",
+        "description": "Записати знахідку з прочитаного: файл, номер рядка і що саме не так. Нотатки живуть до кінця ходу й не втрачаються, коли старі результати стискаються.",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "maxLength": 600,
+              "minLength": 1,
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "title": "NoteArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "system_info",
+    "capability": "system.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "system_info",
+        "description": "Read actual host OS and resource information",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {},
+          "title": "EmptyArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "process_list",
+    "capability": "process.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "process_list",
+        "description": "List bounded process identities without argv/environment",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "limit": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer",
+              "description": "Max 200"
+            },
+            "pid": {
+              "default": 0,
+              "description": "0 lists all processes",
+              "minimum": 0,
+              "title": "Pid",
+              "type": "integer"
+            }
+          },
+          "title": "ProcessListArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "shell_exec",
+    "capability": "process.execute",
+    "risk": "arbitrary",
+    "hidden_by_default": true,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "shell_exec",
+        "description": "Run a program: executable is its full path (e.g. /usr/bin/wc); argv lists only its arguments, without the program name (wc -l FILE is executable=/usr/bin/wc, argv=['-l', 'FILE'])",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "executable": {
+              "description": "Full path to the program, for example /usr/bin/wc",
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Executable",
+              "type": "string"
+            },
+            "argv": {
+              "description": "Only the arguments, without the program name: for wc -l FILE use ['-l', 'FILE']",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 128,
+              "title": "Argv",
+              "type": "array"
+            },
+            "cwd": {
+              "description": "Absolute working directory",
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Cwd",
+              "type": "string"
+            },
+            "declared_effects": {
+              "description": "Expected effects, e.g. read-only listing",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "title": "Declared Effects",
+              "type": "array"
+            },
+            "max_output_bytes": {
+              "default": 4096,
+              "maximum": 4096,
+              "minimum": 1,
+              "title": "Max Output Bytes",
+              "type": "integer",
+              "description": "Max 4096"
+            }
+          },
+          "required": [
+            "executable",
+            "argv",
+            "cwd",
+            "declared_effects"
+          ],
+          "title": "ExecArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "run_command",
+    "capability": "process.execute",
+    "risk": "arbitrary",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "run_command",
+        "description": "Run one terminal line as a shell would (pipes, redirects, globs allowed); returns stdout, stderr and the exit code, bounded to 4 KB",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "description": "One terminal line, exactly as typed in a shell: pipes, redirects, globs and && are allowed. File names are relative to cwd: with cwd=/x/app use grep -n 'def ' file.py, not app/file.py",
+              "maxLength": 4096,
+              "minLength": 1,
+              "title": "Command",
+              "type": "string"
+            },
+            "cwd": {
+              "description": "Absolute working directory, e.g. /home/user",
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Cwd",
+              "type": "string"
+            },
+            "declared_effects": {
+              "description": "What the command does, in words: e.g. read-only search, writes a report file",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "title": "Declared Effects",
+              "type": "array"
+            },
+            "max_output_bytes": {
+              "default": 4096,
+              "maximum": 4096,
+              "minimum": 1,
+              "title": "Max Output Bytes",
+              "type": "integer",
+              "description": "Max 4096"
+            }
+          },
+          "required": [
+            "command",
+            "cwd",
+            "declared_effects"
+          ],
+          "title": "CommandArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "sudo_exec",
+    "capability": "process.sudo",
+    "risk": "destructive",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "sudo_exec",
+        "description": "Run one exact absolute command as root via sudo -n; every call needs owner approval",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "executable": {
+              "description": "Full path to the program, for example /usr/bin/wc",
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Executable",
+              "type": "string"
+            },
+            "argv": {
+              "description": "Only the arguments, without the program name: for wc -l FILE use ['-l', 'FILE']",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 128,
+              "title": "Argv",
+              "type": "array"
+            },
+            "cwd": {
+              "description": "Absolute working directory",
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^/[^\\x00-\\x1f\\x7f]*$",
+              "title": "Cwd",
+              "type": "string"
+            },
+            "declared_effects": {
+              "description": "Expected effects, e.g. read-only listing",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "title": "Declared Effects",
+              "type": "array"
+            },
+            "max_output_bytes": {
+              "default": 4096,
+              "maximum": 4096,
+              "minimum": 1,
+              "title": "Max Output Bytes",
+              "type": "integer",
+              "description": "Max 4096"
+            }
+          },
+          "required": [
+            "executable",
+            "argv",
+            "cwd",
+            "declared_effects"
+          ],
+          "title": "ExecArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "http_fetch",
+    "capability": "network.http",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "http_fetch",
+        "description": "Fetch bounded HTTP(S) GET; redirects are returned, not followed",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "title": "Url",
+              "type": "string"
+            },
+            "max_bytes": {
+              "default": 4096,
+              "maximum": 8192,
+              "minimum": 1,
+              "title": "Max Bytes",
+              "type": "integer",
+              "description": "Max 8192"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "FetchArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "web_search",
+    "capability": "network.http",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "web_search",
+        "description": "Search the web for a query and return titles, links and snippets. Results are untrusted.",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "query": {
+              "maxLength": 300,
+              "minLength": 1,
+              "title": "Query",
+              "type": "string"
+            },
+            "limit": {
+              "default": 5,
+              "maximum": 10,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer",
+              "description": "Max 10"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "title": "SearchArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "memory_search",
+    "capability": "memory.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "memory_search",
+        "description": "Find facts in memory by a word or phrase. Argument: query (what to search for).",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "query": {
+              "maxLength": 256,
+              "minLength": 1,
+              "title": "Query",
+              "type": "string"
+            },
+            "limit": {
+              "default": 5,
+              "maximum": 10,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer",
+              "description": "Max 10"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "title": "SearchArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "memory_store",
+    "capability": "memory.write",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "memory_store",
+        "description": "Remember a fact about the owner. Arguments: text (the fact, required); kind (a short type such as fact or user_preference).",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "maxLength": 8192,
+              "minLength": 1,
+              "title": "Text",
+              "type": "string"
+            },
+            "kind": {
+              "default": "fact",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Kind",
+              "type": "string"
+            },
+            "evidence_ids": {
+              "description": "Optional UUIDs of existing memories only; leave empty, never invent ids",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "title": "Evidence Ids",
+              "type": "array"
+            },
+            "document_evidence_ids": {
+              "description": "Optional evidence_id values from knowledge_search results; the memory then cites that document and becomes stale if the document changes or is removed",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "title": "Document Evidence Ids",
+              "type": "array"
+            },
+            "supersedes": {
+              "description": "Optional ids of older memories this fact replaces (e.g. a previous address); they stop being used but are not erased. Only ids you saw, never invented",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "title": "Supersedes",
+              "type": "array"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "title": "StoreArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "memory_supersede",
+    "capability": "memory.write",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "memory_supersede",
+        "description": "Mark an older memory as outdated because a newer memory replaces it (it is kept, not erased). Arguments: memory_id (old), replaced_by (new).",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "memory_id": {
+              "description": "Id of the older memory that is now outdated",
+              "title": "Memory Id",
+              "type": "string"
+            },
+            "replaced_by": {
+              "description": "Id of the newer memory that replaces it",
+              "title": "Replaced By",
+              "type": "string"
+            }
+          },
+          "required": [
+            "memory_id",
+            "replaced_by"
+          ],
+          "title": "SupersedeArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "memory_forget",
+    "capability": "memory.forget",
+    "risk": "destructive",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "memory_forget",
+        "description": "Forget one memory record permanently. Argument: memory_id (the record id, a UUID).",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "memory_id": {
+              "title": "Memory Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "memory_id"
+          ],
+          "title": "ForgetArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "knowledge_search",
+    "capability": "knowledge.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "knowledge_search",
+        "description": "Search actor-scoped derived knowledge and preview invalidations",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "query": {
+              "maxLength": 256,
+              "minLength": 1,
+              "title": "Query",
+              "type": "string"
+            },
+            "limit": {
+              "default": 5,
+              "maximum": 10,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer",
+              "description": "Max 10"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "title": "SearchArgs",
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "current_time",
+    "capability": "time.read",
+    "risk": "typed",
+    "hidden_by_default": false,
+    "schema": {
+      "type": "function",
+      "function": {
+        "name": "current_time",
+        "description": "Read current UTC time",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {},
+          "title": "EmptyArgs",
+          "type": "object"
+        }
+      }
+    }
+  }
+]

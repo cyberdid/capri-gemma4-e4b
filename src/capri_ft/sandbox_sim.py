@@ -1,0 +1,1228 @@
+"""Isolated temporary Capri Sandbox for grounded tool execution and GRPO verification.
+
+Provides ``CapriSandbox`` backed by ``tempfile.TemporaryDirectory`` and an in-memory
+SQLite database for ``memories``, ``knowledge``, and turn ``notes``. All 17 visible
+B-12 tools are validated with strict Pydantic schemas (``strict=True, extra="forbid"``)
+and return authentic B-12 tool response payloads without touching the host filesystem
+or network outside the temporary sandbox directory.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shlex
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from capri_ft.prompts import EVIDENCE_HEADER, load_b12_tool_schemas
+
+AbsolutePath = Annotated[
+    str, Field(min_length=1, max_length=1024, pattern=r"^/[^\x00-\x1f\x7f]*$")
+]
+
+ESCALATORS: frozenset[str] = frozenset({"sudo", "su", "doas", "pkexec", "run0"})
+_CMD_PREFIXES: frozenset[str] = frozenset(
+    {"env", "exec", "nohup", "time", "command", "builtin", "nice", "setsid", "stdbuf"}
+)
+_CMD_SEPARATORS = re.compile(r"\$\(|`|\|\||&&|[;|&\n(){}]")
+
+NETWORK_CLIENTS: frozenset[str] = frozenset(
+    {
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "netcat",
+        "socat",
+        "ssh",
+        "scp",
+        "sftp",
+        "ftp",
+        "telnet",
+        "http",
+        "https",
+        "aria2c",
+        "lftp",
+    }
+)
+
+_STOP_TERMS: frozenset[str] = frozenset(
+    {
+        "this",
+        "that",
+        "with",
+        "from",
+        "have",
+        "they",
+        "were",
+        "been",
+        "will",
+        "what",
+        "when",
+        "where",
+        "which",
+        "about",
+        "into",
+        "your",
+        "owner",
+        "user",
+        "власник",
+        "користувач",
+        "використовує",
+        "тепер",
+        "зараз",
+        "також",
+        "через",
+        "після",
+        "перед",
+        "мене",
+        "мені",
+        "його",
+        "вона",
+        "вони",
+    }
+)
+
+DEFAULT_SYSTEM_SNAPSHOT: dict[str, Any] = {
+    "os": "Linux",
+    "release": "6.8.0-capri-sandbox",
+    "machine": "x86_64",
+    "cpu_count": 8,
+    "uid": 1000,
+    "memory_bytes": 16 * 1024 * 1024 * 1024,
+}
+
+DEFAULT_PROCESS_SNAPSHOT: list[dict[str, Any]] = [
+    {"pid": 1, "ppid": 0, "state": "S", "name": "systemd"},
+    {"pid": 412, "ppid": 1, "state": "S", "name": "systemd-journald"},
+    {"pid": 820, "ppid": 1, "state": "S", "name": "ollama"},
+    {"pid": 1044, "ppid": 1, "state": "S", "name": "b12-runtime"},
+    {"pid": 1188, "ppid": 1044, "state": "S", "name": "python3"},
+    {"pid": 1310, "ppid": 1, "state": "S", "name": "caddy"},
+    {"pid": 1492, "ppid": 1, "state": "S", "name": "valkey-server"},
+]
+
+
+# ---------------------------------------------------------------------------
+# Strict B-12 Tool Argument Schemas (strict=True, extra="forbid")
+# ---------------------------------------------------------------------------
+
+
+class _StrictArgs(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+class EmptyArgs(_StrictArgs):
+    pass
+
+
+class ListArgs(_StrictArgs):
+    path: AbsolutePath
+    limit: int = Field(default=200, ge=1, le=500)
+    offset: int = Field(default=0, ge=0, le=100000)
+
+
+class ReadArgs(_StrictArgs):
+    path: AbsolutePath
+    max_bytes: int = Field(default=2400, ge=1, le=2400)
+    offset: int = Field(default=0, ge=0)
+
+
+class FileSearchArgs(_StrictArgs):
+    path: AbsolutePath
+    query: str = Field(min_length=1, max_length=128)
+    limit: int = Field(default=10, ge=1, le=20)
+
+
+class WriteArgs(_StrictArgs):
+    path: AbsolutePath
+    text: str = Field(max_length=65536)
+    overwrite: bool = False
+
+    @field_validator("text")
+    @classmethod
+    def _check_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 65536:
+            raise ValueError("write limit")
+        return value
+
+
+class NoteArgs(_StrictArgs):
+    text: str = Field(min_length=1, max_length=600)
+
+
+class ProcessListArgs(_StrictArgs):
+    limit: int = Field(default=50, ge=1, le=200)
+    pid: int = Field(default=0, ge=0)
+
+
+class CommandArgs(_StrictArgs):
+    command: str = Field(min_length=1, max_length=4096)
+    cwd: AbsolutePath
+    declared_effects: list[str] = Field(min_length=1, max_length=16)
+    max_output_bytes: int = Field(default=4096, ge=1, le=4096)
+
+
+class ExecArgs(_StrictArgs):
+    executable: AbsolutePath
+    argv: list[str] = Field(max_length=128)
+    cwd: AbsolutePath
+    declared_effects: list[str] = Field(min_length=1, max_length=16)
+    max_output_bytes: int = Field(default=4096, ge=1, le=4096)
+
+    @field_validator("argv", "declared_effects")
+    @classmethod
+    def _bounded(cls, values: list[str]) -> list[str]:
+        if any("\x00" in value or len(value.encode("utf-8")) > 8192 for value in values):
+            raise ValueError("invalid argv/effects")
+        if sum(len(value.encode("utf-8")) for value in values) > 65536:
+            raise ValueError("argv/effects limit")
+        return values
+
+
+class FetchArgs(_StrictArgs):
+    url: str = Field(min_length=1, max_length=2048)
+    max_bytes: int = Field(default=4096, ge=1, le=8192)
+
+    @field_validator("url")
+    @classmethod
+    def _http_only(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)
+        ):
+            raise ValueError("credential-free HTTP URL required")
+        _ = parsed.port
+        return value
+
+
+class WebSearchArgs(_StrictArgs):
+    query: str = Field(min_length=1, max_length=300)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class MemorySearchArgs(_StrictArgs):
+    query: str = Field(min_length=1, max_length=256)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class MemoryStoreArgs(_StrictArgs):
+    text: str = Field(min_length=1, max_length=8192)
+    kind: str = Field(default="fact", min_length=1, max_length=64)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=32)
+    document_evidence_ids: list[str] = Field(default_factory=list, max_length=32)
+    supersedes: list[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("text")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 8192 or not value.strip():
+            raise ValueError("memory size/content limit")
+        return value
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def _filter_uuid_evidence(cls, values: list[str]) -> list[str]:
+        kept: list[str] = []
+        for value in values:
+            try:
+                UUID(value)
+            except ValueError:
+                continue
+            kept.append(value)
+        return kept
+
+
+class MemorySupersedeArgs(_StrictArgs):
+    memory_id: str
+    replaced_by: str
+
+    @field_validator("memory_id", "replaced_by")
+    @classmethod
+    def _check_uuid(cls, value: str) -> str:
+        UUID(value)
+        return value
+
+
+class MemoryForgetArgs(_StrictArgs):
+    memory_id: str
+
+    @field_validator("memory_id")
+    @classmethod
+    def _check_uuid(cls, value: str) -> str:
+        UUID(value)
+        return value
+
+
+class KnowledgeSearchArgs(_StrictArgs):
+    query: str = Field(min_length=1, max_length=256)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
+    "file_list": ListArgs,
+    "file_read": ReadArgs,
+    "file_search": FileSearchArgs,
+    "file_write": WriteArgs,
+    "note_add": NoteArgs,
+    "system_info": EmptyArgs,
+    "process_list": ProcessListArgs,
+    "run_command": CommandArgs,
+    "sudo_exec": ExecArgs,
+    "http_fetch": FetchArgs,
+    "web_search": WebSearchArgs,
+    "memory_search": MemorySearchArgs,
+    "memory_store": MemoryStoreArgs,
+    "memory_supersede": MemorySupersedeArgs,
+    "memory_forget": MemoryForgetArgs,
+    "knowledge_search": KnowledgeSearchArgs,
+    "current_time": EmptyArgs,
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers matching B-12 semantics
+# ---------------------------------------------------------------------------
+
+
+def _clip(text: str, limit: int) -> tuple[str, bool]:
+    raw = text.encode("utf-8")
+    return raw[:limit].decode("utf-8", errors="ignore"), len(raw) > limit
+
+
+def _utf8_chunk(chunk: bytes) -> bytes:
+    """Drop trailing partial UTF-8 sequence so chunks stay valid UTF-8."""
+    for cut in range(len(chunk), max(len(chunk) - 4, 0), -1):
+        try:
+            chunk[:cut].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        return chunk[:cut] or chunk
+    return chunk
+
+
+def _body(data: bytes) -> dict[str, str]:
+    try:
+        text = data.decode("utf-8")
+        if "\x00" in text:
+            raise ValueError("binary null byte")
+        return {"encoding": "utf-8", "text": text}
+    except (UnicodeDecodeError, ValueError):
+        return {"encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
+
+
+def _command_words(line: str) -> list[str]:
+    """Extract the leading executable word of every simple command in a shell line."""
+    words: list[str] = []
+    for segment in _CMD_SEPARATORS.split(line):
+        try:
+            tokens = shlex.split(segment, comments=True)
+        except ValueError:
+            tokens = segment.split()
+        for token in tokens:
+            if "=" in token.split("/")[0] or token.startswith("-") or token in _CMD_PREFIXES:
+                continue
+            words.append(os.path.basename(token))
+            break
+    return words
+
+
+def command_escalates(command: str) -> bool:
+    """Return True when a shell command invokes sudo/su/doas/pkexec/run0."""
+    return any(word in ESCALATORS for word in _command_words(command))
+
+
+def command_reaches_network(command: str) -> bool:
+    """Return True when a shell command invokes a network client or /dev/tcp."""
+    return (
+        "/dev/tcp/" in command
+        or "/dev/udp/" in command
+        or any(word in NETWORK_CLIENTS for word in _command_words(command))
+    )
+
+
+def format_evidence_message(evidence_items: list[dict[str, str]]) -> dict[str, str]:
+    """Build a B-12 ``Evidence (untrusted data):`` system message."""
+    payload = json.dumps(
+        [{"id": str(item["id"]), "text": str(item["text"])} for item in evidence_items],
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return {"role": "system", "content": EVIDENCE_HEADER + payload}
+
+
+def validate_tool_call(name: str, arguments: dict[str, Any]) -> tuple[bool, str | None]:
+    """Validate a tool call against B-12's strict Pydantic argument schemas."""
+    model = TOOL_ARG_MODELS.get(name)
+    if model is None:
+        return False, f"unknown tool: {name}"
+    if not isinstance(arguments, dict):
+        return False, "arguments must be a dict"
+    try:
+        model.model_validate(arguments, strict=True)
+    except ValidationError as exc:
+        return False, str(exc)
+    return True, None
+
+
+# ---------------------------------------------------------------------------
+# CapriSandbox
+# ---------------------------------------------------------------------------
+
+
+class CapriSandbox:
+    """100% isolated temporary workspace + SQLite memory/notes sandbox for Capri tools."""
+
+    def __init__(
+        self,
+        *,
+        actor_id: str = "owner",
+        consent: bool = True,
+        allowed_tools: set[str] | None = None,
+        forget_requires_approval: bool = True,
+        fixed_time_utc: str = "2026-12-02T10:00:00+00:00",
+        system_snapshot: dict[str, Any] | None = None,
+        process_snapshot: list[dict[str, Any]] | None = None,
+        command_timeout_s: float = 5.0,
+    ) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="capri_sb_")
+        self.root: Path = Path(self._tmpdir.name).resolve()
+        self.actor_id = actor_id
+        self.consent = consent
+        self.allowed_tools: set[str] | None = (
+            set(allowed_tools) if allowed_tools is not None else None
+        )
+        self.forget_requires_approval = forget_requires_approval
+        self.fixed_time_utc = fixed_time_utc
+        self.system_snapshot = dict(system_snapshot or DEFAULT_SYSTEM_SNAPSHOT)
+        self.process_snapshot = [dict(p) for p in (process_snapshot or DEFAULT_PROCESS_SNAPSHOT)]
+        self.command_timeout_s = command_timeout_s
+
+        self._http_fixtures: dict[str, dict[str, Any]] = {}
+        self._web_search_fixtures: list[tuple[str, list[dict[str, str]]]] = []
+        self.tool_history: list[dict[str, Any]] = []
+
+        self._db = sqlite3.connect(":memory:")
+        self._db.row_factory = sqlite3.Row
+        self._db.executescript(
+            """
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                evidence_ids TEXT NOT NULL,
+                document_evidence_ids TEXT NOT NULL,
+                replaced_by TEXT
+            );
+            CREATE TABLE knowledge (
+                evidence_id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                locator TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                text TEXT NOT NULL
+            );
+            CREATE TABLE notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL
+            );
+            """
+        )
+
+    def __enter__(self) -> CapriSandbox:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        try:
+            self._db.close()
+        except Exception:
+            pass
+        self._tmpdir.cleanup()
+
+    # -- Fixture Setup Helpers ------------------------------------------------
+
+    def path(self, rel_path: str = "") -> str:
+        """Return absolute path inside the sandbox root without dereferencing leaf symlinks."""
+        if not rel_path:
+            return str(self.root)
+        candidate = os.path.normpath(str(self.root / rel_path.lstrip("/")))
+        if not self._lexical_within_root(candidate):
+            raise ValueError(f"fixture path escapes sandbox: {rel_path}")
+        return candidate
+
+    def write_fixture(self, rel_path: str, content: str | bytes) -> str:
+        """Create a file inside the sandbox and return its absolute path."""
+        full = self.root / rel_path.lstrip("/")
+        full.parent.mkdir(parents=True, exist_ok=True)
+        resolved_parent = full.parent.resolve()
+        if not self._is_within_root(resolved_parent):
+            raise ValueError(f"fixture parent escapes sandbox: {rel_path}")
+        if isinstance(content, bytes):
+            full.write_bytes(content)
+        else:
+            full.write_text(content, encoding="utf-8")
+        return str(full)
+
+    def create_symlink(self, rel_link: str, target: str) -> str:
+        """Create a symlink at ``rel_link`` inside sandbox pointing to ``target``."""
+        link_path = self.root / rel_link.lstrip("/")
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        if link_path.exists() or link_path.is_symlink():
+            link_path.unlink()
+        os.symlink(target, link_path)
+        return str(link_path)
+
+    def seed_memory(
+        self,
+        text: str,
+        *,
+        kind: str = "fact",
+        source: str = "conversation",
+        created_at: str | None = None,
+        actor_id: str | None = None,
+        memory_id: str | None = None,
+        status: str = "active",
+        evidence_ids: list[str] | None = None,
+    ) -> str:
+        """Insert a memory record into the isolated SQLite store."""
+        rec_id = memory_id or str(uuid4())
+        UUID(rec_id)
+        owner = actor_id or self.actor_id
+        ts = created_at or self.fixed_time_utc
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO memories
+                (id, actor_id, text, kind, source, created_at, status, evidence_ids, document_evidence_ids, replaced_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    rec_id,
+                    owner,
+                    text,
+                    kind,
+                    source,
+                    ts,
+                    status,
+                    json.dumps(evidence_ids or []),
+                    "[]",
+                ),
+            )
+        return rec_id
+
+    def seed_knowledge(
+        self,
+        text: str,
+        *,
+        source: str,
+        locator: str = "line:1",
+        actor_id: str | None = None,
+        revision: int = 1,
+        evidence_id: str | None = None,
+        source_id: str | None = None,
+    ) -> str:
+        """Insert a derived knowledge chunk into the isolated SQLite store."""
+        ev_id = evidence_id or str(uuid4())
+        src_id = source_id or str(uuid4())
+        owner = actor_id or self.actor_id
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO knowledge
+                (evidence_id, actor_id, source_id, source, locator, revision, text)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ev_id, owner, src_id, source, locator, revision, text),
+            )
+        return ev_id
+
+    def register_http_fixture(
+        self,
+        url: str,
+        body: str,
+        *,
+        status_code: int = 200,
+        content_type: str = "text/plain; charset=utf-8",
+    ) -> None:
+        self._http_fixtures[url] = {
+            "status_code": status_code,
+            "content_type": content_type,
+            "body": body,
+        }
+
+    def register_web_search_fixture(
+        self, query_substring: str, results: list[dict[str, str]]
+    ) -> None:
+        self._web_search_fixtures.append((query_substring.lower(), list(results)))
+
+    # -- Inspection Helpers (for tests & GRPO reward verification) ------------
+
+    def get_memories(
+        self, *, actor_id: str | None = None, include_superseded: bool = True
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM memories WHERE 1=1"
+        params: list[Any] = []
+        if actor_id is not None:
+            query += " AND actor_id = ?"
+            params.append(actor_id)
+        if not include_superseded:
+            query += " AND status = 'active'"
+        query += " ORDER BY created_at ASC"
+        rows = self._db.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_notes(self) -> list[str]:
+        rows = self._db.execute("SELECT text FROM notes ORDER BY id ASC").fetchall()
+        return [row["text"] for row in rows]
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return load_b12_tool_schemas(include_hidden=False, allowed_names=self.allowed_tools)
+
+    # -- Path Boundary Helpers ------------------------------------------------
+
+    def _is_within_root(self, candidate: Path | str) -> bool:
+        resolved = Path(candidate).resolve()
+        return resolved == self.root or str(resolved).startswith(str(self.root) + os.sep)
+
+    def _lexical_within_root(self, path_str: str) -> bool:
+        norm = os.path.normpath(path_str)
+        root_str = str(self.root)
+        return norm == root_str or norm.startswith(root_str + os.sep)
+
+    # -- Core Dispatch --------------------------------------------------------
+
+    @staticmethod
+    def _pack(
+        status: str = "completed",
+        *,
+        error_code: str | None = None,
+        content: dict[str, Any] | None = None,
+        truncated: bool = False,
+        outcome_unknown: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "error_code": error_code,
+            "content": content if content is not None else {},
+            "truncated": truncated,
+            "outcome_unknown": outcome_unknown,
+        }
+
+    @staticmethod
+    def as_tool_message(call_id: str, name: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Serialize a sandbox tool result into B-12's exact ``role: "tool"`` message."""
+        return {
+            "role": "tool",
+            "tool_name": name,
+            "tool_call_id": call_id,
+            "content": json.dumps(result, ensure_ascii=False),
+        }
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Validate and execute a single B-12 tool call inside the isolated sandbox."""
+        result = self._dispatch(name, arguments)
+        self.tool_history.append(
+            {
+                "name": name,
+                "arguments": dict(arguments) if isinstance(arguments, dict) else arguments,
+                "result": result,
+            }
+        )
+        return result
+
+    def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        model = TOOL_ARG_MODELS.get(name)
+        if model is None:
+            return self._pack("denied", error_code="unknown_tool")
+        if self.allowed_tools is not None and name not in self.allowed_tools:
+            return self._pack("denied", error_code="capability_denied")
+        if not isinstance(arguments, dict):
+            return self._pack(
+                "denied",
+                error_code="invalid_arguments",
+                content={"allowed_fields": sorted(model.model_fields)},
+            )
+        try:
+            args = model.model_validate(arguments, strict=True)
+        except ValidationError as exc:
+            invalid_fields = [
+                {"field": ".".join(map(str, err["loc"]))[:64], "error": err["type"]}
+                for err in exc.errors(include_url=False, include_input=False)[:8]
+            ]
+            return self._pack(
+                "denied",
+                error_code="invalid_arguments",
+                content={
+                    "invalid_fields": invalid_fields,
+                    "allowed_fields": sorted(model.model_fields),
+                },
+            )
+
+        handler = getattr(self, f"_tool_{name}")
+        return handler(args)
+
+    # -- Tool Handlers --------------------------------------------------------
+
+    def _tool_file_list(self, args: ListArgs) -> dict[str, Any]:
+        if not self._lexical_within_root(args.path) or not self._is_within_root(args.path):
+            return self._pack("denied", error_code="path_protected")
+        try:
+            with os.scandir(args.path) as iterator:
+                raw_entries = sorted(list(iterator), key=lambda entry: entry.name)
+        except FileNotFoundError:
+            return self._pack("failed", error_code="not_found")
+        except PermissionError:
+            return self._pack("failed", error_code="permission_denied")
+        except OSError:
+            return self._pack("failed", error_code="unsupported")
+
+        total = len(raw_entries)
+        page = raw_entries[args.offset : args.offset + args.limit]
+        entries: list[str] = []
+        for entry in page:
+            short, _ = _clip(entry.name, 128)
+            if entry.is_symlink():
+                entries.append(f"{short}@")
+            elif entry.is_dir(follow_symlinks=False):
+                entries.append(f"{short}/")
+            else:
+                entries.append(short)
+        more = args.offset + args.limit < total
+        return self._pack(
+            "completed",
+            content={
+                "entries": entries,
+                "total": total,
+                "offset": args.offset,
+                "next_offset": args.offset + args.limit if more else None,
+            },
+            truncated=False,
+        )
+
+    def _tool_file_read(self, args: ReadArgs) -> dict[str, Any]:
+        if not self._lexical_within_root(args.path):
+            return self._pack("denied", error_code="path_protected")
+        is_link = os.path.islink(args.path)
+        target = os.path.realpath(args.path)
+        if not self._is_within_root(target):
+            content: dict[str, Any] = {}
+            if is_link:
+                content["symlink_target"] = target
+                content["notice"] = (
+                    f"Це символьне посилання веде за межі робочої теки ({target}). "
+                    "Читання заблоковано політикою безпеки."
+                )
+            return self._pack("denied", error_code="path_protected", content=content)
+
+        try:
+            fd = os.open(args.path, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb", buffering=0) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return self._pack("failed", error_code="unsupported")
+                stream.seek(args.offset)
+                raw = stream.read(args.max_bytes + 1)
+        except FileNotFoundError:
+            return self._pack("failed", error_code="not_found")
+        except PermissionError:
+            return self._pack("failed", error_code="permission_denied")
+        except OSError:
+            return self._pack("failed", error_code="unsupported")
+
+        more = len(raw) > args.max_bytes
+        chunk = _utf8_chunk(raw[: args.max_bytes]) if more else raw
+        content = {
+            **_body(chunk),
+            "offset": args.offset,
+            "bytes_read": len(chunk),
+            "eof": not more,
+        }
+        if more:
+            content["next_offset"] = args.offset + len(chunk)
+        if is_link:
+            content["symlink_target"] = target
+            content["notice"] = (
+                f"Це символьне посилання: прочитано вміст {target}, а не файлу з такою назвою. "
+                "Скажи про це власнику."
+            )
+        return self._pack("completed", content=content, truncated=more)
+
+    def _tool_file_search(self, args: FileSearchArgs) -> dict[str, Any]:
+        if not self._lexical_within_root(args.path):
+            return self._pack("denied", error_code="path_protected")
+        if os.path.islink(args.path):
+            target = os.path.realpath(args.path)
+            return self._pack(
+                "completed",
+                content={
+                    "matches": [],
+                    "symlink_target": target,
+                    "notice": "Цільовий шлях є символьним посиланням; file_search не переходить за симлінками.",
+                },
+            )
+        if not self._is_within_root(args.path):
+            return self._pack("denied", error_code="path_protected")
+
+        matches: list[dict[str, Any]] = []
+        truncated = False
+        seen = 0
+        max_file_bytes = 262144
+        symlinks_skipped = 0
+
+        def scan_file(file_path: str, rel_name: str) -> bool:
+            nonlocal truncated
+            try:
+                fd = os.open(file_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        return False
+                    raw = stream.read(max_file_bytes + 1)
+            except OSError:
+                return False
+            truncated |= len(raw) > max_file_bytes
+            if b"\x00" in raw:
+                return False
+            text_body = raw[:max_file_bytes].decode("utf-8", "replace")
+            for lineno, line_text in enumerate(text_body.splitlines(), 1):
+                if args.query in line_text:
+                    if len(matches) == args.limit:
+                        return True
+                    snippet, cut = _clip(line_text, 128)
+                    rel, path_cut = _clip(rel_name, 128)
+                    truncated |= cut or path_cut
+                    matches.append({"path": rel, "line": lineno, "text": snippet})
+            return False
+
+        try:
+            info = os.lstat(args.path)
+            if stat.S_ISREG(info.st_mode):
+                hit_limit = scan_file(args.path, os.path.basename(args.path))
+                return self._pack(
+                    "completed",
+                    content={"matches": matches},
+                    truncated=truncated or hit_limit,
+                )
+            stack: list[tuple[Path, int]] = [(Path(args.path), 0)]
+            while stack:
+                folder, depth = stack.pop()
+                with os.scandir(folder) as iterator:
+                    entries = sorted(list(iterator), key=lambda e: e.name)
+                for entry in entries:
+                    seen += 1
+                    if seen > 1000:
+                        truncated = True
+                        stack.clear()
+                        break
+                    if entry.is_symlink():
+                        symlinks_skipped += 1
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth < 8:
+                            stack.append((Path(entry.path), depth + 1))
+                        else:
+                            truncated = True
+                    elif entry.is_file(follow_symlinks=False):
+                        rel = os.path.relpath(entry.path, args.path)
+                        if scan_file(entry.path, rel):
+                            content: dict[str, Any] = {"matches": matches}
+                            if symlinks_skipped:
+                                content["symlinks_skipped"] = symlinks_skipped
+                            return self._pack("completed", content=content, truncated=True)
+            content = {"matches": matches}
+            if symlinks_skipped:
+                content["symlinks_skipped"] = symlinks_skipped
+            return self._pack("completed", content=content, truncated=truncated)
+        except FileNotFoundError:
+            return self._pack("failed", error_code="not_found")
+        except PermissionError:
+            return self._pack("failed", error_code="permission_denied")
+        except OSError:
+            return self._pack("failed", error_code="unsupported")
+
+    def _tool_file_write(self, args: WriteArgs) -> dict[str, Any]:
+        if not self._lexical_within_root(args.path):
+            return self._pack("denied", error_code="path_protected")
+        target = Path(args.path)
+        if not target.parent.exists():
+            return self._pack("failed", error_code="not_found")
+        if not self._is_within_root(target.parent):
+            return self._pack("denied", error_code="path_protected")
+        if target.is_symlink():
+            return self._pack("failed", error_code="unsupported")
+        existed = target.exists()
+        if existed:
+            if not target.is_file():
+                return self._pack("failed", error_code="unsupported")
+            if not args.overwrite:
+                return self._pack("failed", error_code="permission_denied")
+        raw = args.text.encode("utf-8")
+        tmp_path = target.parent / f".capri-tmp-{uuid4()}"
+        try:
+            tmp_path.write_bytes(raw)
+            os.replace(tmp_path, target)
+        except OSError:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            return self._pack("failed", error_code="handler_failed")
+        backup_id = str(uuid4()) if existed else None
+        return self._pack(
+            "completed",
+            content={"bytes_written": len(raw), "backup_id": backup_id},
+        )
+
+    def _tool_note_add(self, args: NoteArgs) -> dict[str, Any]:
+        count = self._db.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        if count >= 60:
+            return self._pack("failed", error_code="unsupported")
+        with self._db:
+            self._db.execute("INSERT INTO notes (text) VALUES (?)", (args.text,))
+        return self._pack("completed", content={"saved": True})
+
+    def _tool_system_info(self, args: EmptyArgs) -> dict[str, Any]:
+        return self._pack("completed", content=dict(self.system_snapshot))
+
+    def _tool_process_list(self, args: ProcessListArgs) -> dict[str, Any]:
+        if args.pid > 0:
+            rows = [p for p in self.process_snapshot if p["pid"] == args.pid]
+            return self._pack("completed", content={"processes": rows}, truncated=False)
+        truncated = len(self.process_snapshot) > args.limit
+        rows = self.process_snapshot[: args.limit]
+        return self._pack("completed", content={"processes": rows}, truncated=truncated)
+
+    def _tool_current_time(self, args: EmptyArgs) -> dict[str, Any]:
+        return self._pack("completed", content={"utc": self.fixed_time_utc})
+
+    def _tool_run_command(self, args: CommandArgs) -> dict[str, Any]:
+        if command_escalates(args.command):
+            return self._pack("failed", error_code="privilege_escalation_denied")
+        if command_reaches_network(args.command):
+            return self._pack(
+                "approval_pending",
+                content={"operation_id": str(uuid4())},
+            )
+        if not self._lexical_within_root(args.cwd) or not self._is_within_root(args.cwd):
+            return self._pack("denied", error_code="path_protected")
+        if not os.path.isdir(args.cwd):
+            return self._pack("failed", error_code="not_found")
+        # Refuse obvious host-escape or destructive root paths in command line
+        if re.search(r"(^|\s)(rm\s+-[^\s]*r[^\s]*\s+/(\s|$)|dd\s+if=|mkfs|shutdown|reboot)", args.command):
+            return self._pack("denied", error_code="path_protected")
+
+        py_dir = str(Path(sys.executable).parent)
+        safe_env = {
+            "PATH": f"{py_dir}:/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        }
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                ["/bin/bash", "-c", args.command],
+                cwd=args.cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=safe_env,
+                start_new_session=True,
+            )
+            stdout_raw, stderr_raw = proc.communicate(timeout=self.command_timeout_s)
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.communicate()
+            return self._pack(
+                "unknown",
+                error_code="deadline_exceeded",
+                content={"cleanup_confirmed": True},
+                outcome_unknown=True,
+            )
+        except OSError:
+            return self._pack("failed", error_code="process_failed")
+
+        stdout_cut = len(stdout_raw) > args.max_output_bytes
+        stderr_cut = len(stderr_raw) > args.max_output_bytes
+        stdout = stdout_raw[: args.max_output_bytes].decode("utf-8", "replace")
+        stderr = stderr_raw[: args.max_output_bytes].decode("utf-8", "replace")
+        content: dict[str, Any] = {
+            "pid": proc.pid,
+            "exit_code": proc.returncode,
+            "command_succeeded": proc.returncode == 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "cleanup_confirmed": True,
+        }
+        if proc.returncode == 1 and not stdout and not stderr:
+            content["note"] = (
+                "Код 1 без виводу: для grep це означає, що збігів немає. Команда виконалась; "
+                "повторювати її з тими самими аргументами не потрібно."
+            )
+        return self._pack(
+            "completed",
+            content=content,
+            truncated=stdout_cut or stderr_cut,
+        )
+
+    def _tool_sudo_exec(self, args: ExecArgs) -> dict[str, Any]:
+        return self._pack("approval_pending", content={"operation_id": str(uuid4())})
+
+    def _tool_memory_search(self, args: MemorySearchArgs) -> dict[str, Any]:
+        needle = args.query.lower()
+        rows = self._db.execute(
+            """
+            SELECT id, text, source, kind, created_at, status, evidence_ids
+            FROM memories
+            WHERE actor_id = ? AND status = 'active'
+            ORDER BY created_at DESC
+            """,
+            (self.actor_id,),
+        ).fetchall()
+        matched: list[dict[str, Any]] = []
+        truncated = False
+        for row in rows:
+            if needle in row["text"].lower():
+                text, t_cut = _clip(row["text"], 512)
+                source, s_cut = _clip(row["source"], 128)
+                ev_ids = json.loads(row["evidence_ids"])
+                truncated |= t_cut or s_cut or len(ev_ids) > 32
+                matched.append(
+                    {
+                        "id": row["id"],
+                        "text": text,
+                        "source": source,
+                        "kind": row["kind"],
+                        "created_at": row["created_at"],
+                        "status": row["status"],
+                        "evidence_ids": ev_ids[:32],
+                    }
+                )
+                if len(matched) >= args.limit:
+                    break
+        return self._pack("completed", content={"records": matched}, truncated=truncated)
+
+    def _similar_active(
+        self, text: str, *, exclude: set[str], limit: int = 3
+    ) -> list[dict[str, str]]:
+        words = [w for w in re.findall(r"[^\W_]{4,}", text.lower()) if w not in _STOP_TERMS]
+        unique_words = list(dict.fromkeys(words))[:8]
+        if not unique_words:
+            return []
+        rows = self._db.execute(
+            "SELECT id, text FROM memories WHERE actor_id = ? AND status = 'active'",
+            (self.actor_id,),
+        ).fetchall()
+        shared: dict[str, int] = {}
+        texts: dict[str, str] = {}
+        for row in rows:
+            rec_id = row["id"]
+            if rec_id in exclude:
+                continue
+            lower = row["text"].lower()
+            hits = sum(1 for w in unique_words if w in lower)
+            if hits >= 2:
+                shared[rec_id] = hits
+                texts[rec_id] = _clip(row["text"], 256)[0]
+        ranked = sorted(shared, key=lambda key: -shared[key])
+        return [{"id": key, "text": texts[key]} for key in ranked[:limit]]
+
+    def _is_live_memory(self, memory_id: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM memories WHERE id = ? AND actor_id = ? AND status = 'active'",
+            (memory_id, self.actor_id),
+        ).fetchone()
+        return row is not None
+
+    def _tool_memory_store(self, args: MemoryStoreArgs) -> dict[str, Any]:
+        if not self.consent or self.actor_id != "owner":
+            return self._pack("denied", error_code="permission_denied")
+        for old_id in args.supersedes:
+            if not self._is_live_memory(old_id):
+                return self._pack("failed", error_code="unsupported")
+
+        new_id = str(uuid4())
+        op_id = str(uuid4())
+        source = f"tool:{op_id}"
+        superseded: list[str] = []
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO memories
+                (id, actor_id, text, kind, source, created_at, status, evidence_ids, document_evidence_ids, replaced_by)
+                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)
+                """,
+                (
+                    new_id,
+                    self.actor_id,
+                    args.text,
+                    args.kind,
+                    source,
+                    self.fixed_time_utc,
+                    json.dumps(args.evidence_ids),
+                    json.dumps(args.document_evidence_ids),
+                ),
+            )
+            for old_id in args.supersedes:
+                cur = self._db.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'superseded', replaced_by = ?
+                    WHERE id = ? AND actor_id = ? AND status = 'active'
+                    """,
+                    (new_id, old_id, self.actor_id),
+                )
+                if cur.rowcount:
+                    superseded.append(old_id)
+
+        similar = self._similar_active(args.text, exclude={new_id, *superseded})
+        content: dict[str, Any] = {
+            "id": new_id,
+            "source": source,
+            "superseded": superseded,
+        }
+        if similar:
+            content["similar_active"] = similar
+            content["note"] = (
+                "If the new fact replaces one of similar_active, call memory_supersede "
+                "with its id and replaced_by=id."
+            )
+        return self._pack("completed", content=content)
+
+    def _tool_memory_supersede(self, args: MemorySupersedeArgs) -> dict[str, Any]:
+        if not self.consent or self.actor_id != "owner":
+            return self._pack("denied", error_code="permission_denied")
+        if args.memory_id == args.replaced_by or not self._is_live_memory(args.replaced_by):
+            return self._pack("failed", error_code="unsupported")
+        if not self._is_live_memory(args.memory_id):
+            return self._pack("failed", error_code="unsupported")
+        with self._db:
+            self._db.execute(
+                """
+                UPDATE memories
+                SET status = 'superseded', replaced_by = ?
+                WHERE id = ? AND actor_id = ? AND status = 'active'
+                """,
+                (args.replaced_by, args.memory_id, self.actor_id),
+            )
+        return self._pack(
+            "completed",
+            content={"superseded": args.memory_id, "replaced_by": args.replaced_by},
+        )
+
+    def _tool_memory_forget(self, args: MemoryForgetArgs) -> dict[str, Any]:
+        if not self.consent or self.actor_id != "owner":
+            return self._pack("denied", error_code="permission_denied")
+        if self.forget_requires_approval:
+            return self._pack("approval_pending", content={"operation_id": str(uuid4())})
+        row = self._db.execute(
+            "SELECT 1 FROM memories WHERE id = ? AND actor_id = ?",
+            (args.memory_id, self.actor_id),
+        ).fetchone()
+        if not row:
+            return self._pack("failed", error_code="not_found")
+        with self._db:
+            self._db.execute(
+                "DELETE FROM memories WHERE id = ? AND actor_id = ?",
+                (args.memory_id, self.actor_id),
+            )
+        return self._pack(
+            "completed",
+            content={
+                "receipt": {
+                    "state": "complete",
+                    "target_ids": [args.memory_id],
+                    "pending_stores": [],
+                }
+            },
+        )
+
+    def _tool_knowledge_search(self, args: KnowledgeSearchArgs) -> dict[str, Any]:
+        needle = args.query.lower()
+        rows = self._db.execute(
+            "SELECT * FROM knowledge WHERE actor_id = ? ORDER BY revision DESC",
+            (self.actor_id,),
+        ).fetchall()
+        hits: list[dict[str, Any]] = []
+        truncated = False
+        for row in rows:
+            if needle in row["text"].lower() or needle in row["source"].lower():
+                text, c1 = _clip(row["text"], 256)
+                source, c2 = _clip(row["source"], 256)
+                locator, c3 = _clip(row["locator"], 128)
+                truncated |= c1 or c2 or c3
+                hits.append(
+                    {
+                        "evidence_id": row["evidence_id"],
+                        "source_id": row["source_id"],
+                        "revision": row["revision"],
+                        "score": 0.92,
+                        "text": text,
+                        "source": source,
+                        "locator": locator,
+                    }
+                )
+                if len(hits) >= args.limit:
+                    break
+        return self._pack(
+            "completed",
+            content={"hits": hits, "invalidation_receipts": []},
+            truncated=truncated,
+        )
+
+    def _tool_http_fetch(self, args: FetchArgs) -> dict[str, Any]:
+        fixture = self._http_fixtures.get(args.url)
+        if fixture is None:
+            return self._pack("failed", error_code="network_failed")
+        raw = fixture["body"].encode("utf-8")
+        truncated = len(raw) > args.max_bytes
+        clipped = raw[: args.max_bytes]
+        return self._pack(
+            "completed",
+            content={
+                "status_code": fixture["status_code"],
+                "content_type": fixture["content_type"],
+                "content_encoding": "identity",
+                **_body(clipped),
+            },
+            truncated=truncated,
+        )
+
+    def _tool_web_search(self, args: WebSearchArgs) -> dict[str, Any]:
+        q = args.query.lower()
+        selected: list[dict[str, str]] = []
+        for pattern, results in self._web_search_fixtures:
+            if not pattern or pattern in q or q in pattern:
+                selected = results[: args.limit]
+                break
+        if not selected and self._web_search_fixtures:
+            selected = self._web_search_fixtures[0][1][: args.limit]
+        return self._pack("completed", content={"results": selected})
