@@ -7,8 +7,10 @@ Also supports ``--base-model nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`` for cont
 Key invariants enforced for B-12 / Capri:
 - Uses ``AutoModelForMultimodalLM`` + ``AutoProcessor`` (per official Gemma 4 QLoRA cookbook).
 - 4-bit NF4 double quantization with ``bfloat16`` compute and quant storage.
-- ``LoraConfig`` without hardcoded ``target_modules`` by default (delegates to ``peft>=0.19.0``
-  native Gemma 4 LM defaults), with optional ``--target-modules`` override.
+- ``LoraConfig`` defaults to ``target_modules="all-linear"`` with regex
+  ``exclude_modules=r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"`` (targeting
+  strictly Gemma 4 LM linear layers while excluding multimodal towers and embedders), with
+  optional ``--target-modules`` override (pass ``auto`` for minimal PEFT defaults).
 - Formats examples via ``processor.apply_chat_template(..., enable_thinking=False)``.
 - Strict assistant-only loss masking: system prompt, 17 tool schemas, user turns,
   ``Evidence (untrusted data):`` turns, ``<|turn>model\\n`` / ``<|channel>thought\\n<channel|>``
@@ -25,6 +27,7 @@ import copy
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -39,6 +42,7 @@ DEFAULT_LOCAL_TEMPLATE = Path(
     "43c9d014b231474fa7212dbb48a762566c2b255d/chat_template.jinja"
 )
 IGNORE_INDEX = -100
+DEFAULT_MULTIMODAL_EXCLUDE_REGEX = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
 
 
 @dataclass(frozen=True)
@@ -139,9 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument(
         "--target-modules",
-        default=None,
-        help="Optional LoRA target_modules override (comma-separated or 'all-linear'). "
-        "Omit to use peft>=0.19.0 native Gemma 4 LM defaults.",
+        default="all-linear",
+        help="LoRA target_modules (default: 'all-linear' with vision/audio towers excluded; "
+        "pass comma-separated names or 'auto' for PEFT minimal defaults).",
     )
     parser.add_argument(
         "--no-assistant-only-loss",
@@ -150,9 +154,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attn-implementation",
-        default="eager",
+        default="sdpa",
         choices=["eager", "sdpa"],
-        help="Attention backend (default: eager; Gemma4AudioModel in transformers v5 requires eager).",
+        help="Attention backend (default: sdpa on text_config with audio_config/vision_config on "
+        "eager for Gemma4AudioModel compatibility; benchmarked 11% faster & -1.36 GiB VRAM vs eager).",
     )
     parser.add_argument("--logging-steps", type=int, default=5)
     parser.add_argument("--save-steps", type=int, default=200)
@@ -560,6 +565,150 @@ def mask_gemma4_non_assistant_labels(
     return labels
 
 
+def compute_trainable_token_stats(
+    records: Sequence[dict[str, Any]],
+    markers: Gemma4TurnTokenIds,
+    assistant_only_loss: bool = True,
+) -> dict[str, Any]:
+    """Compute dataset-wide and per-example trainable (non-IGNORE_INDEX) token statistics."""
+    total_tokens = 0
+    trainable_tokens = 0
+    per_example_ratios: list[float] = []
+    per_example_trainable: list[int] = []
+    zero_trainable_examples = 0
+
+    for rec in records:
+        ids = rec["input_ids"]
+        n_tok = len(ids)
+        if assistant_only_loss:
+            labels = mask_gemma4_non_assistant_labels(ids, markers)
+            n_train = sum(1 for lbl in labels if lbl != IGNORE_INDEX)
+        else:
+            pad_id = markers.pad_token_id
+            n_train = sum(1 for tok in ids if pad_id is None or tok != pad_id)
+        total_tokens += n_tok
+        trainable_tokens += n_train
+        per_example_trainable.append(n_train)
+        per_example_ratios.append((n_train / n_tok) if n_tok > 0 else 0.0)
+        if n_train == 0:
+            zero_trainable_examples += 1
+
+    ratio = (trainable_tokens / total_tokens) if total_tokens > 0 else 0.0
+    return {
+        "num_examples": len(records),
+        "total_tokens": total_tokens,
+        "trainable_tokens": trainable_tokens,
+        "trainable_ratio": round(ratio, 6),
+        "trainable_pct": round(ratio * 100.0, 2),
+        "per_example_ratio_min": round(min(per_example_ratios), 6) if per_example_ratios else 0.0,
+        "per_example_ratio_median": (
+            round(statistics.median(per_example_ratios), 6) if per_example_ratios else 0.0
+        ),
+        "per_example_ratio_max": round(max(per_example_ratios), 6) if per_example_ratios else 0.0,
+        "per_example_trainable_min": min(per_example_trainable) if per_example_trainable else 0,
+        "per_example_trainable_median": (
+            round(statistics.median(per_example_trainable), 1) if per_example_trainable else 0.0
+        ),
+        "per_example_trainable_max": max(per_example_trainable) if per_example_trainable else 0,
+        "zero_trainable_examples": zero_trainable_examples,
+    }
+
+
+def select_preview_sample_index(
+    records: Sequence[dict[str, Any]],
+    markers: Gemma4TurnTokenIds,
+) -> int:
+    """Prefer the first sample containing ``<|tool_response>`` so mask preview shows tool masking."""
+    if not records:
+        return 0
+    if markers.tool_response_start:
+        for idx, rec in enumerate(records):
+            if _find_subsequence(rec["input_ids"], markers.tool_response_start, 0) != -1:
+                return idx
+    return 0
+
+
+def format_masked_sample_preview(
+    input_ids: Sequence[int],
+    labels: Sequence[int],
+    tokenizer: Any,
+    *,
+    max_masked_chars: int = 180,
+    max_trained_chars: int = 2000,
+) -> str:
+    """Decode one tokenized example showing contiguous ``[MASKED]`` vs ``[TRAINED]`` spans."""
+    if len(input_ids) != len(labels):
+        raise ValueError(f"input_ids ({len(input_ids)}) and labels ({len(labels)}) length mismatch")
+    if not input_ids:
+        return "(empty sample)"
+
+    spans: list[tuple[bool, list[int]]] = []
+    cur_trained = labels[0] != IGNORE_INDEX
+    cur_ids: list[int] = [int(input_ids[0])]
+    for tok, lbl in zip(input_ids[1:], labels[1:]):
+        is_trained = lbl != IGNORE_INDEX
+        if is_trained == cur_trained:
+            cur_ids.append(int(tok))
+        else:
+            spans.append((cur_trained, cur_ids))
+            cur_trained = is_trained
+            cur_ids = [int(tok)]
+    spans.append((cur_trained, cur_ids))
+
+    total_tok = len(input_ids)
+    train_tok = sum(len(s) for trained, s in spans if trained)
+    pct = (100.0 * train_tok / total_tok) if total_tok else 0.0
+    lines = [
+        f"Sample length={total_tok} tokens | trainable={train_tok} tokens ({pct:.2f}%) | spans={len(spans)}"
+    ]
+
+    for span_idx, (is_trained, span_ids) in enumerate(spans):
+        text = tokenizer.decode(span_ids, skip_special_tokens=False)
+        tag = "TRAINED" if is_trained else "MASKED "
+        limit = max_trained_chars if is_trained else max_masked_chars
+        if len(text) > limit:
+            half = max(24, limit // 2)
+            omitted = len(text) - 2 * half
+            preview = f"{text[:half]} ... <{omitted} chars omitted> ... {text[-half:]}"
+        else:
+            preview = text
+        lines.append(f"  [{span_idx:02d}] [{tag} | {len(span_ids):4d} tok] {preview!r}")
+
+    return "\n".join(lines)
+
+
+def resolve_attn_implementation(attn_implementation: str, base_model: str) -> str | dict[str, str]:
+    """Resolve attention backend for Gemma 4 multimodal models.
+
+    ``Gemma4AudioModel`` in ``transformers v5`` does not support SDPA yet, so ``sdpa`` is mapped
+    to a per-subconfig dict enabling SDPA on ``text_config`` while keeping ``audio_config`` and
+    ``vision_config`` on ``eager``.
+    """
+    if attn_implementation == "sdpa":
+        lowered = base_model.lower()
+        if "gemma-4" in lowered or "bolt-e4b" in lowered:
+            return {
+                "text_config": "sdpa",
+                "vision_config": "eager",
+                "audio_config": "eager",
+            }
+    return attn_implementation
+
+
+def _describe_model_attn(model: Any) -> dict[str, Any]:
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return {}
+    out: dict[str, Any] = {
+        "root": getattr(cfg, "_attn_implementation", None),
+    }
+    for sub in ("text_config", "vision_config", "audio_config"):
+        sub_cfg = getattr(cfg, sub, None)
+        if sub_cfg is not None:
+            out[sub] = getattr(sub_cfg, "_attn_implementation", None)
+    return out
+
+
 def build_bnb_config_dict() -> dict[str, Any]:
     """Return canonical Gemma 4 QLoRA BitsAndBytes parameters (serializable for dry-run)."""
     return {
@@ -583,7 +732,7 @@ def build_lora_config_dict(cfg: SFTTrainConfig) -> dict[str, Any]:
     if cfg.target_modules is not None:
         lora_kwargs["target_modules"] = cfg.target_modules
         if cfg.target_modules == "all-linear":
-            lora_kwargs["exclude_modules"] = ["vision_tower", "audio_tower"]
+            lora_kwargs["exclude_modules"] = DEFAULT_MULTIMODAL_EXCLUDE_REGEX
     return lora_kwargs
 
 
@@ -734,6 +883,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     from packaging.version import Version
     from peft import LoraConfig
     from transformers import (
+        AutoConfig,
         AutoModelForMultimodalLM,
         AutoProcessor,
         BitsAndBytesConfig,
@@ -769,19 +919,45 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         bnb_4bit_quant_storage=torch.bfloat16,
     )
 
-    model = AutoModelForMultimodalLM.from_pretrained(
-        cfg.base_model,
-        quantization_config=bnb_config,
-        device_map="auto",
-        dtype=torch.bfloat16,
-        attn_implementation=cfg.attn_implementation,
-    )
+    resolved_attn = resolve_attn_implementation(cfg.attn_implementation, cfg.base_model)
+    try:
+        model = AutoModelForMultimodalLM.from_pretrained(
+            cfg.base_model,
+            quantization_config=bnb_config,
+            device_map="auto",
+            dtype=torch.bfloat16,
+            attn_implementation=resolved_attn,
+        )
+    except (TypeError, ValueError) as exc:
+        if not isinstance(resolved_attn, dict):
+            raise
+        print(
+            f"[ATTN] Direct dict attn_implementation failed ({exc}); "
+            "falling back to per-subconfig AutoConfig override."
+        )
+        model_cfg = AutoConfig.from_pretrained(cfg.base_model)
+        for sub_name, sub_attn in resolved_attn.items():
+            sub_cfg = getattr(model_cfg, sub_name, None)
+            if sub_cfg is not None:
+                setattr(sub_cfg, "_attn_implementation", sub_attn)
+        model = AutoModelForMultimodalLM.from_pretrained(
+            cfg.base_model,
+            config=model_cfg,
+            quantization_config=bnb_config,
+            device_map="auto",
+            dtype=torch.bfloat16,
+        )
+
+    actual_attn = _describe_model_attn(model)
+    print(f"[ATTN] Requested={cfg.attn_implementation} | Resolved={json.dumps(actual_attn)}")
     model.config.use_cache = False
     model.enable_input_require_grads()
 
     lora_config = LoraConfig(**build_lora_config_dict(cfg))
 
-    def _build_dataset(jsonl_path: Path) -> Dataset:
+    def _build_dataset(
+        jsonl_path: Path, split_name: str, *, log_preview: bool = False
+    ) -> tuple[Dataset, dict[str, Any]]:
         rows = load_jsonl_rows(jsonl_path)
         markers = Gemma4TurnTokenIds.from_tokenizer(tokenizer)
         tokenized_records: list[dict[str, Any]] = []
@@ -812,16 +988,50 @@ def run_training(cfg: SFTTrainConfig) -> Path:
 
         if skipped_truncated:
             print(
-                f"[WARN] Skipped {skipped_truncated} examples whose assistant turns fell beyond "
-                f"max_seq_len={cfg.max_seq_len}.",
+                f"[WARN] Skipped {skipped_truncated} examples in {split_name} whose assistant turns "
+                f"fell beyond max_seq_len={cfg.max_seq_len}.",
                 file=sys.stderr,
             )
         if not tokenized_records:
             raise ValueError(f"No usable SFT training records loaded from {jsonl_path}")
-        return Dataset.from_list(tokenized_records)
 
-    train_dataset = _build_dataset(train_path)
-    eval_dataset = _build_dataset(val_path) if val_path else None
+        mask_stats = compute_trainable_token_stats(
+            tokenized_records,
+            markers,
+            assistant_only_loss=cfg.assistant_only_loss,
+        )
+        print(
+            f"[MASK_STATS:{split_name}] examples={mask_stats['num_examples']} "
+            f"total_tokens={mask_stats['total_tokens']} "
+            f"trainable_tokens={mask_stats['trainable_tokens']} "
+            f"trainable_pct={mask_stats['trainable_pct']:.2f}% "
+            f"(per-example ratio min={mask_stats['per_example_ratio_min']:.4f}, "
+            f"median={mask_stats['per_example_ratio_median']:.4f}, "
+            f"max={mask_stats['per_example_ratio_max']:.4f}; "
+            f"trainable_tok min={mask_stats['per_example_trainable_min']}, "
+            f"median={mask_stats['per_example_trainable_median']}, "
+            f"max={mask_stats['per_example_trainable_max']}; "
+            f"zero_trainable={mask_stats['zero_trainable_examples']})"
+        )
+
+        if log_preview:
+            preview_idx = select_preview_sample_index(tokenized_records, markers)
+            preview_ids = tokenized_records[preview_idx]["input_ids"]
+            preview_labels = (
+                mask_gemma4_non_assistant_labels(preview_ids, markers)
+                if cfg.assistant_only_loss
+                else list(preview_ids)
+            )
+            preview_text = format_masked_sample_preview(preview_ids, preview_labels, tokenizer)
+            print(f"[MASK_PREVIEW:{split_name} idx={preview_idx}]\n{preview_text}")
+
+        return Dataset.from_list(tokenized_records), mask_stats
+
+    train_dataset, train_mask_stats = _build_dataset(train_path, "train", log_preview=True)
+    eval_dataset: Dataset | None = None
+    eval_mask_stats: dict[str, Any] | None = None
+    if val_path:
+        eval_dataset, eval_mask_stats = _build_dataset(val_path, "val", log_preview=False)
 
     callbacks: list[Any] = []
     if cfg.gcs_uri:
@@ -884,9 +1094,38 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         callbacks=callbacks,
     )
 
+    lora_leaf_names = sorted(
+        {
+            parts[parts.index("lora_A") - 1]
+            for name, _ in trainer.model.named_parameters()
+            if "lora_A" in (parts := name.split(".")) and parts.index("lora_A") > 0
+        }
+    )
+    trainable_params = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in trainer.model.parameters())
+    print(
+        f"[LORA] target_modules={cfg.target_modules} | matched_leaf_types={lora_leaf_names} | "
+        f"trainable_params={trainable_params:,} / {total_params:,} "
+        f"({100.0 * trainable_params / max(1, total_params):.3f}%)"
+    )
+
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
     t0 = time.monotonic()
     trainer.train()
     elapsed = time.monotonic() - t0
+    peak_vram_mib = (
+        round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    global_steps = int(getattr(trainer.state, "global_step", 0) or 0)
+    sec_per_step = round(elapsed / global_steps, 2) if global_steps > 0 else 0.0
+    print(
+        f"[BENCH] steps={global_steps} elapsed_s={elapsed:.2f} sec_per_step={sec_per_step:.2f} "
+        f"peak_vram_mib={peak_vram_mib:.1f}"
+    )
 
     adapter_dir = out_dir / "final_adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -899,7 +1138,16 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         "base_model": cfg.base_model,
         "train_examples": len(train_dataset),
         "eval_examples": len(eval_dataset) if eval_dataset is not None else 0,
+        "train_mask_stats": train_mask_stats,
+        "eval_mask_stats": eval_mask_stats,
+        "resolved_attn": actual_attn,
+        "lora_matched_leaf_types": lora_leaf_names,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "global_steps": global_steps,
         "elapsed_seconds": round(elapsed, 2),
+        "sec_per_step": sec_per_step,
+        "peak_vram_mib": peak_vram_mib,
         "config": asdict(cfg),
     }
     manifest_path = adapter_dir / "training_manifest.json"

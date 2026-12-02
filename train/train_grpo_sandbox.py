@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
+DEFAULT_MULTIMODAL_EXCLUDE_REGEX = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
 DEFAULT_TOOLS_CONTRACT = (
     Path(__file__).resolve().parent.parent / "contracts" / "b12_tools.json"
 )
@@ -1106,8 +1107,16 @@ def build_lora_config_dict(cfg: GRPOTrainConfig) -> dict[str, Any]:
     if cfg.target_modules is not None:
         lora_kwargs["target_modules"] = cfg.target_modules
         if cfg.target_modules == "all-linear":
-            lora_kwargs["exclude_modules"] = ["vision_tower", "audio_tower"]
+            lora_kwargs["exclude_modules"] = DEFAULT_MULTIMODAL_EXCLUDE_REGEX
     return lora_kwargs
+
+
+def resolve_attn_implementation(attn_implementation: str, base_model: str) -> str | dict[str, str]:
+    if attn_implementation == "sdpa":
+        lowered = base_model.lower()
+        if "gemma-4" in lowered or "bolt-e4b" in lowered:
+            return {"text_config": "sdpa", "vision_config": "eager", "audio_config": "eager"}
+    return attn_implementation
 
 
 def _zeros_like_tensor(tensor: Any) -> Any:
@@ -1191,7 +1200,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attn-implementation",
-        default="eager",
+        default="sdpa",
         choices=["eager", "sdpa"],
     )
     parser.add_argument("--logging-steps", type=int, default=5)
@@ -1414,13 +1423,14 @@ def run_training(cfg: GRPOTrainConfig) -> Path:
     grpo_extra_kwargs: dict[str, Any] = {}
     grpo_cfg_params = inspect.signature(GRPOConfig.__init__).parameters
 
+    resolved_attn = resolve_attn_implementation(cfg.attn_implementation, cfg.base_model)
     if cfg.adapter_mode == "merge":
         # Merge SFT/DPO LoRA into BF16 base, then train fresh GRPO LoRA (implicit KL ref = merged SFT/DPO)
         base_model = AutoModelForMultimodalLM.from_pretrained(
             cfg.base_model,
             device_map="auto",
             dtype=torch.bfloat16,
-            attn_implementation=cfg.attn_implementation,
+            attn_implementation=resolved_attn,
         )
         if adapter_local is not None:
             merged_peft = PeftModel.from_pretrained(base_model, str(adapter_local))
@@ -1443,7 +1453,7 @@ def run_training(cfg: GRPOTrainConfig) -> Path:
             quantization_config=bnb_config,
             device_map="auto",
             dtype=torch.bfloat16,
-            attn_implementation=cfg.attn_implementation,
+            attn_implementation=resolved_attn,
         )
         base_model.config.use_cache = False
         base_model.enable_input_require_grads()

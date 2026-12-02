@@ -39,30 +39,54 @@ def test_sft_config_defaults_and_nemotron_override() -> None:
     assert cfg.eval_steps == 200
     assert cfg.enable_thinking is False
     assert cfg.assistant_only_loss is True
-    assert cfg.target_modules is None  # uses peft>=0.19.0 native Gemma 4 defaults
+    assert cfg.attn_implementation == "sdpa"
+    assert cfg.target_modules == "all-linear"  # v1 default: all LM linear layers
 
+    expected_exclude = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
     lora_dict = train_sft_qlora.build_lora_config_dict(cfg)
-    assert "target_modules" not in lora_dict
-    assert "exclude_modules" not in lora_dict
+    assert lora_dict["target_modules"] == "all-linear"
+    assert lora_dict["exclude_modules"] == expected_exclude
     assert lora_dict["r"] == 16
     assert lora_dict["lora_alpha"] == 32
+
+    import re
+
+    assert re.match(expected_exclude, "model.audio_tower.layers.0.self_attn.relative_k_proj")
+    assert re.match(expected_exclude, "model.vision_tower.layers.0.mlp.linear")
+    assert re.match(expected_exclude, "model.embed_vision.embedding_projection")
+    assert re.match(expected_exclude, "model.embed_audio.embedding_projection")
+    assert not re.match(expected_exclude, "model.language_model.layers.0.self_attn.q_proj")
+    assert not re.match(expected_exclude, "model.language_model.layers.0.mlp.gate_proj")
+
+    auto_sft = train_sft_qlora.parse_args(["--target-modules", "auto", "--dry-run"])
+    assert auto_sft.target_modules is None
+    auto_lora = train_sft_qlora.build_lora_config_dict(auto_sft)
+    assert "target_modules" not in auto_lora
+    assert "exclude_modules" not in auto_lora
 
     all_linear_sft = train_sft_qlora.parse_args(["--target-modules", "all-linear", "--dry-run"])
     all_linear_lora = train_sft_qlora.build_lora_config_dict(all_linear_sft)
     assert all_linear_lora["target_modules"] == "all-linear"
-    assert all_linear_lora["exclude_modules"] == ["vision_tower", "audio_tower"]
+    assert all_linear_lora["exclude_modules"] == expected_exclude
+
+    # Attention backend resolution: sdpa targets text_config only (audio_config stays eager)
+    assert train_sft_qlora.resolve_attn_implementation("eager", "google/gemma-4-E4B-it") == "eager"
+    assert train_sft_qlora.resolve_attn_implementation("sdpa", "google/gemma-4-E4B-it") == {
+        "text_config": "sdpa",
+        "vision_config": "eager",
+        "audio_config": "eager",
+    }
 
     all_linear_dpo = train_dpo.parse_args(["--target-modules", "all-linear", "--dry-run"])
-    assert train_dpo.build_lora_config_dict(all_linear_dpo)["exclude_modules"] == [
-        "vision_tower",
-        "audio_tower",
-    ]
+    assert train_dpo.build_lora_config_dict(all_linear_dpo)["exclude_modules"] == expected_exclude
+    assert all_linear_dpo.attn_implementation == "sdpa"
 
     all_linear_grpo = train_grpo_sandbox.parse_args(["--target-modules", "all-linear", "--dry-run"])
-    assert train_grpo_sandbox.build_lora_config_dict(all_linear_grpo)["exclude_modules"] == [
-        "vision_tower",
-        "audio_tower",
-    ]
+    assert (
+        train_grpo_sandbox.build_lora_config_dict(all_linear_grpo)["exclude_modules"]
+        == expected_exclude
+    )
+    assert all_linear_grpo.attn_implementation == "sdpa"
 
     # flash_attention_2 is disallowed on Gemma 4 (global_head_dim=512)
     with pytest.raises(SystemExit):
@@ -223,6 +247,67 @@ def test_gemma4_assistant_only_loss_masks_prompt_thought_and_tool_response() -> 
         template_path=Path("/nonexistent/template.jinja"),
     )
     assert "response:file_read" in fallback_rendered
+
+
+def test_trainable_token_stats_and_masked_sample_preview() -> None:
+    markers = train_sft_qlora.Gemma4TurnTokenIds(
+        model_turn_start=(10, 11),
+        turn_end=(99,),
+        empty_thought_prefix=(12, 13),
+        tool_response_start=(30,),
+        tool_response_end=(31,),
+        pad_token_id=0,
+    )
+    records = [
+        # Sample 0: no tool response (3 trained / 8 total)
+        {"input_ids": [1, 2, 10, 11, 12, 13, 50, 51, 99]},
+        # Sample 1: has tool_response (6 trained / 17 total)
+        {"input_ids": [1, 2, 10, 11, 12, 13, 20, 21, 30, 40, 41, 31, 50, 51, 52, 99]},
+    ]
+    stats = train_sft_qlora.compute_trainable_token_stats(records, markers, assistant_only_loss=True)
+    assert stats["num_examples"] == 2
+    assert stats["total_tokens"] == 9 + 16
+    assert stats["trainable_tokens"] == 3 + 6
+    assert stats["trainable_pct"] == pytest.approx(36.0)
+    assert stats["zero_trainable_examples"] == 0
+    assert stats["per_example_trainable_min"] == 3
+    assert stats["per_example_trainable_max"] == 6
+
+    # Prefers sample 1 because it contains <|tool_response>
+    assert train_sft_qlora.select_preview_sample_index(records, markers) == 1
+
+    class _Tok:
+        _vocab = {
+            1: "SYS",
+            2: "USR",
+            10: "<|turn>model",
+            11: "\n",
+            12: "<|channel>thought\n",
+            13: "<channel|>",
+            20: "<|tool_call>",
+            21: "<tool_call|>",
+            30: "<|tool_response>",
+            40: "RESULT",
+            41: "OK",
+            31: "<tool_response|>",
+            50: "Done",
+            51: ".",
+            52: "!",
+            99: "<turn|>",
+        }
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(self._vocab.get(i, f"<{i}>") for i in ids)
+
+    ids = records[1]["input_ids"]
+    labels = train_sft_qlora.mask_gemma4_non_assistant_labels(ids, markers)
+    preview = train_sft_qlora.format_masked_sample_preview(ids, labels, _Tok())
+    assert "trainable=6 tokens (37.50%)" in preview
+    assert "[MASKED " in preview
+    assert "[TRAINED" in preview
+    assert "<|tool_call><tool_call|>" in preview
+    assert "<|tool_response>RESULTOK<tool_response|>" in preview
+    assert "Done.!<turn|>" in preview
 
 
 def test_sft_collators_and_dpo_grpo_inject_mm_token_type_ids(
