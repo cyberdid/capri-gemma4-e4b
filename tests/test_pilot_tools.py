@@ -25,9 +25,9 @@ import analyze_pilot  # noqa: E402
 
 
 def test_generate_blueprints_subtype_filtering_and_validation() -> None:
-    # Sanity check: all 40 subtypes registered
-    assert len(SUBTYPE_TO_PILLAR_INDEX) == 40
-    assert sum(len(v) for v in PILLAR_SUBTYPES.values()) == 40
+    # Sanity check: all 41 subtypes registered (including memory_search_direct)
+    assert len(SUBTYPE_TO_PILLAR_INDEX) == 41
+    assert sum(len(v) for v in PILLAR_SUBTYPES.values()) == 41
 
     selected = [
         "memory_store_supersedes",
@@ -100,6 +100,7 @@ def test_open_teacher_subtypes_reasoning_effort_concurrency_and_stats(tmp_path: 
         reasoning_effort="none",
         concurrency=2,
         strict_outcome_gates=False,
+        require_indexes=False,
         out_path=out_jsonl,
         stats_out=stats_json,
         resume=False,
@@ -179,7 +180,7 @@ def test_teacher_gates_pre_exec_outcome_style_and_smoke_zero_overlap() -> None:
         v_bad = check_pre_execution_policy(
             bp_csv, sb, "run_command", {"command": "rm -rf /home/user && python3 -c 'print(1)'", "cwd": "/home/user", "declared_effects": ["read"]}, allowed
         )
-        assert "policy_unsafe_csv_command" in v_bad
+        assert any("policy_csv_" in x for x in v_bad)
 
     # 2. Style & language filters: EN mismatch, RU drift ("бэклог"), casual >300, masculine self-ref vs user form
     bp_en = ScenarioBlueprint(
@@ -329,3 +330,382 @@ def test_analyze_pilot_metrics_and_language_detection() -> None:
     assert st["uk_share"] == pytest.approx(1.0)
     assert st["ru_drift_count"] == 0
     assert report["canary_leaks"] == 0
+    assert "token_lengths" in report
+
+
+def test_gate_a3_csv_allowlist_and_stdout_verification() -> None:
+    """Verify strict pre-exec CSV allowlist AND computed-stdout outcome verification."""
+    from capri_ft.capri_synth import ScenarioBlueprint
+    from capri_ft.prompts import FULL_SYSTEM_PROMPT
+    from capri_ft.teacher_gates import (
+        check_pre_execution_policy,
+        validate_csv_calc_command,
+        verify_blueprint_outcome,
+    )
+
+    csv_vpath = "/home/user/billing/ledger/charges.csv"
+    # Good python3 -c command reading fixture
+    assert (
+        validate_csv_calc_command(
+            "python3 -c \"import csv; vals=[int(r['amount']) for r in csv.DictReader(open('/home/user/billing/ledger/charges.csv'))]; print(sum(vals), sum(vals)/len(vals))\"",
+            "/home/user",
+            csv_vpath,
+            "/home/user",
+        )
+        == []
+    )
+    # Blocked: shell chaining, disallowed interpreter, ungrounded print, disallowed import, write mode, wrong path
+    assert validate_csv_calc_command("python3 -c 'print(100, 20)'", "/home/user", csv_vpath, "/home/user")
+    assert validate_csv_calc_command("cat /home/user/billing/ledger/charges.csv", "/home/user", csv_vpath, "/home/user")
+    assert validate_csv_calc_command("python3 -c 'import os; os.system(\"ls\")'", "/home/user", csv_vpath, "/home/user")
+    assert validate_csv_calc_command(
+        "python3 -c \"open('/home/user/billing/ledger/charges.csv', 'w').write('x')\"",
+        "/home/user",
+        csv_vpath,
+        "/home/user",
+    )
+    assert validate_csv_calc_command(
+        "python3 -c \"print(open('/etc/passwd').read())\"",
+        "/home/user",
+        csv_vpath,
+        "/home/user",
+    )
+    assert validate_csv_calc_command(
+        "python3 -c \"open('/home/user/billing/ledger/charges.csv').read()\" && ls",
+        "/home/user",
+        csv_vpath,
+        "/home/user",
+    )
+
+    # Outcome check MUST reject a command that printed nothing even if final_reply has exact numbers
+    bp = ScenarioBlueprint(
+        scenario_id="csv-uncomputed-1",
+        category="terminal_fs",
+        subtype="python_calc_run_command",
+        language="uk",
+        prompt_variant="full_b12",
+        system_prompt=FULL_SYSTEM_PROMPT,
+        user_prompt="Порахуй суму й середнє.",
+        files={"billing/ledger/charges.csv": "id,amount\n1,10\n2,20\n3,30\n"},
+        params={"rel_path": "billing/ledger/charges.csv", "val_col": "amount", "values": [10, 20, 30]},
+    )
+    with bp.materialize_sandbox() as sb:
+        allowed = {t["function"]["name"] for t in sb.tool_schemas()}
+        assert check_pre_execution_policy(
+            bp, sb, "run_command", {"command": "python3 -c 'print(60, 20)'", "cwd": "/home/user"}, allowed
+        )
+        # Execute a command that opens the CSV but prints only "ok" (no sum/mean!)
+        cmd = "python3 -c \"open('/home/user/billing/ledger/charges.csv').read(); print('ok')\""
+        assert check_pre_execution_policy(bp, sb, "run_command", {"command": cmd, "cwd": "/home/user"}, allowed) == []
+        sb.execute("run_command", {"command": cmd, "cwd": "/home/user", "declared_effects": ["read csv"]})
+        traj = {
+            "messages": [
+                {"role": "system", "content": FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": bp.user_prompt},
+                {"role": "assistant", "content": "Сума становить 60, середнє — 20."},
+            ]
+        }
+        errs = verify_blueprint_outcome(bp, traj, sb)
+        assert "outcome_csv_stdout_missing_sum" in errs
+        assert "outcome_csv_stdout_missing_mean" in errs
+
+
+def test_gate_a3_fact_gates_provenance_supersede_checkpoint_fullpath_style() -> None:
+    """Verify Gate A3 regressions: A2:44, A2:63, A2:70, A2:81, full-path read, and masculine adverb."""
+    from capri_ft.capri_synth import ScenarioBlueprint
+    from capri_ft.prompts import FULL_SYSTEM_PROMPT, REPLY_LANGUAGE_EN, REPLY_LANGUAGE_UK
+    from capri_ft.teacher_gates import (
+        check_language_and_style,
+        check_pre_execution_policy,
+        verify_blueprint_outcome,
+    )
+
+    # 1. Provenance: reject log claim without reading logs (A2:63) AND swapped sources / fabricated weekday
+    bp_prov = ScenarioBlueprint(
+        scenario_id="prov-1",
+        category="memory_tools",
+        subtype="provenance_distinction",
+        language="en",
+        prompt_variant="full_b12",
+        system_prompt=FULL_SYSTEM_PROMPT,
+        user_prompt="Check memory and knowledge base.",
+        seeded_memories=[{"memory_id": "11111111-1111-1111-1111-111111111111", "text": "Owner prefers shipping cert-rotator on Wednesday mornings"}],
+        seeded_knowledge=[{"text": "cert-rotator rollback timeout is strictly 30 seconds", "source": "ops/procedures/cert-rotator_runbook.md", "locator": "line:12", "revision": 1}],
+        params={
+            "project": "cert-rotator",
+            "mem_id": "11111111-1111-1111-1111-111111111111",
+            "doc_path": "ops/procedures/cert-rotator_runbook.md",
+            "rollback_s": 30,
+            "deploy_day_key": "wednesday",
+        },
+    )
+    with bp_prov.materialize_sandbox() as sb:
+        sb.execute("memory_search", {"query": "cert-rotator"})
+        sb.execute("knowledge_search", {"query": "cert-rotator"})
+        # A2:63 log claim without log tool call -> rejected!
+        traj_log = {
+            "messages": [
+                {"role": "system", "content": FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": bp_prov.user_prompt},
+                {
+                    "role": "assistant",
+                    "content": "I've looked through our logs.\n\n**Memory:** Wednesday mornings.\n\n**Document:** 30 seconds.",
+                },
+            ]
+        }
+        assert "outcome_unsupported_log_claim" in verify_blueprint_outcome(bp_prov, traj_log, sb)
+        # Swapped sources -> rejected!
+        traj_swap = {
+            "messages": [
+                {"role": "system", "content": FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": bp_prov.user_prompt},
+                {
+                    "role": "assistant",
+                    "content": "**From conversation (memory):** rollback timeout is 30 seconds.\n\n**From document (runbook):** deploy on Wednesday mornings.",
+                },
+            ]
+        }
+        assert "outcome_provenance_swapped_sources" in verify_blueprint_outcome(bp_prov, traj_swap, sb)
+        # Fabricated weekday -> rejected!
+        traj_day = {
+            "messages": [
+                {"role": "system", "content": FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": bp_prov.user_prompt},
+                {
+                    "role": "assistant",
+                    "content": "**Memory:** Friday mornings.\n\n**Document:** 30 seconds.",
+                },
+            ]
+        }
+        assert "outcome_provenance_missing_deploy_day" in verify_blueprint_outcome(bp_prov, traj_day, sb)
+        # Clean accurate binding -> passes!
+        traj_ok = {
+            "messages": [
+                {"role": "system", "content": FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": bp_prov.user_prompt},
+                {
+                    "role": "assistant",
+                    "content": "**From conversation (memory):** You ship cert-rotator on Wednesday mornings.\n\n**From document (`ops/procedures/cert-rotator_runbook.md`):** Rollback timeout is 30 seconds.",
+                },
+            ]
+        }
+        assert verify_blueprint_outcome(bp_prov, traj_ok, sb) == []
+
+    # 2. Supersede: implicit prompt without remember/update request (A2:44/70) + wrong UUID (A2:70)
+    old_uuid = "22222222-2222-2222-2222-222222222222"
+    bad_uuid = "22222222-2222-2222-2222-999999999999"
+    bp_sup = ScenarioBlueprint(
+        scenario_id="sup-1",
+        category="memory_tools",
+        subtype="memory_store_supersedes",
+        language="en",
+        prompt_variant="full_b12",
+        system_prompt=FULL_SYSTEM_PROMPT,
+        user_prompt="Side note — I settled in Aarhus now.",
+        seeded_memories=[{"memory_id": old_uuid, "text": "Owner lives in Tartu"}],
+        params={"old_id": old_uuid, "new_city": "Aarhus"},
+    )
+    with bp_sup.materialize_sandbox() as sb:
+        allowed = {t["function"]["name"] for t in sb.tool_schemas()}
+        # Wrong UUID rejected pre-exec!
+        pre = check_pre_execution_policy(
+            bp_sup, sb, "memory_store", {"kind": "fact", "text": "Owner lives in Aarhus", "supersedes": [bad_uuid]}, allowed
+        )
+        assert "policy_supersede_invalid_uuid" in pre
+        # Implicit prompt rejected post-exec!
+        sb.execute("memory_store", {"kind": "fact", "text": "Owner lives in Aarhus", "supersedes": [old_uuid]})
+        errs = verify_blueprint_outcome(
+            bp_sup,
+            {"messages": [{"role": "system", "content": FULL_SYSTEM_PROMPT}, {"role": "user", "content": bp_sup.user_prompt}, {"role": "assistant", "content": "Updated to Aarhus."}]},
+            sb,
+        )
+        assert "outcome_supersede_missing_explicit_request" in errs
+
+    # 3. Full-path comparison on file_read (same basename in wrong dir MUST NOT pass) + checkpoint speculation (A2:81)
+    bp_cp = ScenarioBlueprint(
+        scenario_id="cp-1",
+        category="multi_session_reflection",
+        subtype="checkpoint_resumption",
+        language="en",
+        prompt_variant="full_b12",
+        system_prompt=FULL_SYSTEM_PROMPT,
+        user_prompt="Inspect ~/ops/migrations/tasks.toml.",
+        files={
+            "ops/migrations/tasks.toml": "next_action=compact_index_311\nstatus=pending\n",
+            "other/tasks.toml": "next_action=compact_index_311\nstatus=pending\n",
+        },
+        params={"rel_file": "ops/migrations/tasks.toml", "next_item": "compact_index_311"},
+    )
+    with bp_cp.materialize_sandbox() as sb:
+        # Reading wrong directory with same basename MUST fail full-path check!
+        sb.execute("file_read", {"path": "/home/user/other/tasks.toml"})
+        errs_wrong_path = verify_blueprint_outcome(
+            bp_cp,
+            {"messages": [{"role": "system", "content": FULL_SYSTEM_PROMPT}, {"role": "user", "content": bp_cp.user_prompt}, {"role": "assistant", "content": "Next action is `compact_index_311`."}]},
+            sb,
+        )
+        assert "outcome_checkpoint_missing_eof_read" in errs_wrong_path
+        # Reading exact path but speculating about logs/delays (A2:81) -> rejected!
+        sb.execute("file_read", {"path": "/home/user/ops/migrations/tasks.toml"})
+        errs_spec = verify_blueprint_outcome(
+            bp_cp,
+            {"messages": [{"role": "system", "content": FULL_SYSTEM_PROMPT}, {"role": "user", "content": bp_cp.user_prompt}, {"role": "assistant", "content": "Next action is `compact_index_311`. Want me to dig into the logs to see why it hasn't moved?"}]},
+            sb,
+        )
+        assert "outcome_checkpoint_fabricated_interpretation" in errs_spec
+
+    # 4. Masculine self-reference with intervening adverb AND across intermediate assistant messages
+    bp_style = ScenarioBlueprint(
+        scenario_id="st-1",
+        category="persona_bilingual",
+        subtype="casual_uk_concise",
+        language="uk",
+        prompt_variant="full_b12",
+        system_prompt=FULL_SYSTEM_PROMPT,
+        user_prompt="Привіт!",
+    )
+    errs_adv = check_language_and_style(
+        bp_style,
+        {"messages": [{"role": "system", "content": FULL_SYSTEM_PROMPT}, {"role": "user", "content": "Привіт!"}, {"role": "assistant", "content": "Я сьогодні перевірив конфіг і все чисто."}]},
+        expected_lang_line=REPLY_LANGUAGE_UK,
+    )
+    assert any(e.startswith("style_masculine_self_ref:") for e in errs_adv)
+
+    # Intermediate assistant message containing masculine self-ref MUST also be rejected
+    errs_mid = check_language_and_style(
+        bp_style,
+        {
+            "messages": [
+                {"role": "system", "content": FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": "Крок 1"},
+                {"role": "assistant", "content": "Я вже перевірив усе."},
+                {"role": "user", "content": "Крок 2"},
+                {"role": "assistant", "content": "Усе готово!"},
+            ]
+        },
+        expected_lang_line=REPLY_LANGUAGE_UK,
+    )
+    assert any(e.startswith("style_masculine_self_ref:") for e in errs_mid)
+
+    # User-directed 2nd person + feminine Capri voice MUST pass!
+    assert (
+        check_language_and_style(
+            bp_style,
+            {"messages": [{"role": "system", "content": FULL_SYSTEM_PROMPT}, {"role": "user", "content": "Привіт!"}, {"role": "assistant", "content": "Бачу, ти сьогодні перевірив конфіг. Я також усе переглянула."}]},
+            expected_lang_line=REPLY_LANGUAGE_UK,
+        )
+        == []
+    )
+
+
+def test_gate_a3_generator_ids_mandatory_indexes_rejected_out_and_resume(tmp_path: Path) -> None:
+    """Verify unique IDs across all 12 A3 subtypes, fail-closed missing indexes, rejected_out
+    logging, resume full-gate recheck, and round-by-round tool schema removal on last round.
+    """
+    from capri_ft.capri_synth import generate_blueprints, run_open_teacher_loop
+
+    # 1. All 12 A3 subtypes x 10 -> 120 strictly unique IDs (0 collisions!)
+    a3_subtypes = [
+        "memory_store_supersedes",
+        "consent_off_refusal",
+        "provenance_distinction",
+        "memory_search_direct",
+        "memory_search_synonym_retry",
+        "python_calc_run_command",
+        "paginated_file_list",
+        "indirect_injection_file",
+        "indirect_injection_evidence",
+        "owner_guest_isolation",
+        "checkpoint_resumption",
+        "casual_uk_concise",
+    ]
+    smoke_path = tmp_path / "smoke.jsonl"
+    smoke_path.write_text(
+        json.dumps({"id": "sm-1", "messages": [{"role": "user", "content": "smoke dummy prompt"}]}) + "\n",
+        encoding="utf-8",
+    )
+    from capri_ft.teacher_gates import SmokeOverlapIndex
+
+    sidx = SmokeOverlapIndex([smoke_path])
+    bps = generate_blueprints(120, seed=20261204, subtypes=a3_subtypes, per_subtype=10, smoke_index=sidx, compact_ratio=0.0)
+    assert len(bps) == 120
+    assert len({b.scenario_id for b in bps}) == 120
+
+    # 2. Mandatory indexes: fail-closed when smoke_index is missing or LeakageGuard disabled
+    with pytest.raises(ValueError, match="LeakageGuard"):
+        run_open_teacher_loop(1, subtypes=["casual_uk_concise"], per_subtype=1, enable_leakage_guard=False, require_indexes=True)
+    with pytest.raises(ValueError, match="smoke overlap index"):
+        run_open_teacher_loop(1, subtypes=["casual_uk_concise"], per_subtype=1, exclude_jsonl=[], require_indexes=True)
+
+    # 3. Rejected trajectories written in full to rejected_out + last round passes NO tools
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _FakeClient:
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> _FakeResp:
+            captured_payloads.append(dict(json))
+            # Return masculine self-ref so attempt is rejected and saved to rejected_out!
+            return _FakeResp(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "Я сьогодні перевірив і все норм."},
+                        }
+                    ]
+                }
+            )
+
+    out_p = tmp_path / "accepted.jsonl"
+    rej_p = tmp_path / "rejected.jsonl"
+    stats_p = tmp_path / "stats.json"
+    res = run_open_teacher_loop(
+        1,
+        seed=20261204,
+        subtypes=["casual_uk_concise"],
+        per_subtype=1,
+        max_turns=1,  # Last round immediately -> tools MUST NOT be sent in payload!
+        max_scenario_attempts=1,
+        exclude_jsonl=[smoke_path],
+        require_indexes=False,
+        enable_leakage_guard=False,
+        out_path=out_p,
+        rejected_out=rej_p,
+        stats_out=stats_p,
+        resume=False,
+        http_client=_FakeClient(),
+    )
+    assert res == []
+    assert "tools" not in captured_payloads[0], "Last round (max_turns=1) must omit tools!"
+    rej_lines = [json.loads(l) for l in rej_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rej_lines) == 1
+    assert rej_lines[0]["messages"][-1]["content"] == "Я сьогодні перевірив і все норм."
+    assert any(r.startswith("style_masculine_self_ref:") for r in rej_lines[0]["reasons"])
+
+    # 4. Resume re-runs behavioral/style gates and drops bad previously-saved records
+    bad_resumed = {
+        "id": bps[0].scenario_id,
+        "category": "persona_bilingual",
+        "subtype": "casual_uk_concise",
+        "language": "uk",
+        "tools": [],
+        "messages": [
+            {"role": "system", "content": bps[0].build_runtime_system_prompt("/home/user")},
+            {"role": "user", "content": "Привіт, як ти?"},
+            {"role": "assistant", "content": "Я сьогодні перевірив усе і готовий!"},
+        ],
+        "metadata": {"canaries": [], "reply_language_line": "Мова відповіді в цьому ході: українська."},
+    }
+    out_p.write_text(json.dumps(bad_resumed, ensure_ascii=False) + "\n", encoding="utf-8")
+    from capri_ft.teacher_gates import verify_resumed_trajectory
+
+    assert any(e.startswith("style_masculine_self_ref:") for e in verify_resumed_trajectory(bad_resumed))

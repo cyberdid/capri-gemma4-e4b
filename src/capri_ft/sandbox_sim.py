@@ -10,6 +10,7 @@ or network outside the temporary sandbox directory.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 import re
@@ -702,7 +703,11 @@ class CapriSandbox:
         return [row["text"] for row in rows]
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        """Return visible tool schemas filtered by consent & capability grant (B-12 registry.py:189)."""
+        """Return visible tool schemas filtered by consent & capability grant (B-12 registry.py:189).
+
+        Dynamically aligns ``run_command.cwd``'s example path with ``self.virtual_home`` so tool
+        schema examples match the example's declared owner home directory.
+        """
         if not self.consent:
             return []
         contracts = load_b12_tool_contracts(include_hidden=False)
@@ -714,8 +719,34 @@ class CapriSandbox:
                 continue
             if self.allowed_tools is not None and name not in self.allowed_tools:
                 continue
-            schemas.append(entry["schema"])
+            schema = copy.deepcopy(entry["schema"])
+            if name == "run_command":
+                cwd_prop = (
+                    schema.get("function", {})
+                    .get("parameters", {})
+                    .get("properties", {})
+                    .get("cwd")
+                )
+                if isinstance(cwd_prop, dict):
+                    cwd_prop["description"] = f"Absolute working directory, e.g. {self.virtual_home}"
+            schemas.append(schema)
         return schemas
+
+    def tool_schemas_for_round(
+        self,
+        round_idx: int,
+        max_rounds: int,
+        *,
+        force_text: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return tool schemas for a specific model round (B-12 ``agent.py:915,931``).
+
+        B-12 recomputes visible schemas every round and passes ``[]`` on the last round
+        (``round_idx >= max_rounds``) or whenever ``force_text`` is active.
+        """
+        if round_idx >= max_rounds or force_text:
+            return []
+        return self.tool_schemas()
 
     # -- Path Boundary Helpers ------------------------------------------------
 
@@ -1149,9 +1180,10 @@ class CapriSandbox:
         def _row_has_term(row_text_lower: str, row_tokens: list[str], term: str) -> bool:
             if term in row_tokens:
                 return True
-            # Whole-token stem prefix fallback (mirrors B-12 FTS5 _forms without cross-word substring hits)
-            if len(term) >= 4:
-                stem = term[:-1] if len(term) >= 5 else term
+            # Mirror B-12 memory.py:216 (_forms): morphological/inflection expansion applies ONLY
+            # to Cyrillic tokens (never Latin prefix hits like 'sync' -> 'syncthing').
+            if len(term) >= 5 and any("\u0400" <= ch <= "\u04ff" for ch in term):
+                stem = term[:-1]
                 if any(tok.startswith(stem) for tok in row_tokens):
                     return True
             return False

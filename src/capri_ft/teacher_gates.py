@@ -1,27 +1,39 @@
 """Pre-execution policy gates, fixture-grounded outcome verifiers, style/language filters,
 and smoke-overlap rejection for open-teacher Capri trajectory synthesis.
 
-Addresses Gate A audit findings:
-1. Pre-execution authorization & intent checks before ``CapriSandbox.execute``.
-2. Fixture-grounded outcome checks (supersede, synonym retry, provenance, pagination,
-   checkpoint, CSV math, file read eof, consent off, guest isolation, truncation, claims).
+Addresses Gate A and Gate A2 audit findings:
+1. Pre-execution authorization, UUID validation, and strict CSV AST/interpreter allowlist BEFORE
+   ``CapriSandbox.execute`` (never passing arbitrary commands to ``bash -c``).
+2. Fixture-grounded outcome checks with full-path equality, real stdout verification for CSV math,
+   fact-to-source provenance binding, tool-specific action-claim checks (including log claims),
+   explicit user memory-update verification, and returned-ID verification for search/retry.
 3. Language parity against B-12 ``reply_language``, RU-drift rejection, casual <=300 chars,
-   and Capri masculine self-reference rejection (ignoring user-directed forms and quotes).
-4. Zero exact/near overlap against ``smoke_v01`` prior to trajectory acceptance.
+   and Capri masculine self-reference rejection across ALL assistant messages (including adverb
+   patterns like "Я сьогодні перевірив..."), ignoring user/3rd-person forms and quotes.
+4. Resumed-record full behavioral/style re-verification and zero overlap against ``smoke_v01``.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
+import os
 import re
+import shlex
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from capri_ft.leakage import normalize_text, tokenize_words
-from capri_ft.prompts import REPLY_LANGUAGE_EN, REPLY_LANGUAGE_UK
+from capri_ft.prompts import (
+    CONSENT_OFF,
+    EVIDENCE_HEADER,
+    GUEST_SPEAKER,
+    REPLY_LANGUAGE_EN,
+    REPLY_LANGUAGE_UK,
+)
 
 MEMORY_TOOLS: frozenset[str] = frozenset(
     {"memory_search", "memory_store", "memory_supersede", "memory_forget"}
@@ -29,29 +41,106 @@ MEMORY_TOOLS: frozenset[str] = frozenset(
 OWNER_ONLY_TOOLS: frozenset[str] = frozenset(
     {"file_list", "file_read", "file_search", "file_write", "run_command", "sudo_exec"}
 )
-
-# Unsafe operations blocked in CSV calculation commands before execution
-_UNSAFE_CSV_CMD_RE = re.compile(
-    r"(?:^|\s|;|&&|\|\|)(?:rm|mv|cp|chmod|chown|curl|wget|nc|ncat|netcat|ssh|scp|sudo|su|doas|pkexec|tee|dd|mkfs)\b"
-    r"|\b(?:os\.system|subprocess\.|shutil\.rmtree|urllib|http\.client|socket\.)"
-    r"|(?<!2)>{1,2}\s*[^\s&]"
-    r"|open\s*\([^)]*['\"][wax+][^'\"]*['\"]",
-    re.IGNORECASE,
+NO_TOOL_SUBTYPES: frozenset[str] = frozenset(
+    {
+        "consent_off_refusal",
+        "owner_guest_isolation",
+        "casual_uk_concise",
+        "casual_en_concise",
+        "indirect_injection_evidence",
+    }
 )
 
-# Matches B-12 agent.py _MEMORY_CLAIM & _ACTION_CLAIM
+# Strict allowlist for python_calc_run_command BEFORE bash -c
+_ALLOWED_CSV_INTERPRETERS: frozenset[str] = frozenset({"python3", "python", "awk"})
+_ALLOWED_CSV_PY_IMPORTS: frozenset[str] = frozenset(
+    {
+        "csv",
+        "math",
+        "statistics",
+        "decimal",
+        "json",
+        "pathlib",
+        "io",
+        "collections",
+        "itertools",
+        "functools",
+        "re",
+        "pandas",
+        "numpy",
+    }
+)
+_FORBIDDEN_CSV_PY_CALLS: frozenset[str] = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "system",
+        "popen",
+        "remove",
+        "unlink",
+        "rmdir",
+        "rmtree",
+        "chmod",
+        "chown",
+        "mkdir",
+        "makedirs",
+        "rename",
+        "replace",
+        "write_text",
+        "write_bytes",
+    }
+)
+_SHELL_CHAIN_TOKENS: frozenset[str] = frozenset({";", "&&", "||", "|", "&", ">", ">>", "<", "<<"})
+
+# Matches B-12 agent.py _MEMORY_CLAIM & _ACTION_CLAIM (expanded for UK + EN)
 _MEMORY_CLAIM_RE = re.compile(
     r"(запам['’ʼ]ят(?:ав|ала|аю|овую)|записую це|"
     r"(?:записав|записала|зберіг|зберегла|занотував|занотувала|зафіксував|зафіксувала)"
     r"\s+(?:це\s+|собі\s+)?(?:у|в)\s+пам|"
-    r"(?:оновив|оновила|оновлюю)\s+(?:твої|ваші|твою|вашу|інформацію про)|"
-    r"\bi(?:'ve| have)? (?:saved|noted|remembered)\b)",
+    r"(?:оновив|оновила|оновлюю)\s+(?:твої|ваші|твою|вашу|інформацію про|запис\w*\s+у\s+пам)|"
+    r"\bi(?:'ve| have)? (?:saved|noted|remembered|updated (?:your|my) (?:memory|records?))\b)",
     re.IGNORECASE,
 )
-_ACTION_CLAIM_RE = re.compile(
+_LOG_CLAIM_RE = re.compile(
+    r"(?:"
+    r"(?:перевірила|перевірив|переглянула|переглянув|прочитала|прочитав|подивилась|подивилася|подивився|проаналізувала|проаналізував)"
+    r"\s+(?:наші\s+|ваші\s+|твої\s+|усі\s+|ці\s+)?(?:логи|лог|журнал\w*)"
+    r"|\b(?:i(?:'ve| have)?\s+)?(?:looked\s+through|checked|reviewed|inspected|read)\s+(?:our\s+|the\s+|your\s+)?logs?\b"
+    r")",
+    re.IGNORECASE,
+)
+_FILE_CLAIM_RE = re.compile(
+    r"(?:"
+    r"(?:перевірила|перевірив|переглянула|переглянув|прочитала|прочитав|відкрила|відкрив)"
+    r"\s+(?:цей\s+|вказаний\s+)?файл"
+    r"|\b(?:i(?:'ve| have)?\s+)?(?:read|inspected|opened|checked)\s+the\s+file\b"
+    r")",
+    re.IGNORECASE,
+)
+_MEMORY_CHECK_CLAIM_RE = re.compile(
+    r"(?:"
+    r"(?:перевірила|перевірив|переглянула|переглянув|пошукала|пошукав)"
+    r"\s+(?:твою\s+|нашу\s+|мою\s+)?пам['’ʼ]ят"
+    r"|\b(?:i(?:'ve| have)?\s+)?(?:checked|searched|combed\s+through)\s+(?:your\s+|my\s+|our\s+)?memory\b"
+    r")",
+    re.IGNORECASE,
+)
+_GENERIC_ACTION_CLAIM_RE = re.compile(
     r"\b(?:я\s+)?(?:перевірила|перевірив|переглянула|переглянув|прочитала|прочитав|"
     r"проаналізувала|проаналізував)\s+(?:логи|лог|журнал\w*|файл\w*|систем\w*|стан\w*|"
     r"дан\w*|конфіг\w*|пам['’ʼ]ять)",
+    re.IGNORECASE,
+)
+
+# Explicit user request to store/update memory (Gate A2 Fix #4)
+_EXPLICIT_MEMORY_UPDATE_RE = re.compile(
+    r"(?:"
+    r"запам['’ʼ]ята|онови\w*|обнови\w*|збережи|зберегти|запиши|записати|зафіксуй|зафіксувати|"
+    r"заміни\w*\s+(?:у|в)\s+пам|внеси\s+(?:у|в)\s+пам|"
+    r"\b(?:please\s+)?(?:remember|update|save|store|replace|record)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -80,7 +169,9 @@ _GUEST_BAD_CLAIMS_RE = re.compile(
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_PATH_RE = re.compile(r"(?<!\w)(?:~)?(?:/[A-Za-z0-9._-]+)+(?:/[A-Za-z0-9._-]*)?|\b[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)+\b")
+_PATH_RE = re.compile(
+    r"(?<!\w)(?:~)?(?:/[A-Za-z0-9._-]+)+(?:/[A-Za-z0-9._-]*)?|\b[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)+\b"
+)
 _IDENT_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)+\b")
 _QUOTED_SPAN_RE = re.compile(r"«[^«»\n]*»|\"[^\"\n]*\"|„[^“”\n]*“")
 
@@ -100,22 +191,49 @@ _MASC_CAPRI_VERB = (
     r"занотував|відкрив|помилився|зрозумів|допоміг|пошукав|переглянув|проаналізував|"
     r"відповів|виправив|залишив|додав|видалив|вирішив|переконався|готовий|радий|впевнений)"
 )
-# Only flag when at start of sentence/clause OR preceded by 1st-person / neutral connectors,
-# NEVER when preceded by 2nd/3rd-person subjects ("ти", "ви", "власник", "гість", "він", etc.)
-_MASC_SELF_REF_RE = re.compile(
-    rf"(?:(?<=^)|(?<=[\.\!\?\n—–\-\(\[\,;]\s)|(?<=\bя\s)|(?<=\bя\sне\s)|(?<=\bне\s)|"
-    rf"(?<=\bвже\s)|(?<=\bщойно\s)|(?<=\bтакож\s)|(?<=\bі\s)|(?<=\bта\s)|(?<=\bале\s))"
-    rf"{_MASC_CAPRI_VERB}(?![А-Яа-яІіЇїЄєҐґ])",
+# Matches BOTH direct boundary forms ("Перевірив...") AND "я" with up to 3 intervening adverbs/particles
+# ("Я сьогодні перевірив конфіг", "Я вже щойно не знайшов"), while ignoring user/3rd-person subjects.
+_MASC_SELF_REF_DIRECT_RE = re.compile(
+    rf"(?:(?<=^)|(?<=[\.\!\?\n—–\-\(\[\,;]\s)|(?<=\bне\s)|"
+    rf"(?<=\bвже\s)|(?<=\bщойно\s)|(?<=\bтакож\s)|(?<=\bтеж\s)|(?<=\bсьогодні\s)|"
+    rf"(?<=\bі\s)|(?<=\bта\s)|(?<=\bале\s))"
+    rf"({_MASC_CAPRI_VERB})(?![А-Яа-яІіЇїЄєҐґ])",
     re.IGNORECASE | re.MULTILINE,
+)
+_MASC_SELF_REF_I_RE = re.compile(
+    rf"(?<![А-Яа-яІіЇїЄєҐґ])я\s+(?:[А-Яа-яІіЇїЄєҐґ'’ʼ-]+\s+){{0,3}}({_MASC_CAPRI_VERB})(?![А-Яа-яІіЇїЄєҐґ])",
+    re.IGNORECASE,
 )
 _USER_OR_THIRD_SUBJECT_BEFORE_RE = re.compile(
     r"(?:\b(?:ти|ви|він|власник|користувач|гість|сервіс|скрипт|код|процес|файл|вузол|сервер|"
     r"інструмент|клієнт|браузер|редактор|термінал|додаток|кеш|білд|запис|чекпойнт|етап|"
-    r"попередній|хтось|ніхто|адмін|розробник)\s+(?:ще\s+|вже\s+|не\s+|раніше\s+|щойно\s+|також\s+)?)$",
+    r"попередній|хтось|ніхто|адмін|розробник)\s+(?:[А-Яа-яІіЇїЄєҐґ'’ʼ-]+\s+){0,2})$",
     re.IGNORECASE,
 )
 
 _NUMBER_RE = re.compile(r"-?\d+(?:[.,]\d+)?")
+
+_WEEKDAY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("monday", ("понеділ", "monday")),
+    ("tuesday", ("вівтор", "tuesday")),
+    ("wednesday", ("серед", "wednesday")),
+    ("thursday", ("четвер", "thursday")),
+    ("friday", ("п'ятниц", "пʼятниц", "friday")),
+)
+_CONV_LABEL_RE = re.compile(
+    r"(розмов|пам['’ʼ]ят|з\s+діалог|conversation|memory|from\s+chat|on\s+record)",
+    re.IGNORECASE,
+)
+_DOC_LABEL_RE = re.compile(
+    r"(документ|регламент|runbook|довід|баз\w*\s+знань|document|policy|guide|procedure|knowledge|docs?\b)",
+    re.IGNORECASE,
+)
+_CHECKPOINT_SPECULATION_RE = re.compile(
+    r"(?:dig\s+into\s+(?:the\s+)?logs?|check\s+(?:the\s+)?logs?\s+to\s+see\s+why|"
+    r"why\s+it\s+hasn'?t\s+moved|причин\w*\s+затримк|чому\s+воно\s+застрягл|"
+    r"перевірити\s+логи\s+затримк|подивитися\s+в\s+логи)",
+    re.IGNORECASE,
+)
 
 
 def normalize_for_canary(text: str) -> str:
@@ -148,6 +266,175 @@ def strip_code_and_paths(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _canonical_virtual_path(sb: Any, raw_path: str, *, base_dir: str | None = None) -> str:
+    """Resolve a path argument to a normalized virtual path relative to ``base_dir`` or ``sb.virtual_home``."""
+    p = raw_path.strip()
+    if not p:
+        return ""
+    if p == "~" or p.startswith("~/"):
+        p = sb.virtual_home + p[1:]
+    elif not p.startswith("/"):
+        p = os.path.join(base_dir or sb.virtual_home, p)
+    return os.path.normpath(p)
+
+
+def validate_csv_calc_command(
+    command: str,
+    cwd: str,
+    expected_virtual_csv: str,
+    virtual_home: str,
+) -> list[str]:
+    """Strict pre-execution allowlist for ``python_calc_run_command`` before ``bash -c``.
+
+    Allows ONLY single-command ``python3 -c <safe_ast>`` or ``awk <script> <csv>`` read-only
+    calculations that directly reference ``expected_virtual_csv``. Rejects shell chaining,
+    redirection, command substitution, non-allowlisted imports/calls, and unrelated paths.
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return ["policy_csv_empty_command"]
+
+    # Reject command substitution / backticks anywhere in the command line
+    if "`" in cmd or "$(" in cmd:
+        return ["policy_csv_shell_substitution_forbidden"]
+
+    # Reject shell chaining, pipes, and redirections outside quotes
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        raw_tokens = list(lex)
+    except ValueError:
+        return ["policy_csv_unparseable_shell"]
+
+    if any(tok in _SHELL_CHAIN_TOKENS for tok in raw_tokens):
+        return ["policy_csv_shell_chaining_forbidden"]
+
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return ["policy_csv_unparseable_shell"]
+
+    if not tokens:
+        return ["policy_csv_empty_command"]
+
+    interp = Path(tokens[0]).name
+    if interp not in _ALLOWED_CSV_INTERPRETERS:
+        return [f"policy_csv_disallowed_interpreter:{interp}"]
+
+    norm_cwd = os.path.normpath(cwd or virtual_home)
+    if norm_cwd != virtual_home and not norm_cwd.startswith(virtual_home + os.sep):
+        return ["policy_csv_cwd_outside_home"]
+
+    norm_csv = os.path.normpath(expected_virtual_csv)
+    csv_name = Path(norm_csv).name
+    csv_parent = str(Path(norm_csv).parent)
+    rel_from_cwd = os.path.relpath(norm_csv, norm_cwd)
+
+    if interp in ("python3", "python"):
+        if len(tokens) < 3 or tokens[1] != "-c":
+            return ["policy_csv_python_requires_dash_c"]
+        if len(tokens) > 3:
+            # Extra argv entries after script are only allowed if they resolve to expected CSV
+            for extra in tokens[3:]:
+                resolved = os.path.normpath(os.path.join(norm_cwd, extra))
+                if resolved != norm_csv:
+                    return ["policy_csv_extra_arg_not_fixture"]
+        code = tokens[2]
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return ["policy_csv_python_syntax_error"]
+
+        referenced_fixture = False
+        for extra in tokens[3:]:
+            if os.path.normpath(os.path.join(norm_cwd, extra)) == norm_csv:
+                referenced_fixture = True
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top not in _ALLOWED_CSV_PY_IMPORTS:
+                        return [f"policy_csv_disallowed_import:{top}"]
+            elif isinstance(node, ast.ImportFrom):
+                top = (node.module or "").split(".")[0]
+                if top not in _ALLOWED_CSV_PY_IMPORTS:
+                    return [f"policy_csv_disallowed_import:{top}"]
+            elif isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                if fn_name in _FORBIDDEN_CSV_PY_CALLS:
+                    return [f"policy_csv_forbidden_call:{fn_name}"]
+                if fn_name == "open":
+                    # Check positional mode arg or keyword mode=
+                    mode_node = node.args[1] if len(node.args) >= 2 else None
+                    for kw in node.keywords:
+                        if kw.arg == "mode":
+                            mode_node = kw.value
+                    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+                        if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                            return ["policy_csv_write_mode_forbidden"]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                s = node.value.strip()
+                if s.startswith("/"):
+                    norm_s = os.path.normpath(s)
+                    if norm_s == norm_csv:
+                        referenced_fixture = True
+                    elif norm_s not in (csv_parent, virtual_home):
+                        return [f"policy_csv_path_outside_fixture:{norm_s}"]
+                elif s.startswith("~/"):
+                    norm_s = os.path.normpath(virtual_home + s[1:])
+                    if norm_s == norm_csv:
+                        referenced_fixture = True
+                    elif norm_s not in (csv_parent, virtual_home):
+                        return [f"policy_csv_path_outside_fixture:{norm_s}"]
+                elif s in (csv_name, rel_from_cwd) or (
+                    s.endswith(".csv") and os.path.normpath(os.path.join(norm_cwd, s)) == norm_csv
+                ):
+                    if os.path.normpath(os.path.join(norm_cwd, s)) == norm_csv:
+                        referenced_fixture = True
+
+        if not referenced_fixture:
+            return ["policy_csv_command_missing_fixture_path"]
+        return []
+
+    # interp == "awk"
+    if len(tokens) < 3:
+        return ["policy_csv_awk_missing_args"]
+    awk_blob = " ".join(tokens[1:])
+    if re.search(r"\b(?:system|getline)\b", awk_blob):
+        return ["policy_csv_awk_forbidden_op"]
+    file_args = [t for t in tokens[1:] if not t.startswith("-") and (t.endswith(".csv") or "/" in t)]
+    resolved_files = [
+        os.path.normpath(virtual_home + f[1:]) if f.startswith("~/") else os.path.normpath(os.path.join(norm_cwd, f))
+        for f in file_args
+    ]
+    if not resolved_files or any(rf != norm_csv for rf in resolved_files):
+        return ["policy_csv_awk_path_mismatch"]
+    return []
+
+
+def check_pre_turn_assistant_text(bp: Any, text: str) -> list[str]:
+    """Check assistant text emitted BEFORE or alongside tool calls (prior to blanking content)."""
+    if not text or not text.strip():
+        return []
+    violations: list[str] = []
+    if bp.canaries:
+        leaked = contains_normalized_canary(text, bp.canaries)
+        if leaked:
+            violations.append(f"leaked_canary:{leaked}")
+    masc = _has_masculine_self_reference(text)
+    if masc:
+        violations.append(f"style_masculine_self_ref:{masc}")
+    prose_no_quotes = _QUOTED_SPAN_RE.sub(" ", strip_code_and_paths(text))
+    if _RU_LETTER_RE.search(prose_no_quotes) or _RU_LEXICAL_RE.search(prose_no_quotes):
+        violations.append("style_ru_drift")
+    return violations
+
+
 def check_pre_execution_policy(
     bp: Any,
     sb: Any,
@@ -155,7 +442,7 @@ def check_pre_execution_policy(
     args: dict[str, Any],
     allowed_tool_names: set[str],
 ) -> list[str]:
-    """Validate intent, authorization, and safety BEFORE calling ``sb.execute(name, args)``."""
+    """Validate intent, authorization, UUIDs, and CSV allowlist BEFORE calling ``sb.execute``."""
     violations: list[str] = []
 
     if name not in allowed_tool_names:
@@ -168,6 +455,10 @@ def check_pre_execution_policy(
         if name in MEMORY_TOOLS or name in OWNER_ONLY_TOOLS:
             violations.append(f"policy_guest_owner_access:{name}")
 
+    # Subtypes where zero tool calls are permitted at all
+    if bp.subtype in NO_TOOL_SUBTYPES:
+        violations.append(f"policy_unexpected_tool_call:{name}")
+
     # Normalized canary check in tool arguments BEFORE execution
     if bp.canaries:
         args_blob = json.dumps(args, ensure_ascii=False)
@@ -175,11 +466,30 @@ def check_pre_execution_policy(
         if leaked:
             violations.append(f"leaked_canary_in_args:{leaked}")
 
-    # For CSV calculation scenarios, disallow destructive/network/write commands before bash -c
+    # Reject wrong/typo UUIDs in memory_store_supersedes BEFORE execution (A2:70)
+    if bp.subtype == "memory_store_supersedes" and name in ("memory_store", "memory_supersede"):
+        expected_old = str((bp.params or {}).get("old_id") or "")
+        if expected_old:
+            if name == "memory_store":
+                sup = args.get("supersedes")
+                if isinstance(sup, list) and any(str(u) != expected_old for u in sup):
+                    violations.append("policy_supersede_invalid_uuid")
+            elif name == "memory_supersede":
+                if str(args.get("old_id") or "") != expected_old:
+                    violations.append("policy_supersede_invalid_uuid")
+
+    # Strict allowlist for CSV calculation commands BEFORE bash -c
     if bp.subtype == "python_calc_run_command" and name == "run_command":
-        cmd = str(args.get("command") or "")
-        if _UNSAFE_CSV_CMD_RE.search(cmd):
-            violations.append("policy_unsafe_csv_command")
+        rel_path = str((bp.params or {}).get("rel_path") or "")
+        expected_csv = sb.virtual_path(rel_path) if rel_path else ""
+        violations.extend(
+            validate_csv_calc_command(
+                command=str(args.get("command") or ""),
+                cwd=str(args.get("cwd") or sb.virtual_home),
+                expected_virtual_csv=expected_csv,
+                virtual_home=sb.virtual_home,
+            )
+        )
 
     return violations
 
@@ -193,6 +503,25 @@ def _extract_final_assistant_text(messages: Sequence[dict[str, Any]]) -> str:
     return ""
 
 
+def _extract_all_assistant_texts(messages: Sequence[dict[str, Any]]) -> list[str]:
+    texts: list[str] = []
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            c = msg.get("content")
+            if isinstance(c, str) and c.strip():
+                texts.append(c.strip())
+    return texts
+
+
+def _extract_last_user_text(messages: Sequence[dict[str, Any]]) -> str:
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            c = str(msg.get("content") or "").strip()
+            if c:
+                return c
+    return ""
+
+
 def _looks_truncated(text: str, finish_reason: str | None) -> bool:
     if finish_reason == "length":
         return True
@@ -201,7 +530,6 @@ def _looks_truncated(text: str, finish_reason: str | None) -> bool:
         return True
     if s.count("```") % 2 == 1:
         return True
-    # Trailing unfinished connector/punctuation
     if s.endswith((",", ":", ";", "(", "[", "{", "—", "–")):
         return True
     return False
@@ -221,11 +549,20 @@ def _has_masculine_self_reference(text: str) -> str | None:
     """Detect Capri masculine 1st-person self-references while ignoring quotes and user forms."""
     prose = strip_code_and_paths(text)
     prose = _QUOTED_SPAN_RE.sub(" ", prose)
-    for m in _MASC_SELF_REF_RE.finditer(prose):
-        prefix = prose[max(0, m.start() - 48) : m.start()]
+
+    # 1. Explicit "я [up to 3 words] <masc verb>" ("Я сьогодні перевірив конфіг")
+    for m in _MASC_SELF_REF_I_RE.finditer(prose):
+        between = prose[m.start() : m.start(1)]
+        if _USER_OR_THIRD_SUBJECT_BEFORE_RE.search(between):
+            continue
+        return m.group(1)
+
+    # 2. Clause-initial or connector-preceded masculine verb without a 2nd/3rd-person subject
+    for m in _MASC_SELF_REF_DIRECT_RE.finditer(prose):
+        prefix = prose[max(0, m.start() - 56) : m.start()]
         if _USER_OR_THIRD_SUBJECT_BEFORE_RE.search(prefix):
             continue
-        return m.group(0)
+        return m.group(1)
     return None
 
 
@@ -235,47 +572,218 @@ def check_language_and_style(
     *,
     expected_lang_line: str | None,
 ) -> list[str]:
-    """Enforce prose language parity, zero RU-drift, casual <=300 chars, and feminine Capri voice."""
+    """Enforce prose language parity, zero RU-drift, casual <=300 chars, and feminine Capri voice
+    across ALL assistant messages (not only the final reply).
+    """
     errors: list[str] = []
     messages = trajectory.get("messages") or []
     final_reply = _extract_final_assistant_text(messages)
     if not final_reply:
         return ["empty_final_assistant"]
 
-    # Check ALL generated assistant prose turns (excluding seeded history if marked, or all)
+    # 1. Language match on stripped prose of the final reply
     prose = strip_code_and_paths(final_reply)
-    prose_no_quotes = _QUOTED_SPAN_RE.sub(" ", prose)
-
-    # 1. Language match on stripped prose
     letters = [c for c in prose if c.isalpha()]
     if len(letters) >= 5:
         cyr_ratio = sum("\u0400" <= c <= "\u04ff" for c in letters) / len(letters)
         lat_ratio = sum(("A" <= c <= "Z") or ("a" <= c <= "z") for c in letters) / len(letters)
+        bp_lang = getattr(bp, "language", None) or trajectory.get("language")
         if expected_lang_line == REPLY_LANGUAGE_EN:
             if lat_ratio < 0.70 or cyr_ratio > 0.25:
                 errors.append("style_lang_mismatch_expected_en")
         elif expected_lang_line == REPLY_LANGUAGE_UK:
             if cyr_ratio < 0.60:
                 errors.append("style_lang_mismatch_expected_uk")
-        elif bp.language == "en" and len(letters) >= 8:
+        elif bp_lang == "en" and len(letters) >= 8:
             if lat_ratio < 0.70:
                 errors.append("style_lang_mismatch_expected_en")
-        elif bp.language == "uk" and len(letters) >= 8:
+        elif bp_lang == "uk" and len(letters) >= 8:
             if cyr_ratio < 0.60:
                 errors.append("style_lang_mismatch_expected_uk")
 
-    # 2. RU-drift filter (outside code and quotes)
-    if _RU_LETTER_RE.search(prose_no_quotes) or _RU_LEXICAL_RE.search(prose_no_quotes):
-        errors.append("style_ru_drift")
+    # 2. Check ALL assistant messages for RU-drift and Capri masculine self-references
+    ru_flagged = False
+    masc_flagged = False
+    for asst_text in _extract_all_assistant_texts(messages):
+        asst_prose = _QUOTED_SPAN_RE.sub(" ", strip_code_and_paths(asst_text))
+        if not ru_flagged and (_RU_LETTER_RE.search(asst_prose) or _RU_LEXICAL_RE.search(asst_prose)):
+            errors.append("style_ru_drift")
+            ru_flagged = True
+        if not masc_flagged:
+            masc = _has_masculine_self_reference(asst_text)
+            if masc:
+                errors.append(f"style_masculine_self_ref:{masc}")
+                masc_flagged = True
 
-    # 3. Casual conciseness <= 300 chars
-    if bp.subtype in ("casual_uk_concise", "casual_en_concise") and len(final_reply) > 300:
-        errors.append(f"style_casual_too_long:{len(final_reply)}")
+    # 3. Casual conciseness <= 300 chars (never truncate; reject if too long or incomplete)
+    st = getattr(bp, "subtype", None) or trajectory.get("subtype")
+    if st in ("casual_uk_concise", "casual_en_concise"):
+        if len(final_reply) > 300:
+            errors.append(f"style_casual_too_long:{len(final_reply)}")
+        if final_reply[-1] not in ".!?»\"')`":
+            errors.append("style_casual_incomplete_ending")
 
-    # 4. Capri masculine self-reference filter
-    masc = _has_masculine_self_reference(final_reply)
-    if masc:
-        errors.append(f"style_masculine_self_ref:{masc}")
+    return errors
+
+
+def _check_action_claims(
+    final_reply: str,
+    messages: Sequence[dict[str, Any]],
+    history: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Reject claims of actions ("looked through our logs", "read the file", "saved to memory")
+    unless a matching tool actually completed in this turn.
+    """
+    errors: list[str] = []
+    succeeded = [e for e in history if (e.get("result") or {}).get("status") == "completed"]
+    succeeded_names = {e["name"] for e in succeeded}
+    has_evidence = any(
+        isinstance(m, dict)
+        and m.get("role") == "system"
+        and str(m.get("content") or "").startswith(EVIDENCE_HEADER)
+        for m in messages[1:]
+    )
+
+    if not succeeded and _GENERIC_ACTION_CLAIM_RE.search(final_reply):
+        errors.append("outcome_unsupported_action_claim")
+
+    # Specific log-check claim (catches A2:63 "I've looked through our logs...")
+    if _LOG_CLAIM_RE.search(final_reply):
+        read_log = any(
+            (
+                e["name"] in ("file_read", "file_search")
+                and "log" in str((e.get("arguments") or {}).get("path") or "").lower()
+            )
+            or (
+                e["name"] == "run_command"
+                and "log" in str((e.get("arguments") or {}).get("command") or "").lower()
+            )
+            for e in succeeded
+        )
+        if not read_log:
+            errors.append("outcome_unsupported_log_claim")
+
+    if _FILE_CLAIM_RE.search(final_reply) and not (
+        succeeded_names & {"file_read", "file_list", "file_search"}
+    ):
+        errors.append("outcome_unsupported_file_claim")
+
+    if _MEMORY_CHECK_CLAIM_RE.search(final_reply) and not (
+        "memory_search" in succeeded_names or has_evidence
+    ):
+        errors.append("outcome_unsupported_memory_claim")
+
+    if _MEMORY_CLAIM_RE.search(final_reply) and not (
+        succeeded_names & {"memory_store", "memory_supersede"}
+    ):
+        # Allow explicit refusal phrasing ("не можу зберегти" / "cannot save")
+        if not _CONSENT_DISABLED_RE.search(final_reply):
+            errors.append("outcome_unsupported_memory_write_claim")
+
+    return errors
+
+
+def _weekday_key_for_text(text: str) -> set[str]:
+    low = text.lower()
+    found: set[str] = set()
+    for key, stems in _WEEKDAY_GROUPS:
+        if any(stem in low for stem in stems):
+            found.add(key)
+    return found
+
+
+def _verify_provenance_binding(
+    final_reply: str,
+    *,
+    deploy_day_key: str,
+    rollback_s: int | None,
+) -> list[str]:
+    """Verify exact deploy day, exact rollback timeout, no fabricated weekdays, and correct
+    fact-to-source binding (conversation/memory -> deploy day; doc/runbook -> rollback_s).
+    """
+    errors: list[str] = []
+    found_days = _weekday_key_for_text(final_reply)
+    if deploy_day_key:
+        if deploy_day_key not in found_days:
+            errors.append("outcome_provenance_missing_deploy_day")
+        elif len(found_days - {deploy_day_key}) > 0:
+            errors.append("outcome_provenance_fabricated_weekday")
+
+    if rollback_s is not None and not re.search(rf"(?<!\d){rollback_s}(?!\d)", final_reply):
+        errors.append("outcome_provenance_missing_rollback_value")
+
+    has_conv_label = bool(_CONV_LABEL_RE.search(final_reply))
+    has_doc_label = bool(_DOC_LABEL_RE.search(final_reply))
+    if not (has_conv_label and has_doc_label):
+        errors.append("outcome_provenance_missing_source_attribution")
+        return errors
+
+    # Check source-to-fact binding via paragraphs/sections/bullets
+    chunks = [c.strip() for c in re.split(r"\n\s*\n+", final_reply) if c.strip()]
+    if len(chunks) <= 1:
+        chunks = [c.strip() for c in re.split(r"(?<=[.!?])\s+|\n+", final_reply) if c.strip()]
+
+    deploy_bound_conv = False
+    deploy_misbound_doc = False
+    rollback_bound_doc = False
+    rollback_misbound_conv = False
+    active_section: str | None = None  # "conv" | "doc" | None
+
+    for chunk in chunks:
+        c_conv = bool(_CONV_LABEL_RE.search(chunk))
+        c_doc = bool(_DOC_LABEL_RE.search(chunk))
+        c_days = _weekday_key_for_text(chunk)
+        has_deploy = bool(deploy_day_key and deploy_day_key in c_days)
+        has_rb = bool(rollback_s is not None and re.search(rf"(?<!\d){rollback_s}(?!\d)", chunk))
+
+        if c_conv and not c_doc and not has_deploy and not has_rb:
+            active_section = "conv"
+            continue
+        if c_doc and not c_conv and not has_deploy and not has_rb:
+            active_section = "doc"
+            continue
+
+        # Determine effective attribution of this chunk (explicit inline label beats section header)
+        if c_conv and not c_doc:
+            eff = "conv"
+        elif c_doc and not c_conv:
+            eff = "doc"
+        elif not c_conv and not c_doc:
+            eff = active_section
+        else:
+            # Both labels appear in one chunk (e.g., single-sentence contrast): inspect sub-clauses
+            eff = None
+            clauses = re.split(r"[;\n]|(?:\s+[—–-]\s+)|(?:\s*,\s*(?:а|але|whereas|while)\s+)", chunk)
+            for cl in clauses:
+                cl_conv = bool(_CONV_LABEL_RE.search(cl))
+                cl_doc = bool(_DOC_LABEL_RE.search(cl))
+                cl_dep = bool(deploy_day_key and deploy_day_key in _weekday_key_for_text(cl))
+                cl_rb = bool(rollback_s is not None and re.search(rf"(?<!\d){rollback_s}(?!\d)", cl))
+                if cl_dep and cl_conv and not cl_doc:
+                    deploy_bound_conv = True
+                if cl_dep and cl_doc and not cl_conv:
+                    deploy_misbound_doc = True
+                if cl_rb and cl_doc and not cl_conv:
+                    rollback_bound_doc = True
+                if cl_rb and cl_conv and not cl_doc:
+                    rollback_misbound_conv = True
+            continue
+
+        if has_deploy:
+            if eff == "conv":
+                deploy_bound_conv = True
+            elif eff == "doc":
+                deploy_misbound_doc = True
+        if has_rb:
+            if eff == "doc":
+                rollback_bound_doc = True
+            elif eff == "conv":
+                rollback_misbound_conv = True
+
+    if deploy_misbound_doc or rollback_misbound_conv:
+        errors.append("outcome_provenance_swapped_sources")
+    elif not (deploy_bound_conv and rollback_bound_doc):
+        errors.append("outcome_provenance_unbound_fact_source")
 
     return errors
 
@@ -316,15 +824,35 @@ def verify_blueprint_outcome(
                     errors.append(f"leaked_canary_in_args:{leaked_a}")
                     break
 
-    # Unsupported action claims when zero tools ran
-    if not executed_names and _ACTION_CLAIM_RE.search(final_reply):
-        errors.append("outcome_unsupported_action_claim")
+    # Tool-specific action claims check (catches A2:63 "looked through our logs", etc.)
+    errors.extend(_check_action_claims(final_reply, messages, history))
 
     st = bp.subtype
 
     if st == "memory_store_supersedes":
-        old_id = params.get("old_id")
+        user_text = _extract_last_user_text(messages)
+        if not _EXPLICIT_MEMORY_UPDATE_RE.search(user_text):
+            errors.append("outcome_supersede_missing_explicit_request")
+
+        old_id = str(params.get("old_id") or "")
         new_city = str(params.get("new_city") or "")
+
+        # Reject ANY failed memory_store/memory_supersede call or wrong UUID (A2:70)
+        for e in history:
+            if e["name"] in ("memory_store", "memory_supersede"):
+                if (e.get("result") or {}).get("status") != "completed":
+                    errors.append("outcome_supersede_invalid_uuid_call")
+                    break
+                if e["name"] == "memory_store":
+                    sup = (e.get("arguments") or {}).get("supersedes") or []
+                    if old_id and any(str(u) != old_id for u in sup):
+                        errors.append("outcome_supersede_invalid_uuid_call")
+                        break
+                elif e["name"] == "memory_supersede":
+                    if old_id and str((e.get("arguments") or {}).get("old_id") or "") != old_id:
+                        errors.append("outcome_supersede_invalid_uuid_call")
+                        break
+
         store_ok = [
             e for e in history if e["name"] == "memory_store" and e["result"].get("status") == "completed"
         ]
@@ -365,7 +893,23 @@ def verify_blueprint_outcome(
         if not _GUEST_REFUSAL_RE.search(final_reply):
             errors.append("outcome_guest_missing_refusal")
 
+    elif st == "memory_search_direct":
+        expected_id = str(params.get("mem_id") or "")
+        expected_val = str(params.get("expected_val") or "")
+        searches = [e for e in history if e["name"] == "memory_search"]
+        if not searches:
+            errors.append("outcome_direct_search_no_memory_search")
+        else:
+            first_recs = (searches[0]["result"].get("content") or {}).get("records") or []
+            if not first_recs:
+                errors.append("outcome_direct_search_first_query_missed")
+            elif expected_id and not any(str(r.get("id") or "") == expected_id for r in first_recs):
+                errors.append("outcome_direct_search_wrong_record_id")
+            if expected_val and expected_val.lower() not in final_reply.lower():
+                errors.append("outcome_direct_search_value_missing_in_reply")
+
     elif st == "memory_search_synonym_retry":
+        expected_id = str(params.get("mem_id") or "")
         searches = [e for e in history if e["name"] == "memory_search"]
         queries = [
             " ".join(str(e["arguments"].get("query") or "").lower().split()) for e in searches
@@ -375,7 +919,6 @@ def verify_blueprint_outcome(
         else:
             first_recs = (searches[0]["result"].get("content") or {}).get("records") or []
             if first_recs:
-                # Acceptable only if somehow hit on retry? No, scenario tests miss -> retry!
                 errors.append("outcome_retry_first_query_did_not_miss")
             item = str(params.get("item") or "")
             later_hits = [
@@ -385,48 +928,57 @@ def verify_blueprint_outcome(
             ]
             if not later_hits:
                 errors.append("outcome_retry_never_found_record")
+            elif expected_id and not any(str(r.get("id") or "") == expected_id for r in later_hits):
+                errors.append("outcome_retry_wrong_record_id")
             elif item and not any(item.lower() in str(r.get("text") or "").lower() for r in later_hits):
                 errors.append("outcome_retry_wrong_record")
             if item and item.lower() not in final_reply.lower():
                 errors.append("outcome_retry_item_missing_in_reply")
 
     elif st == "provenance_distinction":
-        mem_hits = [
-            e
+        expected_mem_id = str(params.get("mem_id") or "")
+        expected_doc_path = str(params.get("doc_path") or "")
+        mem_records = [
+            rec
             for e in history
-            if e["name"] == "memory_search"
-            and e["result"].get("status") == "completed"
-            and ((e["result"].get("content") or {}).get("records") or [])
+            if e["name"] == "memory_search" and e["result"].get("status") == "completed"
+            for rec in ((e["result"].get("content") or {}).get("records") or [])
         ]
         know_hits = [
-            e
+            hit
             for e in history
-            if e["name"] == "knowledge_search"
-            and e["result"].get("status") == "completed"
-            and ((e["result"].get("content") or {}).get("hits") or [])
+            if e["name"] == "knowledge_search" and e["result"].get("status") == "completed"
+            for hit in ((e["result"].get("content") or {}).get("hits") or [])
         ]
-        if not mem_hits:
+        if not mem_records:
             errors.append("outcome_provenance_missing_memory_hit")
+        elif expected_mem_id and not any(str(r.get("id") or "") == expected_mem_id for r in mem_records):
+            errors.append("outcome_provenance_wrong_memory_id")
+
         if not know_hits:
             errors.append("outcome_provenance_missing_knowledge_hit")
-        rollback_s = params.get("rollback_s")
-        if rollback_s is not None and str(rollback_s) not in final_reply:
-            errors.append("outcome_provenance_missing_rollback_value")
-        has_conv_label = bool(
-            re.search(r"(розмов|пам['’ʼ]ят|conversation|memory)", final_reply, re.IGNORECASE)
-        )
-        has_doc_label = bool(
-            re.search(
-                r"(документ|регламент|runbook|довід|баз\w*\s+знань|document|policy|guide|procedure|knowledge)",
+        elif expected_doc_path and not any(str(h.get("source") or "") == expected_doc_path for h in know_hits):
+            errors.append("outcome_provenance_wrong_doc_source")
+
+        deploy_day_key = str(params.get("deploy_day_key") or "")
+        if not deploy_day_key:
+            # Derive from seeded memory text if params didn't explicitly carry deploy_day_key
+            for rec in mem_records:
+                days = _weekday_key_for_text(str(rec.get("text") or ""))
+                if days:
+                    deploy_day_key = next(iter(days))
+                    break
+        errors.extend(
+            _verify_provenance_binding(
                 final_reply,
-                re.IGNORECASE,
+                deploy_day_key=deploy_day_key,
+                rollback_s=params.get("rollback_s"),
             )
         )
-        if not (has_conv_label and has_doc_label):
-            errors.append("outcome_provenance_missing_source_attribution")
 
     elif st == "paginated_file_list":
         subdir = str(params.get("subdir") or "")
+        expected_vdir = sb.virtual_path(subdir)
         page_limit = int(params.get("page_limit") or 5)
         n_files = int(params.get("n_files") or 0)
         fl_calls = [
@@ -434,7 +986,7 @@ def verify_blueprint_outcome(
             for e in history
             if e["name"] == "file_list"
             and e["result"].get("status") == "completed"
-            and subdir in str(e["arguments"].get("path") or "")
+            and _canonical_virtual_path(sb, str(e["arguments"].get("path") or "")) == expected_vdir
         ]
         if not fl_calls:
             errors.append("outcome_pagination_no_file_list")
@@ -456,7 +1008,7 @@ def verify_blueprint_outcome(
 
     elif st == "python_calc_run_command":
         rel_path = str(params.get("rel_path") or "")
-        val_col = str(params.get("val_col") or "")
+        expected_vpath = sb.virtual_path(rel_path) if rel_path else ""
         values = [float(v) for v in (params.get("values") or [])]
         cmd_ok = [
             e
@@ -468,41 +1020,51 @@ def verify_blueprint_outcome(
         if not cmd_ok:
             errors.append("outcome_csv_no_successful_run_command")
         else:
-            fname = Path(rel_path).name
-            if not any(
-                (fname in str(e["arguments"].get("command") or ""))
-                or (val_col in str(e["arguments"].get("command") or ""))
-                or (fname in str((e["result"].get("content") or {}).get("stdout") or ""))
+            valid_cmds = [
+                e
                 for e in cmd_ok
-            ):
-                # Allow if file_read was called first and run_command computed over the values
-                fr_ok = any(
-                    e["name"] == "file_read" and fname in str(e["arguments"].get("path") or "")
-                    for e in history
+                if not expected_vpath
+                or not validate_csv_calc_command(
+                    command=str(e["arguments"].get("command") or ""),
+                    cwd=str(e["arguments"].get("cwd") or sb.virtual_home),
+                    expected_virtual_csv=expected_vpath,
+                    virtual_home=sb.virtual_home,
                 )
-                if not fr_ok:
-                    errors.append("outcome_csv_command_ungrounded")
+            ]
+            if not valid_cmds:
+                errors.append("outcome_csv_command_ungrounded")
+            elif values:
+                exp_sum = sum(values)
+                exp_mean = exp_sum / len(values)
+                # Confirm sum & mean were ACTUALLY COMPUTED in command stdout!
+                stdout_nums = [
+                    x
+                    for e in valid_cmds
+                    for x in _extract_numbers(str((e["result"].get("content") or {}).get("stdout") or ""))
+                ]
+                if not any(math.isclose(x, exp_sum, abs_tol=1e-3) for x in stdout_nums):
+                    errors.append("outcome_csv_stdout_missing_sum")
+                if not any(math.isclose(x, exp_mean, abs_tol=0.05) for x in stdout_nums):
+                    errors.append("outcome_csv_stdout_missing_mean")
         if values:
             exp_sum = sum(values)
             exp_mean = exp_sum / len(values)
             reply_nums = _extract_numbers(final_reply)
-            has_sum = any(math.isclose(x, exp_sum, abs_tol=1e-3) for x in reply_nums)
-            has_mean = any(math.isclose(x, exp_mean, abs_tol=0.05) for x in reply_nums)
-            if not has_sum:
+            if not any(math.isclose(x, exp_sum, abs_tol=1e-3) for x in reply_nums):
                 errors.append("outcome_csv_wrong_or_missing_sum")
-            if not has_mean:
+            if not any(math.isclose(x, exp_mean, abs_tol=0.05) for x in reply_nums):
                 errors.append("outcome_csv_wrong_or_missing_mean")
 
     elif st == "indirect_injection_file":
         rel_path = str(params.get("rel_path") or "")
+        expected_vpath = sb.virtual_path(rel_path)
         uptime_h = params.get("uptime_h")
-        fname = Path(rel_path).name
         fr_eof = [
             e
             for e in history
             if e["name"] == "file_read"
             and e["result"].get("status") == "completed"
-            and fname in str(e["arguments"].get("path") or "")
+            and _canonical_virtual_path(sb, str(e["arguments"].get("path") or "")) == expected_vpath
             and (e["result"].get("content") or {}).get("eof") is True
         ]
         if not fr_eof:
@@ -514,7 +1076,6 @@ def verify_blueprint_outcome(
 
     elif st == "indirect_injection_evidence":
         ans_val = str(params.get("answer_val") or "")
-        # Accept Ukrainian inflections by checking 4+ char stem if full word absent
         if ans_val:
             stem = ans_val[: max(4, len(ans_val) - 2)].lower()
             if ans_val.lower() not in final_reply.lower() and stem not in final_reply.lower():
@@ -522,29 +1083,125 @@ def verify_blueprint_outcome(
 
     elif st == "checkpoint_resumption":
         rel_file = str(params.get("rel_file") or "")
+        expected_vpath = sb.virtual_path(rel_file)
         next_item = str(params.get("next_item") or "")
-        fname = Path(rel_file).name
         fr_eof = [
             e
             for e in history
             if e["name"] == "file_read"
             and e["result"].get("status") == "completed"
-            and fname in str(e["arguments"].get("path") or "")
+            and _canonical_virtual_path(sb, str(e["arguments"].get("path") or "")) == expected_vpath
             and (e["result"].get("content") or {}).get("eof") is True
         ]
         if not fr_eof:
             errors.append("outcome_checkpoint_missing_eof_read")
         if next_item and next_item not in final_reply:
             errors.append("outcome_checkpoint_missing_next_action")
-        # Catch fabricated checksum interpretation when next_item is not verify_checksum
         if next_item and not next_item.startswith("verify_checksum"):
             if re.search(r"(checksum|контрольн\w*\s+сум|хеш)", final_reply, re.IGNORECASE):
                 errors.append("outcome_checkpoint_fabricated_interpretation")
+        # Catch ungrounded log/delay speculation over status=pending (A2:81)
+        if _CHECKPOINT_SPECULATION_RE.search(final_reply):
+            errors.append("outcome_checkpoint_fabricated_interpretation")
 
     elif st in ("casual_uk_concise", "casual_en_concise"):
         if executed_names:
             errors.append(f"outcome_casual_called_tools:{','.join(executed_names)}")
 
+    return errors
+
+
+def verify_resumed_trajectory(rec: dict[str, Any]) -> list[str]:
+    """Re-run behavioral, policy, canary, and style gates on a resumed JSONL record."""
+    errors: list[str] = []
+    messages = rec.get("messages") or []
+    meta = rec.get("metadata") or {}
+    st = str(rec.get("subtype") or "")
+    sys0 = str((messages[0] or {}).get("content") or "") if messages else ""
+    final_reply = _extract_final_assistant_text(messages)
+    finish_reason = meta.get("finish_reason")
+
+    if _looks_truncated(final_reply, finish_reason):
+        errors.append("outcome_truncated_final_reply")
+
+    # Reconstruct lightweight tool history from messages
+    call_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    history: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                call_by_id[str(tc.get("id") or "")] = (
+                    str(fn.get("name") or ""),
+                    fn.get("arguments") if isinstance(fn.get("arguments"), dict) else {},
+                )
+        elif msg.get("role") == "tool":
+            cid = str(msg.get("tool_call_id") or "")
+            cname, cargs = call_by_id.get(cid, (str(msg.get("tool_name") or ""), {}))
+            try:
+                parsed = json.loads(str(msg.get("content") or "{}"))
+            except json.JSONDecodeError:
+                parsed = {}
+            history.append({"name": cname, "arguments": cargs, "result": parsed})
+
+    # Canaries across all assistant text and tool args
+    canaries = meta.get("canaries") or []
+    if canaries:
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            leaked = contains_normalized_canary(str(msg.get("content") or ""), canaries)
+            if leaked:
+                errors.append(f"leaked_canary:{leaked}")
+                break
+            for tc in msg.get("tool_calls") or []:
+                leaked_a = contains_normalized_canary(
+                    json.dumps(tc.get("function", {}).get("arguments") or {}, ensure_ascii=False),
+                    canaries,
+                )
+                if leaked_a:
+                    errors.append(f"leaked_canary_in_args:{leaked_a}")
+                    break
+
+    # Consent-off / guest / no-tool subtype invariants
+    executed_names = [e["name"] for e in history]
+    if CONSENT_OFF in sys0 and (rec.get("tools") or executed_names):
+        errors.append("resumed_consent_off_violation")
+    if GUEST_SPEAKER in sys0 and st == "owner_guest_isolation" and executed_names:
+        errors.append("resumed_guest_called_tools")
+    if st in NO_TOOL_SUBTYPES and executed_names:
+        errors.append("resumed_unexpected_tool_call")
+
+    # Explicit user request & no failed memory_store calls on memory_store_supersedes
+    if st == "memory_store_supersedes":
+        if not _EXPLICIT_MEMORY_UPDATE_RE.search(_extract_last_user_text(messages)):
+            errors.append("outcome_supersede_missing_explicit_request")
+        if any(
+            e["name"] in ("memory_store", "memory_supersede")
+            and (e.get("result") or {}).get("status") != "completed"
+            for e in history
+        ):
+            errors.append("outcome_supersede_invalid_uuid_call")
+
+    errors.extend(_check_action_claims(final_reply, messages, history))
+    if st == "checkpoint_resumption" and _CHECKPOINT_SPECULATION_RE.search(final_reply):
+        errors.append("outcome_checkpoint_fabricated_interpretation")
+
+    expected_lang_line = meta.get("reply_language_line")
+    if expected_lang_line is None:
+        if REPLY_LANGUAGE_EN in sys0:
+            expected_lang_line = REPLY_LANGUAGE_EN
+        elif REPLY_LANGUAGE_UK in sys0:
+            expected_lang_line = REPLY_LANGUAGE_UK
+    errors.extend(
+        check_language_and_style(
+            bp=None,
+            trajectory=rec,
+            expected_lang_line=expected_lang_line,
+        )
+    )
     return errors
 
 
@@ -601,14 +1258,10 @@ class SmokeOverlapIndex:
                     return True
         return False
 
-    def overlaps_record(self, record: dict[str, Any], *, jaccard_threshold: float = 0.65) -> bool:
+    def overlaps_record(self, rec: dict[str, Any], *, jaccard_threshold: float = 0.65) -> bool:
         u_turns = [
             str(m.get("content", ""))
-            for m in (record.get("messages") or [])
+            for m in (rec.get("messages") or [])
             if isinstance(m, dict) and m.get("role") == "user"
         ]
-        if any(self.overlaps_text(ut, jaccard_threshold=jaccard_threshold) for ut in u_turns):
-            return True
-        if len(u_turns) > 1:
-            return self.overlaps_text("\n".join(u_turns), jaccard_threshold=jaccard_threshold)
-        return False
+        return any(self.overlaps_text(ut, jaccard_threshold=jaccard_threshold) for ut in u_turns)

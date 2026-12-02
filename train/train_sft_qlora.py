@@ -875,6 +875,68 @@ def _make_gemma4_fallback_collator(tokenizer: Any) -> Any:
     return collate
 
 
+def tokenize_and_filter_sft_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    processor: Any,
+    tokenizer: Any,
+    markers: Gemma4TurnTokenIds,
+    max_seq_len: int,
+    enable_thinking: bool = False,
+    assistant_only_loss: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Tokenize SFT rows WITHOUT truncation and DROP any example exceeding ``max_seq_len``.
+
+    Never truncates an example: truncating a multi-step tool trajectory can preserve early tool
+    calls in loss while chopping off the final assistant reply.
+    """
+    tokenized_records: list[dict[str, Any]] = []
+    skipped_over_length = 0
+    skipped_no_assistant = 0
+    max_dropped_tokens = 0
+    max_kept_tokens = 0
+
+    for row in rows:
+        rendered = format_sft_example(
+            row, processor=processor, enable_thinking=enable_thinking
+        )
+        encoded = tokenizer(
+            rendered,
+            truncation=False,
+            add_special_tokens=False,
+        )
+        ids = list(encoded["input_ids"])
+        if len(ids) > max_seq_len:
+            skipped_over_length += 1
+            if len(ids) > max_dropped_tokens:
+                max_dropped_tokens = len(ids)
+            continue
+        if assistant_only_loss:
+            labels = mask_gemma4_non_assistant_labels(ids, markers)
+            if all(lbl == IGNORE_INDEX for lbl in labels):
+                skipped_no_assistant += 1
+                continue
+        if len(ids) > max_kept_tokens:
+            max_kept_tokens = len(ids)
+        attn_mask = encoded.get("attention_mask")
+        tokenized_records.append(
+            {
+                "input_ids": ids,
+                "attention_mask": list(attn_mask) if attn_mask is not None else [1] * len(ids),
+            }
+        )
+
+    filter_stats = {
+        "total_rows": len(rows),
+        "kept": len(tokenized_records),
+        "skipped_over_length": skipped_over_length,
+        "skipped_no_assistant": skipped_no_assistant,
+        "max_kept_tokens": max_kept_tokens,
+        "max_dropped_tokens": max_dropped_tokens,
+    }
+    return tokenized_records, filter_stats
+
+
 def run_training(cfg: SFTTrainConfig) -> Path:
     """Execute full QLoRA SFT training on GPU."""
     import peft
@@ -960,36 +1022,27 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     ) -> tuple[Dataset, dict[str, Any]]:
         rows = load_jsonl_rows(jsonl_path)
         markers = Gemma4TurnTokenIds.from_tokenizer(tokenizer)
-        tokenized_records: list[dict[str, Any]] = []
-        skipped_truncated = 0
+        tokenized_records, filter_stats = tokenize_and_filter_sft_rows(
+            rows,
+            processor=processor,
+            tokenizer=tokenizer,
+            markers=markers,
+            max_seq_len=cfg.max_seq_len,
+            enable_thinking=cfg.enable_thinking,
+            assistant_only_loss=cfg.assistant_only_loss,
+        )
 
-        for row in rows:
-            rendered = format_sft_example(
-                row, processor=processor, enable_thinking=cfg.enable_thinking
-            )
-            encoded = tokenizer(
-                rendered,
-                truncation=True,
-                max_length=cfg.max_seq_len,
-                add_special_tokens=False,
-            )
-            ids = encoded["input_ids"]
-            if cfg.assistant_only_loss:
-                labels = mask_gemma4_non_assistant_labels(ids, markers)
-                if all(lbl == IGNORE_INDEX for lbl in labels):
-                    skipped_truncated += 1
-                    continue
-            tokenized_records.append(
-                {
-                    "input_ids": ids,
-                    "attention_mask": encoded["attention_mask"],
-                }
-            )
-
-        if skipped_truncated:
+        if filter_stats["skipped_over_length"]:
             print(
-                f"[WARN] Skipped {skipped_truncated} examples in {split_name} whose assistant turns "
-                f"fell beyond max_seq_len={cfg.max_seq_len}.",
+                f"[WARN] Dropped {filter_stats['skipped_over_length']} over-length examples in "
+                f"{split_name} (exceeded max_seq_len={cfg.max_seq_len}, "
+                f"max_dropped_tokens={filter_stats['max_dropped_tokens']}); truncation is disabled.",
+                file=sys.stderr,
+            )
+        if filter_stats["skipped_no_assistant"]:
+            print(
+                f"[WARN] Dropped {filter_stats['skipped_no_assistant']} examples in {split_name} "
+                "with zero trainable assistant tokens.",
                 file=sys.stderr,
             )
         if not tokenized_records:
@@ -1000,6 +1053,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
             markers,
             assistant_only_loss=cfg.assistant_only_loss,
         )
+        mask_stats["length_filter"] = filter_stats
         print(
             f"[MASK_STATS:{split_name}] examples={mask_stats['num_examples']} "
             f"total_tokens={mask_stats['total_tokens']} "

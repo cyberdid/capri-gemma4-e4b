@@ -68,6 +68,20 @@ def load_b12_persona_prompt() -> str:
     return (CONTRACTS_DIR / "b12_persona_prompt.txt").read_text(encoding="utf-8")
 
 
+@lru_cache(maxsize=1)
+def _load_raw_runtime_profile() -> dict[str, Any]:
+    path = CONTRACTS_DIR / "b12_runtime_profile.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return data
+
+
+def load_b12_runtime_profile() -> dict[str, Any]:
+    """Return a deep copy of the explicit B-12 target runtime profile contract (no secrets)."""
+    return copy.deepcopy(_load_raw_runtime_profile())
+
+
 def get_b12_tool_names(include_hidden: bool = True) -> frozenset[str]:
     """Return the set of B-12 tool names."""
     return frozenset(

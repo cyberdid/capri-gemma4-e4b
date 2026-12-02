@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Sequence
@@ -22,10 +24,56 @@ from capri_ft.contracts import (
     validate_tool_call_args,
 )
 
-DEFAULT_TOKENIZER_DIR = Path(
-    str(Path.home() / ".local/share/b12/tokenizers/gemma4-12b/43c9d014b231474fa7212dbb48a762566c2b255d")
-)
+def resolve_default_tokenizer_dir() -> Path:
+    """Resolve the best local Gemma 4 tokenizer directory, preferring google/gemma-4-E4B-it."""
+    env_override = os.environ.get("CAPRI_TOKENIZER_DIR")
+    if env_override:
+        p = Path(env_override).expanduser()
+        if (p / "tokenizer.json").is_file() and (p / "chat_template.jinja").is_file():
+            return p
+
+    hub_candidates: list[Path] = []
+    if os.environ.get("HF_HUB_CACHE"):
+        hub_candidates.append(Path(os.environ["HF_HUB_CACHE"]).expanduser())
+    if os.environ.get("HF_HOME"):
+        hub_candidates.append(Path(os.environ["HF_HOME"]).expanduser() / "hub")
+    hub_candidates.append(Path.home() / ".cache" / "huggingface" / "hub")
+
+    for hub in hub_candidates:
+        snaps = hub / "models--google--gemma-4-E4B-it" / "snapshots"
+        if snaps.is_dir():
+            for child in sorted(snaps.iterdir(), reverse=True):
+                resolved = child.resolve()
+                if (
+                    (resolved / "tokenizer.json").is_file()
+                    and (resolved / "tokenizer_config.json").is_file()
+                    and (resolved / "chat_template.jinja").is_file()
+                ):
+                    return resolved
+
+    return Path(
+        str(Path.home() / ".local/share/b12/tokenizers/gemma4-12b/43c9d014b231474fa7212dbb48a762566c2b255d")
+    )
+
+
+DEFAULT_TOKENIZER_DIR = resolve_default_tokenizer_dir()
 DEFAULT_MAX_TOKENS = 6144
+
+
+def describe_tokenizer_assets(tokenizer_dir: Path | None = None) -> dict[str, Any]:
+    """Return resolved tokenizer identity and SHA-256 digests of its three asset files."""
+    resolved = (Path(tokenizer_dir) if tokenizer_dir is not None else resolve_default_tokenizer_dir()).resolve()
+    hashes: dict[str, str] = {}
+    for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        fp = resolved / fname
+        if fp.is_file():
+            hashes[fname] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return {
+        "model_family": "google/gemma-4-E4B-it" if "gemma-4-E4B-it" in str(resolved) else resolved.parent.name,
+        "snapshot": resolved.name,
+        "is_gemma4_e4b": "gemma-4-E4B-it" in str(resolved),
+        "sha256": hashes,
+    }
 
 # Matches B-12 src/b12/model.py _CHANNEL_RESIDUE plus explicit channel/think leak markers.
 _CHANNEL_RESIDUE_RE = re.compile(

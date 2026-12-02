@@ -43,7 +43,7 @@ from capri_ft.prompts import (
     REPLY_LANGUAGE_UK,
 )
 from capri_ft.teacher_gates import strip_code_and_paths
-from capri_ft.validate import DEFAULT_MAX_TOKENS, validate_sft_example
+from capri_ft.validate import DEFAULT_MAX_TOKENS, describe_tokenizer_assets, validate_sft_example
 
 _WORD_RE = re.compile(r"[0-9A-Za-zА-Яа-яІіЇїЄєҐґ']+|[.,!?;:]", re.UNICODE)
 _ALPHA_WORD_RE = re.compile(r"[A-Za-zА-Яа-яІіЇїЄєҐґ']+", re.UNICODE)
@@ -267,6 +267,7 @@ def analyze_records(
     lang_counts: Counter[str] = Counter()
     prose_lang_counts: Counter[str] = Counter()
     runtime_lines: Counter[str] = Counter()
+    token_counts: list[int] = []
 
     for rec in records:
         msgs = rec.get("messages") or []
@@ -298,6 +299,8 @@ def analyze_records(
             runtime_lines["tools_empty"] += 1
 
         res = validate_sft_example(rec, max_tokens=max_tokens, strict_b12_tools=True)
+        if res.token_count is not None:
+            token_counts.append(res.token_count)
         if res.ok:
             sft_valid += 1
         else:
@@ -375,9 +378,34 @@ def analyze_records(
     total = len(records)
     smoke_overlap = check_smoke_overlap(records, smoke_paths) if smoke_paths else None
 
+    def _pct(sorted_vals: list[int], q: float) -> float:
+        if not sorted_vals:
+            return 0.0
+        idx = (len(sorted_vals) - 1) * q
+        lo = int(idx)
+        hi = min(lo + 1, len(sorted_vals) - 1)
+        return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo), 1)
+
+    sorted_toks = sorted(token_counts)
+    token_summary = {
+        "tokenizer": describe_tokenizer_assets(),
+        "count": len(sorted_toks),
+        "min": sorted_toks[0] if sorted_toks else 0,
+        "p50": _pct(sorted_toks, 0.50),
+        "p90": _pct(sorted_toks, 0.90),
+        "p95": _pct(sorted_toks, 0.95),
+        "p99": _pct(sorted_toks, 0.99),
+        "max": sorted_toks[-1] if sorted_toks else 0,
+        "mean": round(statistics.mean(sorted_toks), 1) if sorted_toks else 0.0,
+        "over_4096": sum(1 for t in sorted_toks if t > 4096),
+        "over_6144": sum(1 for t in sorted_toks if t > 6144),
+        "over_8192": sum(1 for t in sorted_toks if t > 8192),
+    }
+
     return {
         "total_records": total,
         "teacher_generation_stats": teacher_stats,
+        "token_lengths": token_summary,
         "local_sft_revalidation": {
             "valid": sft_valid,
             "invalid": sft_invalid,

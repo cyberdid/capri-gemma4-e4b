@@ -566,13 +566,11 @@ def test_generate_deterministic_seed_covers_all_subtypes():
 def test_new_tool_and_workflow_invariants():
     trajs = generate_deterministic_seed(120, seed=42, compact_ratio=0.5)
 
-    # 1. Honest synonym retry: never magically guesses unseen product name!
+    # 1. Honest concrete-tool retry (matching B-12 SYSTEM_PROMPT retry rule):
+    # first general query strictly misses, second concrete query hits!
     synonym_trajs = [t for t in trajs if t["subtype"] == "memory_search_synonym_retry"]
     assert synonym_trajs
-    allowed_synonyms = {
-        s[k] for s in _SYNONYM_RETRY_SCENARIOS for k in ("uk_retry_q", "en_retry_q")
-    }
-    all_secret_items = {item.lower() for s in _SYNONYM_RETRY_SCENARIOS for item in s["items"]}
+    allowed_items = {item for s in _SYNONYM_RETRY_SCENARIOS for item in s["items"]}
     for t in synonym_trajs:
         search_calls = [
             c["function"]["arguments"]["query"]
@@ -582,8 +580,8 @@ def test_new_tool_and_workflow_invariants():
             if c["function"]["name"] == "memory_search"
         ]
         assert len(search_calls) == 2
-        assert search_calls[1] in allowed_synonyms, f"Unexpected retry query: {search_calls[1]}"
-        assert search_calls[1].lower() not in all_secret_items
+        assert search_calls[0].lower() != search_calls[1].lower()
+        assert search_calls[1] in allowed_items, f"Unexpected retry query: {search_calls[1]}"
 
     # 2. Terminal error recovery: first run_command exits non-zero, later run_command exits 0
     err_trajs = [t for t in trajs if t["subtype"] == "terminal_error_recovery"]
@@ -1287,6 +1285,7 @@ def test_run_open_teacher_loop_multi_turn_retry_resume_and_virtual_paths(tmp_pat
             temperature=0.7,
             max_turns=8,
             strict_outcome_gates=False,
+            require_indexes=False,
             out_path=out_file,
             resume=True,
             sleep_fn=sleeps.append,
@@ -1329,6 +1328,8 @@ def test_run_open_teacher_loop_multi_turn_retry_resume_and_virtual_paths(tmp_pat
         resumed = run_open_teacher_loop(
             3,
             seed=99,
+            strict_outcome_gates=False,
+            require_indexes=False,
             out_path=out_file,
             resume=True,
             sleep_fn=sleeps.append,
@@ -1452,6 +1453,7 @@ def test_run_open_teacher_loop_gating_rejects_invalid_sft_and_leakage(tmp_path: 
             3,
             seed=12,
             strict_outcome_gates=False,
+            require_indexes=False,
             out_path=out_file,
             resume=False,
             leakage_guard=_FakeLeakageGuard(),  # type: ignore[arg-type]

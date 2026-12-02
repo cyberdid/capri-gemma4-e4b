@@ -1048,3 +1048,100 @@ def test_launch_colab_sh_syntax_and_dry_run() -> None:
     assert "gpu=L4" in export_proc.stdout
     assert "exports/v1" in export_proc.stdout
     assert "export_gguf.py" in export_proc.stdout
+
+
+def test_tokenize_and_filter_sft_rows_drops_over_length_without_truncating() -> None:
+    """Trainer MUST drop over-length rows instead of truncating early turns into loss."""
+    from train.train_sft_qlora import (
+        Gemma4TurnTokenIds,
+        tokenize_and_filter_sft_rows,
+    )
+
+    class _FakeProcessor:
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            tools: list[dict[str, Any]] | None = None,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            parts = []
+            for m in messages:
+                role = "model" if m["role"] == "assistant" else m["role"]
+                parts.append(f"<|turn>{role}\n{m.get('content', '')}<turn|>")
+            return "".join(parts)
+
+    class _FakeTokenizer:
+        # Simple deterministic space-separated integer encoder
+        vocab = {"<|turn>": 100, "model": 101, "\n": 102, "<turn|>": 103, "user": 104, "system": 105}
+
+        def __call__(
+            self,
+            text: str,
+            *,
+            truncation: bool = False,
+            add_special_tokens: bool = False,
+            **kwargs: Any,
+        ) -> dict[str, list[int]]:
+            assert truncation is False, "Trainer must call tokenizer with truncation=False"
+            ids: list[int] = []
+            for chunk in text.replace("<|turn>", " <|turn> ").replace("<turn|>", " <turn|> ").replace("\n", " \n ").split(" "):
+                if not chunk:
+                    continue
+                if chunk in self.vocab:
+                    ids.append(self.vocab[chunk])
+                else:
+                    ids.append(200 + (abs(hash(chunk)) % 50))
+            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    markers = Gemma4TurnTokenIds(
+        model_turn_start=(100, 101, 102),
+        turn_start_token=(100,),
+        model_role_tokens=(101,),
+        newline_tokens=(102,),
+        turn_end=(103,),
+        empty_thought_prefix=(),
+        channel_start_token=(),
+        channel_end_token=(),
+        tool_response_start=(),
+        tool_response_end=(),
+        pad_token_id=0,
+    )
+
+    short_row = {
+        "messages": [
+            {"role": "system", "content": "Capri"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ],
+        "tools": [],
+    }
+    # Over-length multi-turn row whose FIRST assistant turn fits inside max_seq_len=30
+    # but whose final assistant turn pushes total length past 30 — MUST be dropped, NOT truncated!
+    over_length_row = {
+        "messages": [
+            {"role": "system", "content": "Capri"},
+            {"role": "user", "content": "step one"},
+            {"role": "assistant", "content": "ok one"},
+            {"role": "user", "content": " ".join(f"word{i}" for i in range(40))},
+            {"role": "assistant", "content": "final answer"},
+        ],
+        "tools": [],
+    }
+
+    kept, stats = tokenize_and_filter_sft_rows(
+        [short_row, over_length_row],
+        processor=_FakeProcessor(),
+        tokenizer=_FakeTokenizer(),
+        markers=markers,
+        max_seq_len=30,
+        assistant_only_loss=True,
+    )
+    assert stats["total_rows"] == 2
+    assert stats["kept"] == 1
+    assert stats["skipped_over_length"] == 1
+    assert stats["max_dropped_tokens"] > 30
+    assert len(kept) == 1
+    assert len(kept[0]["input_ids"]) <= 30

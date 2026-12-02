@@ -1,0 +1,16 @@
+{
+  "profile_name": "b12_owner_production",
+  "host_access": "full",
+  "sudo_access": "approval",
+  "forget_requires_approval": false,
+  "network_allow": ["*"],
+  "embedding_recall": {
+    "enabled": true,
+    "backend": "archive_index.embed:Embedder"
+  },
+  "num_ctx": 8192,
+  "model_profile": "gemma4 ollama 0.33.3",
+  "expected_owner_tools_count": 17,
+  "expected_guest_tools_count": 7,
+  "expected_consent_off_tools_count": 0
+}
