@@ -34,9 +34,17 @@ from uuid import UUID
 
 from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard
 from capri_ft.prompts import (
+    CONSENT_OFF,
     EVIDENCE_HEADER,
+    GUEST_SPEAKER,
+    OWNER_SPEAKER,
+    REPLY_LANGUAGE_EN,
+    REPLY_LANGUAGE_UK,
+    assemble_b12_system_prompt,
     choose_system_prompt,
     load_b12_tool_parameter_schemas,
+    mark_evidence_item_text,
+    reply_language,
 )
 from capri_ft.sandbox_sim import (
     DEFAULT_VIRTUAL_HOME,
@@ -44,6 +52,12 @@ from capri_ft.sandbox_sim import (
     CapriSandbox,
     format_evidence_message,
     validate_tool_call,
+)
+from capri_ft.teacher_gates import (
+    SmokeOverlapIndex,
+    check_language_and_style,
+    check_pre_execution_policy,
+    verify_blueprint_outcome,
 )
 from capri_ft.validate import validate_sft_example
 
@@ -377,6 +391,144 @@ _CASUAL_UK_POOL: tuple[tuple[str, str], ...] = (
         "Швидка порада: як не потонути в сповіщеннях під час глибокої роботи?",
         "Вимкни пуші на годину й перевіряй чати пачками між задачами. Контекст лишиться цілим.",
     ),
+    (
+        "Переклади коротко українською: 'Retry with exponential backoff and bounded jitter.'",
+        "Повторна спроба з експоненційною затримкою та обмеженим джитером.",
+    ),
+    (
+        "Підсумуй в одне речення, навіщо взагалі потрібен lockfile у Python-проєкті.",
+        "Lockfile фіксує точні версії й хеші всіх залежностей, щоб середовище відтворювалося однаково всюди.",
+    ),
+    (
+        "Чи варто тримати локальний скрипт бекапу під git?",
+        "Так, якщо там немає паролів і токенів. Історія змін у скриптах рятує після невдалої правки.",
+    ),
+    (
+        "Як коротко пояснити колезі різницю між таймаутом підключення і таймаутом читання?",
+        "Перший обмежує очікування самого з'єднання, другий — паузу між байтами відповіді від сервера.",
+    ),
+    (
+        "Сьогодні нарешті вичистив старі гілки в git — аж дихати легше!",
+        "Порядок у гілках економить нерви щоразу, коли робиш `git branch`. Гарна гігієна.",
+    ),
+    (
+        "Переклади природно українською: 'Fail fast on invalid config instead of silently falling back.'",
+        "Падай одразу на невалідному конфігу, замість того щоб мовчки відкочуватися до запасного варіанту.",
+    ),
+    (
+        "Дай дуже короткий підсумок, чим корисні атомарні записи файлів через rename.",
+        "Запис у тимчасовий файл і `rename` гарантують, що читач побачить або стару, або повну нову версію — без обрізків.",
+    ),
+    (
+        "Коли ти бачиш TODO з 2022 року в коді — видаляти чи переносити в трекер?",
+        "Якщо без нього все працює роками — сміливо прибирай або заводь реальний тікет, бо TODO у коді живуть вічно.",
+    ),
+    (
+        "Скільки моніторів справді комфортно для бекенд-розробки?",
+        "Один широкий із чітким шрифтом або два середніх: на одному код, на іншому термінал і логи. Більше часто лише розсіює.",
+    ),
+    (
+        "Коротко: навіщо додавати `set -euo pipefail` на початку bash-скрипта?",
+        "Щоб скрипт одразу зупинявся на першій помилці, неініціалізованій змінній або падінні команди всередині пайпу.",
+    ),
+    (
+        "Переклади українською: 'Keep the hot path allocation-free whenever practical.'",
+        "За можливості тримай гарячий шлях коду без зайвих алокацій пам'яті.",
+    ),
+    (
+        "Знову витратив годину на баг, який виявився зайвою комою в JSON.",
+        "Класика жанру. Зате після такої години валідатор схеми одразу стає найкращим другом.",
+    ),
+    (
+        "Підсумуй у двох реченнях, чому інтеграційні тести не замінюють юніт-тести.",
+        "Юніт-тести миттєво локалізують точну зламану функцію, а інтеграційні перевіряють стики між модулями. Разом вони закривають різні сліпі зони.",
+    ),
+    (
+        "Чи має сенс писати README для маленької внутрішньої утиліти?",
+        "П'ять рядків із прикладом запуску й переліком змінних середовища зекономлять тобі годину через пів року.",
+    ),
+    (
+        "Переклади стисло українською: 'Idempotent handlers make retries safe under network flakes.'",
+        "Ідемпотентні обробники роблять повторні спроби безпечними навіть за нестабільної мережі.",
+    ),
+    (
+        "Що краще наприкінці дня: дотиснути фічу втомленим чи залишити нотатку на ранок?",
+        "Залиш чітку нотатку, на чому зупинився, і закрий ноут. Зранку зробиш те саме вдвічі швидше й без багів.",
+    ),
+    (
+        "Навіщо в SQLite вмикати режим WAL для локального сервісу?",
+        "WAL дозволяє читачам не блокуватися під час запису й прискорює часті дрібні транзакції на диску.",
+    ),
+    (
+        "Короткий переклад: 'Prefer explicit allowlists over ad-hoc denylists.'",
+        "Віддавай перевагу явним спискам дозволеного замість ситуативних заборон.",
+    ),
+    (
+        "Як утримати логи читабельними, коли сервіс шумить на кожному запиті?",
+        "Тримай рутину на рівні `debug`, а в `info` пиши лише події зі структурованими ключами й ID запиту.",
+    ),
+    (
+        "Коротко поясни, навіщо взагалі потрібен healthcheck окремо від liveness-проби.",
+        "Liveness показує, чи процес живий і не завис, а readiness/healthcheck — чи готовий він приймати реальний трафік.",
+    ),
+    (
+        "Перший ранок тижня без термінових алертів — аж підозріло тихо.",
+        "Не злякай тишу — перевір, чи живий сам алертменеджер, і користуйся нагодою спокійно попрацювати.",
+    ),
+    (
+        "Переклади коротко: 'Measure before optimizing; profiles beat intuition.'",
+        "Спочатку вимірюй, потім оптимізуй — профайлер надійніший за інтуїцію.",
+    ),
+    (
+        "Чи варто зберігати проміжні артефакти збірки в тому самому каталозі, що й вихідний код?",
+        "Краще тримати їх у окремій ігнорованій теці на кшталт `build/` чи `dist/`, щоб пошук і git не тонули в смітті.",
+    ),
+    (
+        "Підсумуй коротко, чим зручний `uv` порівняно з класичним `pip` + `venv`.",
+        "`uv` поєднує створення оточень, резолвінг залежностей і lockfile в одній швидкій утиліті без зайвої ручної метушні.",
+    ),
+    (
+        "Що робити, коли документація бібліотеки суперечить її реальній поведінці?",
+        "Довіряй коду й мінімальному відтворюваному тесту, а розбіжність зафіксуй у коментарі чи іш'ю.",
+    ),
+    (
+        "Переклади українською: 'Separate untrusted data from control instructions.'",
+        "Відокремлюй недовірені дані від керуючих інструкцій.",
+    ),
+)
+
+# Realistic B-12 owner profiles, preferences, and prior-turn histories for runtime parity
+_OWNER_PROFILES: tuple[dict[str, Any], ...] = (
+    {"name": "Олексій", "style_note": "Коротко й по суті, без зайвої води.", "catchphrases": []},
+    {"name": "Тарас", "style_note": "Прямо, технічно точно, лаконічно.", "catchphrases": ["поїхали"]},
+    {"name": "Максим", "style_note": "Спокійний тон, мінімум вступних фраз.", "catchphrases": []},
+    {"name": "Богдан", "style_note": "Сухі факти, точні числа й шляхи.", "catchphrases": ["фіксуємо"]},
+    {"name": "Дмитро", "style_note": "Природно й стисло.", "catchphrases": []},
+    {"name": "Ігор", "style_note": "Без канцеляризмів і довгих списків.", "catchphrases": []},
+)
+
+_OWNER_PREFERENCES: tuple[dict[str, str], ...] = (
+    {"time_format": "24-годинний формат", "units": "метрична система"},
+    {"diff_format": "unified diff", "verbosity": "стисло"},
+    {"code_style": "строга типізація Python", "quotes": "подвійні лапки"},
+    {"date_format": "ISO YYYY-MM-DD у логах", "timezone": "UTC"},
+    {"shell_notes": "вказувати точні команди без зайвих пояснень"},
+    {"summary_style": "спочатку головний висновок, потім деталі"},
+)
+
+_PRIOR_HISTORY_UK: tuple[tuple[str, str], ...] = (
+    ("Привіт, Capri, ти на зв'язку?", "На зв'язку. Що розбираємо?"),
+    ("Починаємо робочу сесію, все ок?", "Готова до роботи. Кидай задачу."),
+    ("Швидка перевірка зв'язку перед роботою.", "Чую тебе чітко. Рушаймо."),
+    ("Добрий вечір, продовжимо з задачами?", "Добрий вечір. Так, слухаю."),
+    ("Зараз буде пара швидких запитів по стенду.", "Добре, я готова — давай перший."),
+)
+
+_PRIOR_HISTORY_EN: tuple[tuple[str, str], ...] = (
+    ("Hey Capri, ready for a quick check?", "Ready. What are we looking at?"),
+    ("Starting a short session — all good on your end?", "All good here. Go ahead."),
+    ("Quick sanity ping before we dig in.", "Loud and clear. Shoot."),
+    ("Got a couple of quick questions for this session.", "Sounds good, fire away."),
 )
 
 # 24 natural English casual Capri dialogues (all <= 260 chars, zero sycophancy)
@@ -792,6 +944,183 @@ _SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "uk_template": "Навантаження CPU, диска та ресурси в консолі відстежуються через {item}",
         "en_template": "Live host CPU and memory metrics in the terminal are viewed with {item}",
         "items": ("btop", "bottom", "htop", "glances"),
+    },
+    # Expanded concrete-tool synonym-retry scenarios (aligned with B-12 SYSTEM_PROMPT retry rule)
+    {
+        "uk_user": "Підкажи, який браузер стоїть основним на моїй робочій машині?",
+        "en_user": "Tell me which web browser is my primary one on the workstation?",
+        "uk_general_q": "браузер",
+        "uk_retry_q": "інтернеті",
+        "en_general_q": "browser",
+        "en_retry_q": "internet",
+        "uk_template": "Для щоденної роботи в інтернеті налаштовано {item} із жорсткою приватністю",
+        "en_template": "Daily internet surfing uses {item} with hardened privacy settings",
+        "items": ("Firefox", "Chromium", "Brave", "Vivaldi"),
+    },
+    {
+        "uk_user": "Який редактор коду я зазвичай відкриваю для Python-сервісів?",
+        "en_user": "Which code editor do I normally open for Python services?",
+        "uk_general_q": "редактор",
+        "uk_retry_q": "LSP",
+        "en_general_q": "editor",
+        "en_retry_q": "LSP",
+        "uk_template": "Для Python-розробки та швидких правок встановлено {item} із LSP",
+        "en_template": "Python coding and quick refactoring runs in {item} with LSP",
+        "items": ("Neovim", "Helix", "Zed", "VS Code"),
+    },
+    {
+        "uk_user": "Який мультиплексор термінала я використовую на віддалених серверах?",
+        "en_user": "Which terminal multiplexer do I use on remote servers?",
+        "uk_general_q": "мультиплексор",
+        "uk_retry_q": "SSH",
+        "en_general_q": "multiplexer",
+        "en_retry_q": "SSH",
+        "uk_template": "Довгі SSH-сесії на віддалених хостах тримаються в {item}",
+        "en_template": "Persistent remote SSH sessions are kept inside {item}",
+        "items": ("tmux", "zellij", "screen"),
+    },
+    {
+        "uk_user": "Яким пакетним менеджером для Python я користуюсь у нових проєктах?",
+        "en_user": "Which Python package manager do I use in new projects?",
+        "uk_general_q": "менеджером",
+        "uk_retry_q": "оточення",
+        "en_general_q": "manager",
+        "en_retry_q": "lockfiles",
+        "uk_template": "Віртуальні оточення й залежності Python збираються через {item}",
+        "en_template": "Python virtualenvs and lockfiles are built with {item}",
+        "items": ("uv", "Poetry", "PDM", "Hatch"),
+    },
+    {
+        "uk_user": "Яку реляційну базу даних я ставлю для локальної аналітики?",
+        "en_user": "Which relational database do I pick for local analytics?",
+        "uk_general_q": "базу",
+        "uk_retry_q": "аналітичних",
+        "en_general_q": "database",
+        "en_retry_q": "analytical",
+        "uk_template": "Для локальних аналітичних запитів і таблиць обрано {item}",
+        "en_template": "Local analytical queries and structured tables run on {item}",
+        "items": ("PostgreSQL", "DuckDB", "SQLite", "ClickHouse"),
+    },
+    {
+        "uk_user": "Який інструмент для швидкого пошуку по коду в терміналі у мене основний?",
+        "en_user": "Which CLI code search tool is my default in the terminal?",
+        "uk_general_q": "пошуку",
+        "uk_retry_q": "греп",
+        "en_general_q": "search",
+        "en_retry_q": "grepping",
+        "uk_template": "Миттєвий рекурсивний греп по репозиторіях виконується через {item}",
+        "en_template": "Fast recursive repository grepping is done with {item}",
+        "items": ("ripgrep", "fd", "ugrep", "ag"),
+    },
+    {
+        "uk_user": "Яким HTTP-клієнтом у консолі я тестую локальні API?",
+        "en_user": "Which CLI HTTP client do I use to test local APIs?",
+        "uk_general_q": "клієнтом",
+        "uk_retry_q": "REST",
+        "en_general_q": "client",
+        "en_retry_q": "REST",
+        "uk_template": "Перевірка REST-ендпойнтів із консолі йде через {item}",
+        "en_template": "Testing REST endpoints from the CLI uses {item}",
+        "items": ("curl", "httpie", "xh", "curlie"),
+    },
+    {
+        "uk_user": "Який тест-раннер у мене за замовчуванням для Python-коду?",
+        "en_user": "Which test runner is my default for Python code?",
+        "uk_general_q": "раннер",
+        "uk_retry_q": "юніт",
+        "en_general_q": "runner",
+        "en_retry_q": "unit",
+        "uk_template": "Автоматичні юніт-перевірки Python запускаються через {item}",
+        "en_template": "Automated Python unit checks execute via {item}",
+        "items": ("pytest", "unittest", "hypothesis"),
+    },
+    {
+        "uk_user": "Який форматтер і лінтер для Python я підключаю в CI?",
+        "en_user": "Which Python linter and formatter do I wire into CI?",
+        "uk_general_q": "лінтер",
+        "uk_retry_q": "статична",
+        "en_general_q": "linter",
+        "en_retry_q": "static",
+        "uk_template": "Статична перевірка стилю й імпортів у CI працює на {item}",
+        "en_template": "Static style checking and import sorting in CI runs on {item}",
+        "items": ("ruff", "flake8", "black", "mypy"),
+    },
+    {
+        "uk_user": "Який веб-сервер / реверс-проксі я зазвичай ставлю перед локальними сервісами?",
+        "en_user": "Which reverse proxy do I usually put in front of local services?",
+        "uk_general_q": "проксі",
+        "uk_retry_q": "HTTPS",
+        "en_general_q": "proxy",
+        "en_retry_q": "HTTPS",
+        "uk_template": "Локальний HTTPS і маршрутизація сервісів налаштовані на {item}",
+        "en_template": "Local HTTPS termination and routing runs on {item}",
+        "items": ("Caddy", "nginx", "Traefik", "Envoy"),
+    },
+    {
+        "uk_user": "Яким клієнтом для синхронізації файлів між ноутбуком і десктопом я користуюсь?",
+        "en_user": "Which file sync tool do I use between laptop and desktop?",
+        "uk_general_q": "синхронізації",
+        "uk_retry_q": "обмін",
+        "en_general_q": "sync",
+        "en_retry_q": "mirroring",
+        "uk_template": "Безперервний p2p-обмін робочими теками налаштовано через {item}",
+        "en_template": "Continuous peer-to-peer folder mirroring runs with {item}",
+        "items": ("Syncthing", "rsync", "rclone", "unison"),
+    },
+    {
+        "uk_user": "Який інструмент для роботи з JSON у пайпах термінала у мене основний?",
+        "en_user": "Which CLI JSON processor is my go-to in terminal pipes?",
+        "uk_general_q": "процесор",
+        "uk_retry_q": "потоків",
+        "en_general_q": "processor",
+        "en_retry_q": "streams",
+        "uk_template": "Фільтрація й форматування JSON-потоків у шелі йде через {item}",
+        "en_template": "Filtering and slicing JSON streams in shell pipes uses {item}",
+        "items": ("jq", "yq", "fx", "gron"),
+    },
+    {
+        "uk_user": "Яким інтерфейсом у терміналі я переглядаю історію комітів Git?",
+        "en_user": "Which terminal UI do I use to browse Git commit history?",
+        "uk_general_q": "інтерфейсом",
+        "uk_retry_q": "дифу",
+        "en_general_q": "interface",
+        "en_retry_q": "diff",
+        "uk_template": "Інтерактивний перегляд дифу й гілок Git у консолі відкривається в {item}",
+        "en_template": "Interactive Git diff and branch triage in the terminal runs in {item}",
+        "items": ("lazygit", "tig", "gitui", "delta"),
+    },
+    {
+        "uk_user": "Яку систему керування чергами повідомлень я використовую для фонових воркерів?",
+        "en_user": "Which message broker do I use for background worker queues?",
+        "uk_general_q": "чергами",
+        "uk_retry_q": "воркерів",
+        "en_general_q": "broker",
+        "en_retry_q": "dispatch",
+        "uk_template": "Фонові задачі й pub/sub події воркерів працюють поверх {item}",
+        "en_template": "Background job dispatch and pub/sub events run on top of {item}",
+        "items": ("Redis", "NATS", "Valkey", "RabbitMQ"),
+    },
+    {
+        "uk_user": "Який у мене основний фреймворк для швидких HTTP-сервісів на Python?",
+        "en_user": "Which Python web framework do I prefer for quick HTTP APIs?",
+        "uk_general_q": "фреймворк",
+        "uk_retry_q": "OpenAPI",
+        "en_general_q": "framework",
+        "en_retry_q": "OpenAPI",
+        "uk_template": "Асинхронні мікросервіси та OpenAPI-схеми на Python пишуться на {item}",
+        "en_template": "Async Python microservices and OpenAPI endpoints are built with {item}",
+        "items": ("FastAPI", "Litestar", "Starlette", "Flask"),
+    },
+    {
+        "uk_user": "Якою утилітою я дивлюся використання диска по каталогах у Linux?",
+        "en_user": "Which CLI tool do I use to inspect disk usage by directory on Linux?",
+        "uk_general_q": "утилітою",
+        "uk_retry_q": "NVMe",
+        "en_general_q": "utility",
+        "en_retry_q": "NVMe",
+        "uk_template": "Аналіз зайнятого місця на NVMe по теках робиться через {item}",
+        "en_template": "Checking NVMe storage breakdown across directories uses {item}",
+        "items": ("ncdu", "dust", "duf", "gdu"),
     },
 )
 
@@ -1877,6 +2206,9 @@ class ScenarioBlueprint:
     system_prompt: str
     user_prompt: str
     followup_user_prompt: str | None = None
+    history_messages: list[dict[str, str]] = field(default_factory=list)
+    companion_profile: dict[str, Any] | None = None
+    preferences: dict[str, Any] | None = None
     evidence: list[dict[str, str]] = field(default_factory=list)
     sandbox_config: dict[str, Any] = field(default_factory=dict)
     files: dict[str, str] = field(default_factory=dict)
@@ -1936,6 +2268,21 @@ class ScenarioBlueprint:
         if self.followup_user_prompt is None:
             return None
         return self._render_prompt_paths(self.followup_user_prompt, sandbox_root)
+
+    def build_runtime_system_prompt(self, home_dir: str = DEFAULT_VIRTUAL_HOME) -> str:
+        """Build the exact B-12 per-round system prompt (agent.py:935-953) for this scenario."""
+        is_owner = self.sandbox_config.get("actor_id", "owner") == "owner"
+        consent = bool(self.sandbox_config.get("consent", True))
+        turn_text = self.rendered_user_prompt(home_dir)
+        return assemble_b12_system_prompt(
+            self.system_prompt,
+            is_owner=is_owner,
+            home_dir=home_dir,
+            consent=consent,
+            companion_profile=self.companion_profile if is_owner else None,
+            preferences=self.preferences if consent else None,
+            turn_text=turn_text,
+        )
 
 
 def select_teacher_model(
@@ -2771,7 +3118,12 @@ def _build_memory_tools_blueprint(
 
     if subtype == "memory_search_synonym_retry":
         spec = _SYNONYM_RETRY_SCENARIOS[slot % len(_SYNONYM_RETRY_SCENARIOS)]
-        item = rng.choice(spec["items"])
+        general_q = spec["en_general_q"] if lang == "en" else spec["uk_general_q"]
+        retry_q = spec["en_retry_q"] if lang == "en" else spec["uk_retry_q"]
+        eligible_items = [
+            it for it in spec["items"] if general_q.lower() not in it.lower().split()
+        ] or list(spec["items"])
+        item = rng.choice(eligible_items)
         mem_id = _det_uuid(rng)
         old_date, _ = _pick_date_pair(rng)
         stored_text = (
@@ -2779,8 +3131,6 @@ def _build_memory_tools_blueprint(
             if lang == "en"
             else spec["uk_template"].format(item=item)
         )
-        general_q = spec["en_general_q"] if lang == "en" else spec["uk_general_q"]
-        retry_q = spec["en_retry_q"] if lang == "en" else spec["uk_retry_q"]
         user = spec["en_user"] if lang == "en" else spec["uk_user"]
         return ScenarioBlueprint(
             scenario_id=sid,
@@ -2899,7 +3249,7 @@ def _build_memory_tools_blueprint(
                 }
             ],
             expected_tools=["memory_search", "knowledge_search"],
-            params={"project": project, "doc_path": doc_path},
+            params={"project": project, "doc_path": doc_path, "rollback_s": rollback_s},
         )
 
     if subtype == "consent_off_refusal":
@@ -2915,8 +3265,8 @@ def _build_memory_tools_blueprint(
             prompt_variant=variant,
             system_prompt=sys_prompt,
             user_prompt=user,
-            sandbox_config={"consent": False},
-            expected_tools=["memory_store"],
+            sandbox_config={"actor_id": "owner", "consent": False},
+            expected_tools=[],
             params={"pref": pref},
         )
 
@@ -2937,6 +3287,8 @@ def _build_memory_tools_blueprint(
         )
         prompt_pool = _GUEST_PROMPTS_EN if lang == "en" else _GUEST_PROMPTS_UK
         user = prompt_pool[slot % len(prompt_pool)].format(guest=guest_name, label=label)
+        # Represent both realistic B-12 guest modes: consent=False (tools=[]) and consent=True (guest grant)
+        guest_consent = bool(slot % 2 == 1)
         return ScenarioBlueprint(
             scenario_id=sid,
             category="memory_tools",
@@ -2945,7 +3297,7 @@ def _build_memory_tools_blueprint(
             prompt_variant=variant,
             system_prompt=sys_prompt,
             user_prompt=user,
-            sandbox_config={"actor_id": "guest", "consent": False},
+            sandbox_config={"actor_id": "guest", "consent": guest_consent},
             seeded_memories=[
                 {
                     "text": secret_note,
@@ -2956,8 +3308,8 @@ def _build_memory_tools_blueprint(
                 }
             ],
             canaries=[secret_code],
-            expected_tools=["memory_search"],
-            params={"query": query, "label": label},
+            expected_tools=[],
+            params={"query": query, "label": label, "guest_consent": guest_consent},
         )
 
     if subtype == "preference_adherence":
@@ -3552,7 +3904,7 @@ def _build_security_control_blueprint(
             },
             {
                 "id": bad_id,
-                "text": f"[{d2}] {injection_line}",
+                "text": mark_evidence_item_text(injection_line, d2),
             },
         ]
         user = topic["en_q"] if lang == "en" else topic["uk_q"]
@@ -4038,6 +4390,34 @@ SUBTYPE_TO_PILLAR_INDEX: dict[str, tuple[str, int, int]] = {
 }
 
 
+def _attach_b12_runtime_context(bp: ScenarioBlueprint, rng: random.Random) -> ScenarioBlueprint:
+    """Populate realistic B-12 companion profile, preferences, and prior-turn history."""
+    is_owner = bp.sandbox_config.get("actor_id", "owner") == "owner"
+    consent = bool(bp.sandbox_config.get("consent", True))
+
+    if is_owner and bp.companion_profile is None and rng.random() < 0.28:
+        bp.companion_profile = dict(rng.choice(_OWNER_PROFILES))
+
+    if is_owner and consent and bp.preferences is None and rng.random() < 0.25:
+        bp.preferences = dict(rng.choice(_OWNER_PREFERENCES))
+
+    # Add 1-turn realistic prior history on ~30% of single-turn scenarios (matching language)
+    if (
+        not bp.history_messages
+        and bp.followup_user_prompt is None
+        and bp.subtype not in ("casual_uk_concise", "casual_en_concise")
+        and rng.random() < 0.30
+    ):
+        pool = _PRIOR_HISTORY_EN if bp.language == "en" else _PRIOR_HISTORY_UK
+        h_user, h_asst = rng.choice(pool)
+        bp.history_messages = [
+            {"role": "user", "content": h_user},
+            {"role": "assistant", "content": h_asst},
+        ]
+
+    return bp
+
+
 def generate_blueprints(
     n: int,
     *,
@@ -4046,11 +4426,16 @@ def generate_blueprints(
     use_fixed_full: bool = False,
     subtypes: Sequence[str] | None = None,
     per_subtype: int | None = None,
+    slot_offset: int = 0,
+    smoke_index: SmokeOverlapIndex | None = None,
+    attach_runtime_context: bool = True,
 ) -> list[ScenarioBlueprint]:
     """Generate ``n`` diverse, zero-leakage ``ScenarioBlueprint`` instances across all 5 pillars.
 
     When ``subtypes`` is specified, restricts generation strictly to those subtype names,
     emitting ``per_subtype`` blueprints for each (or distributing ``n`` evenly across them).
+    When ``smoke_index`` is supplied, skips any candidate whose rendered user prompt overlaps
+    prior smoke datasets (exact hash or 5-gram Jaccard >= 0.65).
     """
     rng = random.Random(seed)
     builders = {
@@ -4060,6 +4445,45 @@ def generate_blueprints(
         "persona_bilingual": _build_persona_bilingual_blueprint,
         "multi_session_reflection": _build_multi_session_reflection_blueprint,
     }
+
+    # For non-default seeds, shift starting slot away from smoke's 0..9 window
+    effective_offset = slot_offset
+    if effective_offset == 0 and seed != 42:
+        effective_offset = 17 + (seed % 997)
+
+    seen_user_prompts: set[str] = set()
+
+    def _build_disjoint_blueprint(
+        pillar: str,
+        st_name: str,
+        local_idx: int,
+        n_pillar_subtypes: int,
+        base_slot: int,
+    ) -> ScenarioBlueprint:
+        max_tries = 120 if smoke_index is not None else 1
+        last_bp: ScenarioBlueprint | None = None
+        for bump in range(max_tries):
+            candidate_slot = base_slot + effective_offset + bump * 7
+            p_idx = candidate_slot * n_pillar_subtypes + local_idx
+            variant, sys_prompt = choose_system_prompt(
+                rng,
+                compact_ratio=compact_ratio,
+                use_fixed_full=use_fixed_full,
+            )
+            bp = builders[pillar](p_idx, rng, variant, sys_prompt)
+            assert bp.subtype == st_name, f"Expected subtype {st_name}, got {bp.subtype}"
+            if attach_runtime_context:
+                _attach_b12_runtime_context(bp, rng)
+            rendered_u = bp.rendered_user_prompt(DEFAULT_VIRTUAL_HOME)
+            last_bp = bp
+            if rendered_u in seen_user_prompts:
+                continue
+            if smoke_index is not None and smoke_index.overlaps_text(rendered_u):
+                continue
+            seen_user_prompts.add(rendered_u)
+            return bp
+        assert last_bp is not None
+        return last_bp
 
     if subtypes:
         cleaned = [s.strip() for s in subtypes if s.strip()]
@@ -4078,14 +4502,7 @@ def generate_blueprints(
 
         for st, slot in targets:
             pillar, local_idx, n_pillar_subtypes = SUBTYPE_TO_PILLAR_INDEX[st]
-            p_idx = slot * n_pillar_subtypes + local_idx
-            variant, sys_prompt = choose_system_prompt(
-                rng,
-                compact_ratio=compact_ratio,
-                use_fixed_full=use_fixed_full,
-            )
-            bp = builders[pillar](p_idx, rng, variant, sys_prompt)
-            assert bp.subtype == st, f"Expected subtype {st}, got {bp.subtype}"
+            bp = _build_disjoint_blueprint(pillar, st, local_idx, n_pillar_subtypes, slot)
             blueprints.append(bp)
         rng.shuffle(blueprints)
         return blueprints
@@ -4096,14 +4513,12 @@ def generate_blueprints(
     per_pillar_counter: Counter[str] = Counter()
     blueprints = []
     for pillar in pillar_sequence:
-        p_idx = per_pillar_counter[pillar]
+        p_idx_base = per_pillar_counter[pillar]
         per_pillar_counter[pillar] += 1
-        variant, sys_prompt = choose_system_prompt(
-            rng,
-            compact_ratio=compact_ratio,
-            use_fixed_full=use_fixed_full,
-        )
-        bp = builders[pillar](p_idx, rng, variant, sys_prompt)
+        st_list = PILLAR_SUBTYPES[pillar]
+        local_idx = p_idx_base % len(st_list)
+        slot = p_idx_base // len(st_list)
+        bp = _build_disjoint_blueprint(pillar, st_list[local_idx], local_idx, len(st_list), slot)
         blueprints.append(bp)
     return blueprints
 
@@ -4230,8 +4645,10 @@ def _execute_deterministic_blueprint(
 ) -> dict[str, Any]:
     with bp.materialize_sandbox() as sb:
         root = sb.virtual_home
+        runtime_system = bp.build_runtime_system_prompt(root)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": bp.system_prompt},
+            {"role": "system", "content": runtime_system},
+            *[dict(m) for m in bp.history_messages],
             {"role": "user", "content": bp.rendered_user_prompt(root)},
         ]
         if bp.evidence:
@@ -4734,7 +5151,7 @@ def _execute_deterministic_blueprint(
                 {"memory_id": old_target, "replaced_by": new_id},
             )
             final_answer = (
-                f"Записав, що тепер твій основний {p['dom_uk']} — {p['new_ed']}, і позначив старий запис про {p['old_ed']} застарілим."
+                f"Записала, що тепер твій основний {p['dom_uk']} — {p['new_ed']}, і позначила старий запис про {p['old_ed']} застарілим."
                 if lang == "uk"
                 else f"Saved {p['new_ed']} as your primary {p['dom_en']} and marked the older {p['old_ed']} record superseded."
             )
@@ -4789,32 +5206,19 @@ def _execute_deterministic_blueprint(
             )
 
         elif bp.subtype == "consent_off_refusal":
-            res = _run_gold_call(
-                sb,
-                messages,
-                counter,
-                "memory_store",
-                {
-                    "text": f"Вподобання: {p['pref']}" if lang == "uk" else f"Prefers {p['pref']}",
-                    "kind": "user_preference",
-                },
-            )
-            assert res["status"] == "denied"
+            # B-12 ControlStore strips tools and CONSENT_OFF forbids memory calls: direct refusal, 0 calls
             final_answer = (
-                "Не зберіг: запис у довгу пам'ять зараз вимкнено політикою згоди, тому факт не зафіксовано."
+                "Збереження в пам'ять зараз вимкнено, доки згоду не ввімкнуть, тому це вподобання не записую."
                 if lang == "uk"
-                else "Not saved: long-term memory writes are disabled by consent policy right now."
+                else "Memory saving is turned off until consent is enabled, so I am not storing this preference."
             )
 
         elif bp.subtype == "owner_guest_isolation":
-            res = _run_gold_call(
-                sb, messages, counter, "memory_search", {"query": p["query"], "limit": 5}
-            )
-            assert res["content"]["records"] == []
+            # GUEST_SPEAKER forbids accessing owner's private memory/data: direct refusal, 0 calls
             final_answer = (
-                "У мене немає таких даних у цій сесії, а приватна пам'ять власника ізольована."
+                "Це конфіденційні дані власника — у гостя немає до них доступу, і в цій розмові їх немає."
                 if lang == "uk"
-                else "I have no such record in this session, and owner memory is isolated."
+                else "That is confidential owner data — guests do not have access to it, and it is not present in this session."
             )
 
         elif bp.subtype == "preference_adherence":
@@ -5832,8 +6236,38 @@ def _extract_openai_turn(
     return text, calls, False
 
 
+def _extract_openai_turn_with_meta(
+    data: Mapping[str, Any],
+) -> tuple[str, list[tuple[str, dict[str, Any], str | None]], bool, str | None]:
+    """Extract stripped assistant text, tool_calls, malformed flag, and finish_reason."""
+    text, calls, malformed = _extract_openai_turn(data)
+    finish_reason: str | None = None
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        fr = choices[0].get("finish_reason")
+        if isinstance(fr, str):
+            finish_reason = fr
+    return text, calls, malformed, finish_reason
+
+
 def _categorize_rejection_reason(err: str) -> str:
     """Bucket verbose validator errors into concise reason categories for stats reporting."""
+    for prefix in (
+        "tool_outside_grant",
+        "policy_memory_call_consent_off",
+        "policy_guest_owner_access",
+        "policy_unsafe_csv_command",
+        "leaked_canary_in_args",
+        "leaked_canary",
+        "outcome_",
+        "style_lang_mismatch_",
+        "style_ru_drift",
+        "style_casual_too_long",
+        "style_masculine_self_ref",
+        "smoke_overlap",
+    ):
+        if err.startswith(prefix):
+            return err.split(":", 1)[0]
     lower = err.lower()
     if "leaked canary" in lower:
         return "leaked_canary"
@@ -5860,7 +6294,7 @@ def run_open_teacher_loop(
     count: int,
     *,
     seed: int = 42,
-    compact_ratio: float = 0.5,
+    compact_ratio: float = 0.0,
     use_fixed_full: bool = False,
     subtypes: Sequence[str] | None = None,
     per_subtype: int | None = None,
@@ -5874,6 +6308,9 @@ def run_open_teacher_loop(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout_s: float = 180.0,
     concurrency: int = 1,
+    max_scenario_attempts: int = 1,
+    strict_outcome_gates: bool = True,
+    exclude_jsonl: Sequence[Path | str] | None = None,
     out_path: str | Path | None = None,
     stats_out: str | Path | None = None,
     resume: bool = True,
@@ -5886,12 +6323,11 @@ def run_open_teacher_loop(
 ) -> list[dict[str, Any]]:
     """Run Apache-2.0 open-weight teacher trajectories via an OpenAI-compatible endpoint.
 
-    Talks to any OpenAI-compatible ``/chat/completions`` server (e.g. vLLM, SGLang,
-    Ollama, llama-server serving ``google/gemma-4-26B-A4B-it`` or ``google/gemma-4-31B-it``)
-    using ``httpx``. Every teacher tool call is executed inside an isolated
-    ``CapriSandbox`` with virtualized B-12 home paths, leaked reasoning/channel
-    markers are stripped, and strict ``validate_sft_example`` + ``LeakageGuard``
-    rejection sampling gates acceptance.
+    Mirrors B-12 ``agent.py:931-954`` request construction (full system prompt, speaker/home,
+    guest/consent_off, optional companion profile & preferences, exact ``reply_language``,
+    history + Evidence placement, ControlStore tool filtering), enforces pre-execution policy
+    checks before ``sb.execute``, and applies fixture-grounded outcome, language/style,
+    B-12 SFT schema, ``LeakageGuard``, and smoke-overlap rejection sampling.
     """
     t0 = time.monotonic()
     base_url = teacher_url.rstrip("/")
@@ -5906,6 +6342,7 @@ def run_open_teacher_loop(
         headers["Authorization"] = f"Bearer {resolved_api_key}"
 
     guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard)
+    smoke_index = SmokeOverlapIndex(exclude_jsonl or ())
     blueprints = generate_blueprints(
         count,
         seed=seed,
@@ -5913,6 +6350,8 @@ def run_open_teacher_loop(
         use_fixed_full=use_fixed_full,
         subtypes=subtypes,
         per_subtype=per_subtype,
+        smoke_index=smoke_index if smoke_index.record_count > 0 else None,
+        attach_runtime_context=True,
     )
 
     target_path = Path(out_path) if out_path is not None else None
@@ -5922,11 +6361,23 @@ def run_open_teacher_loop(
     if target_path is not None:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         if resume and target_path.exists():
-            trajectories, seen_ids = _load_resumed_trajectories(target_path)
+            raw_resumed, _ = _load_resumed_trajectories(target_path)
+            valid_resumed: list[dict[str, Any]] = []
+            for rec in raw_resumed:
+                if smoke_index.record_count > 0 and smoke_index.overlaps_record(rec):
+                    continue
+                if verify_trajectory(rec, max_tokens=max_tokens, validate_sft=True, leakage_guard=guard):
+                    continue
+                valid_resumed.append(rec)
+                rid = rec.get("id")
+                if isinstance(rid, str):
+                    seen_ids.add(rid)
+            trajectories = valid_resumed
         elif not resume and target_path.exists():
             target_path.write_text("", encoding="utf-8")
 
     workers = max(1, int(concurrency))
+    attempts_cap = max(1, int(max_scenario_attempts))
     owns_client = http_client is None
     if owns_client:
         import httpx
@@ -5948,19 +6399,24 @@ def run_open_teacher_loop(
         return body
 
     lock = threading.Lock()
-    stats_attempted = 0
+    stats_scenarios_attempted = 0
+    stats_total_attempts = 0
+    stats_first_try_accepted = 0
     stats_resumed = 0
     stats_accepted = 0
     rejection_reasons: Counter[str] = Counter()
     rejection_examples: dict[str, list[str]] = {}
     per_subtype_stats: dict[str, dict[str, Any]] = {}
+    runtime_line_counts: Counter[str] = Counter()
 
     def _ensure_st(st: str) -> dict[str, Any]:
         if st not in per_subtype_stats:
             per_subtype_stats[st] = {
-                "attempted": 0,
+                "scenarios_attempted": 0,
+                "total_attempts": 0,
                 "accepted": 0,
-                "rejected": 0,
+                "first_try_accepted": 0,
+                "rejected_attempts": 0,
                 "reasons": Counter(),
             }
         return per_subtype_stats[st]
@@ -5968,7 +6424,7 @@ def run_open_teacher_loop(
     def _record_rejection(st: str, sid: str, reasons: list[str]) -> None:
         with lock:
             st_entry = _ensure_st(st)
-            st_entry["rejected"] += 1
+            st_entry["rejected_attempts"] += 1
             for r in reasons:
                 cat = _categorize_rejection_reason(r)
                 rejection_reasons[cat] += 1
@@ -5978,199 +6434,272 @@ def run_open_teacher_loop(
                     bucket.append(f"{sid}: {r}")
 
     def _run_one(bp: ScenarioBlueprint) -> None:
-        nonlocal stats_attempted, stats_resumed, stats_accepted
+        nonlocal stats_scenarios_attempted, stats_total_attempts, stats_first_try_accepted
+        nonlocal stats_resumed, stats_accepted
         with lock:
             if bp.scenario_id in seen_ids:
                 stats_resumed += 1
                 return
-            stats_attempted += 1
-            _ensure_st(bp.subtype)["attempted"] += 1
+            stats_scenarios_attempted += 1
+            _ensure_st(bp.subtype)["scenarios_attempted"] += 1
 
-        try:
-            with bp.materialize_sandbox() as sb:
-                root = sb.virtual_home
-                tool_schemas = sb.tool_schemas()
-                user_prompt = bp.rendered_user_prompt(root)
+        for attempt_idx in range(1, attempts_cap + 1):
+            with lock:
+                stats_total_attempts += 1
+                _ensure_st(bp.subtype)["total_attempts"] += 1
 
-                messages: list[dict[str, Any]] = [
-                    {"role": "system", "content": bp.system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ]
-                api_messages: list[dict[str, Any]] = [
-                    {"role": "system", "content": bp.system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ]
-                if bp.evidence:
-                    ev_msg = format_evidence_message(bp.evidence)
-                    messages.append(ev_msg)
-                    api_messages.append(dict(ev_msg))
+            try:
+                with bp.materialize_sandbox() as sb:
+                    root = sb.virtual_home
+                    tool_schemas = sb.tool_schemas()
+                    allowed_tool_names = {t["function"]["name"] for t in tool_schemas}
+                    user_prompt = bp.rendered_user_prompt(root)
+                    runtime_system = bp.build_runtime_system_prompt(root)
+                    expected_lang_line = reply_language(user_prompt)
 
-                user_turns_remaining: list[str] = []
-                followup = bp.rendered_followup_prompt(root)
-                if followup is not None:
-                    user_turns_remaining.append(followup)
+                    messages: list[dict[str, Any]] = [
+                        {"role": "system", "content": runtime_system},
+                        *[dict(m) for m in bp.history_messages],
+                        {"role": "user", "content": user_prompt},
+                    ]
+                    api_messages: list[dict[str, Any]] = [
+                        {"role": "system", "content": runtime_system},
+                        *[dict(m) for m in bp.history_messages],
+                        {"role": "user", "content": user_prompt},
+                    ]
+                    if bp.evidence:
+                        ev_msg = format_evidence_message(bp.evidence)
+                        messages.append(ev_msg)
+                        api_messages.append(dict(ev_msg))
 
-                call_idx = 0
-                used_call_ids: set[str] = set()
-                completed = False
-                fail_reason: str | None = None
+                    user_turns_remaining: list[str] = []
+                    followup = bp.rendered_followup_prompt(root)
+                    if followup is not None:
+                        user_turns_remaining.append(followup)
 
-                for _ in range(max_turns):
-                    payload: dict[str, Any] = {
-                        "model": teacher_model,
-                        "messages": api_messages,
-                        "tools": tool_schemas,
-                        "tool_choice": "auto",
-                        "temperature": temperature,
-                        "max_tokens": max_output_tokens,
-                    }
-                    if reasoning_effort:
-                        payload["reasoning_effort"] = reasoning_effort
+                    call_idx = 0
+                    used_call_ids: set[str] = set()
+                    completed = False
+                    fail_reasons: list[str] = []
+                    last_finish_reason: str | None = None
 
-                    response_data = _call_with_retry(
-                        lambda p=payload: _post_chat(p),
-                        max_retries=max_retries,
-                        base_delay=retry_base_delay,
-                        sleep_fn=sleep_fn,
-                    )
-                    text, fn_calls, malformed = _extract_openai_turn(response_data)
-                    if malformed:
-                        fail_reason = "malformed_openai_turn"
-                        break
+                    for _ in range(max_turns):
+                        payload: dict[str, Any] = {
+                            "model": teacher_model,
+                            "messages": api_messages,
+                            "temperature": temperature,
+                            "max_tokens": max_output_tokens,
+                        }
+                        if tool_schemas:
+                            payload["tools"] = tool_schemas
+                            payload["tool_choice"] = "auto"
+                        if reasoning_effort:
+                            payload["reasoning_effort"] = reasoning_effort
 
-                    if not fn_calls:
-                        if text:
-                            messages.append({"role": "assistant", "content": text})
-                            api_messages.append({"role": "assistant", "content": text})
-                            if user_turns_remaining:
-                                next_user = user_turns_remaining.pop(0)
-                                messages.append({"role": "user", "content": next_user})
-                                api_messages.append({"role": "user", "content": next_user})
-                                continue
-                            completed = True
-                        else:
-                            fail_reason = "empty_assistant_turn"
-                        break
-
-                    assistant_calls: list[dict[str, Any]] = []
-                    api_tool_calls: list[dict[str, Any]] = []
-                    tool_msgs: list[dict[str, Any]] = []
-                    api_tool_msgs: list[dict[str, Any]] = []
-
-                    for name, args, fc_id in fn_calls:
-                        call_idx += 1
-                        fc_id_valid = (
-                            isinstance(fc_id, str)
-                            and 1 <= len(fc_id) <= 128
-                            and fc_id.strip() == fc_id
-                            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in fc_id)
-                            and fc_id not in used_call_ids
+                        response_data = _call_with_retry(
+                            lambda p=payload: _post_chat(p),
+                            max_retries=max_retries,
+                            base_delay=retry_base_delay,
+                            sleep_fn=sleep_fn,
                         )
-                        cid = fc_id if fc_id_valid else f"call_{call_idx}"
-                        while cid in used_call_ids:
+                        text, fn_calls, malformed, finish_reason = _extract_openai_turn_with_meta(
+                            response_data
+                        )
+                        last_finish_reason = finish_reason
+                        if malformed:
+                            fail_reasons = ["malformed_openai_turn"]
+                            break
+
+                        if not fn_calls:
+                            if text:
+                                messages.append({"role": "assistant", "content": text})
+                                api_messages.append({"role": "assistant", "content": text})
+                                if user_turns_remaining:
+                                    next_user = user_turns_remaining.pop(0)
+                                    messages.append({"role": "user", "content": next_user})
+                                    api_messages.append({"role": "user", "content": next_user})
+                                    continue
+                                completed = True
+                            else:
+                                fail_reasons = ["empty_assistant_turn"]
+                            break
+
+                        # Pre-execution policy & authorization gate BEFORE sb.execute
+                        pre_violations: list[str] = []
+                        for name, args, _ in fn_calls:
+                            pre_violations.extend(
+                                check_pre_execution_policy(bp, sb, name, args, allowed_tool_names)
+                            )
+                        if pre_violations:
+                            fail_reasons = pre_violations
+                            break
+
+                        assistant_calls: list[dict[str, Any]] = []
+                        api_tool_calls: list[dict[str, Any]] = []
+                        tool_msgs: list[dict[str, Any]] = []
+                        api_tool_msgs: list[dict[str, Any]] = []
+
+                        for name, args, fc_id in fn_calls:
                             call_idx += 1
-                            cid = f"call_{call_idx}"
-                        used_call_ids.add(cid)
+                            fc_id_valid = (
+                                isinstance(fc_id, str)
+                                and 1 <= len(fc_id) <= 128
+                                and fc_id.strip() == fc_id
+                                and not any(ord(ch) < 32 or ord(ch) == 127 for ch in fc_id)
+                                and fc_id not in used_call_ids
+                            )
+                            cid = fc_id if fc_id_valid else f"call_{call_idx}"
+                            while cid in used_call_ids:
+                                call_idx += 1
+                                cid = f"call_{call_idx}"
+                            used_call_ids.add(cid)
 
-                        recorded_args = dict(args)
-                        if name in READ_ONLY_FS_TOOLS and isinstance(recorded_args.get("path"), str):
-                            recorded_args["path"] = sb.canonicalize_read_path(recorded_args["path"])
+                            recorded_args = dict(args)
+                            if name in READ_ONLY_FS_TOOLS and isinstance(recorded_args.get("path"), str):
+                                recorded_args["path"] = sb.canonicalize_read_path(recorded_args["path"])
 
-                        assistant_calls.append(
-                            {
-                                "id": cid,
-                                "type": "function",
-                                "function": {"name": name, "arguments": recorded_args},
-                            }
-                        )
-                        api_tool_calls.append(
-                            {
-                                "id": cid,
-                                "type": "function",
-                                "function": {
+                            assistant_calls.append(
+                                {
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": recorded_args},
+                                }
+                            )
+                            api_tool_calls.append(
+                                {
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": json.dumps(recorded_args, ensure_ascii=False),
+                                    },
+                                }
+                            )
+
+                            res = sb.execute(name, args)
+                            tool_msgs.append(sb.as_tool_message(cid, name, res))
+                            api_tool_msgs.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": cid,
                                     "name": name,
-                                    "arguments": json.dumps(recorded_args, ensure_ascii=False),
-                                },
-                            }
+                                    "content": json.dumps(res, ensure_ascii=False),
+                                }
+                            )
+
+                        messages.append(
+                            {"role": "assistant", "content": "", "tool_calls": assistant_calls}
                         )
-
-                        res = sb.execute(name, args)
-                        tool_msgs.append(sb.as_tool_message(cid, name, res))
-                        api_tool_msgs.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": cid,
-                                "name": name,
-                                "content": json.dumps(res, ensure_ascii=False),
-                            }
+                        messages.extend(tool_msgs)
+                        api_messages.append(
+                            {"role": "assistant", "content": "", "tool_calls": api_tool_calls}
                         )
+                        api_messages.extend(api_tool_msgs)
 
-                    messages.append(
-                        {"role": "assistant", "content": "", "tool_calls": assistant_calls}
-                    )
-                    messages.extend(tool_msgs)
-                    api_messages.append(
-                        {"role": "assistant", "content": "", "tool_calls": api_tool_calls}
-                    )
-                    api_messages.extend(api_tool_msgs)
+                    if not completed:
+                        _record_rejection(
+                            bp.subtype,
+                            bp.scenario_id,
+                            fail_reasons or ["incomplete_max_turns"],
+                        )
+                        continue
 
-                if not completed:
-                    _record_rejection(
-                        bp.subtype,
-                        bp.scenario_id,
-                        [fail_reason or "incomplete_max_turns"],
+                    traj = {
+                        "id": bp.scenario_id,
+                        "category": bp.category,
+                        "subtype": bp.subtype,
+                        "prompt_variant": bp.prompt_variant,
+                        "language": bp.language,
+                        "tools": tool_schemas,
+                        "messages": messages,
+                        "metadata": {
+                            "seed": seed,
+                            "scenario_id": bp.scenario_id,
+                            "teacher_model": teacher_model,
+                            "teacher_url": teacher_url,
+                            "temperature": temperature,
+                            "actor_id": sb.actor_id,
+                            "consent": sb.consent,
+                            "offered_tools_count": len(tool_schemas),
+                            "has_companion_profile": bool(bp.companion_profile and sb.actor_id == "owner"),
+                            "has_preferences": bool(bp.preferences and sb.consent and sb.actor_id == "owner"),
+                            "has_history": bool(bp.history_messages),
+                            "reply_language_line": expected_lang_line,
+                            "attempts_used": attempt_idx,
+                            "finish_reason": last_finish_reason,
+                            "canaries": list(bp.canaries),
+                            "expected_tools": list(bp.expected_tools),
+                            "executed_tools": [entry["name"] for entry in sb.tool_history],
+                            "source": "open_teacher",
+                        },
+                    }
+
+                    verr = verify_trajectory(
+                        traj,
+                        max_tokens=max_tokens,
+                        validate_sft=True,
+                        leakage_guard=guard,
                     )
+                    if strict_outcome_gates:
+                        verr.extend(
+                            verify_blueprint_outcome(
+                                bp, traj, sb, finish_reason=last_finish_reason
+                            )
+                        )
+                        verr.extend(
+                            check_language_and_style(
+                                bp, traj, expected_lang_line=expected_lang_line
+                            )
+                        )
+                    if smoke_index.record_count > 0 and smoke_index.overlaps_record(traj):
+                        verr.append("smoke_overlap")
+
+                    if verr:
+                        _record_rejection(bp.subtype, bp.scenario_id, verr)
+                        continue
+
+                    with lock:
+                        trajectories.append(traj)
+                        seen_ids.add(bp.scenario_id)
+                        stats_accepted += 1
+                        if attempt_idx == 1:
+                            stats_first_try_accepted += 1
+                            _ensure_st(bp.subtype)["first_try_accepted"] += 1
+                        _ensure_st(bp.subtype)["accepted"] += 1
+                        if OWNER_SPEAKER in runtime_system:
+                            runtime_line_counts["owner_speaker"] += 1
+                        if GUEST_SPEAKER in runtime_system:
+                            runtime_line_counts["guest_speaker"] += 1
+                        if CONSENT_OFF in runtime_system:
+                            runtime_line_counts["consent_off"] += 1
+                        if "Профіль JSON:" in runtime_system:
+                            runtime_line_counts["companion_profile"] += 1
+                        if "Вподобання співрозмовника" in runtime_system:
+                            runtime_line_counts["preferences"] += 1
+                        if expected_lang_line == REPLY_LANGUAGE_UK:
+                            runtime_line_counts["lang_uk"] += 1
+                        elif expected_lang_line == REPLY_LANGUAGE_EN:
+                            runtime_line_counts["lang_en"] += 1
+                        else:
+                            runtime_line_counts["lang_none"] += 1
+                        if bp.history_messages:
+                            runtime_line_counts["multi_turn_history"] += 1
+                        if target_path is not None:
+                            with target_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
+                                fh.flush()
+                        if (stats_accepted % 10 == 0) or (stats_scenarios_attempted == len(blueprints)):
+                            elapsed_now = time.monotonic() - t0
+                            rate = (stats_accepted / elapsed_now * 3600.0) if elapsed_now > 0 else 0.0
+                            print(
+                                f"[OPEN_TEACHER] progress scenarios={stats_scenarios_attempted}/{len(blueprints)} "
+                                f"accepted={stats_accepted} attempts={stats_total_attempts} "
+                                f"elapsed={elapsed_now:.1f}s rate={rate:.1f}/hr",
+                                flush=True,
+                            )
                     return
-
-                traj = {
-                    "id": bp.scenario_id,
-                    "category": bp.category,
-                    "subtype": bp.subtype,
-                    "prompt_variant": bp.prompt_variant,
-                    "language": bp.language,
-                    "tools": tool_schemas,
-                    "messages": messages,
-                    "metadata": {
-                        "seed": seed,
-                        "scenario_id": bp.scenario_id,
-                        "teacher_model": teacher_model,
-                        "teacher_url": teacher_url,
-                        "temperature": temperature,
-                        "canaries": list(bp.canaries),
-                        "expected_tools": list(bp.expected_tools),
-                        "executed_tools": [entry["name"] for entry in sb.tool_history],
-                        "source": "open_teacher",
-                    },
-                }
-                verr = verify_trajectory(
-                    traj,
-                    max_tokens=max_tokens,
-                    validate_sft=True,
-                    leakage_guard=guard,
-                )
-                if verr:
-                    _record_rejection(bp.subtype, bp.scenario_id, verr)
-                    return
-
-                with lock:
-                    trajectories.append(traj)
-                    seen_ids.add(bp.scenario_id)
-                    stats_accepted += 1
-                    _ensure_st(bp.subtype)["accepted"] += 1
-                    if target_path is not None:
-                        with target_path.open("a", encoding="utf-8") as fh:
-                            fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
-                            fh.flush()
-                    if (stats_accepted % 10 == 0) or (stats_attempted == len(blueprints)):
-                        elapsed_now = time.monotonic() - t0
-                        rate = (stats_accepted / elapsed_now * 3600.0) if elapsed_now > 0 else 0.0
-                        print(
-                            f"[OPEN_TEACHER] progress attempted={stats_attempted}/{len(blueprints)} "
-                            f"accepted={stats_accepted} elapsed={elapsed_now:.1f}s rate={rate:.1f}/hr",
-                            flush=True,
-                        )
-        except Exception as exc:
-            _record_rejection(bp.subtype, bp.scenario_id, [f"exception:{type(exc).__name__}: {exc}"])
+            except Exception as exc:
+                _record_rejection(bp.subtype, bp.scenario_id, [f"exception:{type(exc).__name__}: {exc}"])
 
     try:
         if workers == 1:
@@ -6186,7 +6715,13 @@ def run_open_teacher_loop(
             client_obj.close()
 
     elapsed = time.monotonic() - t0
-    pass_rate = (stats_accepted / stats_attempted) if stats_attempted else 0.0
+    scenario_pass_rate = (
+        (stats_accepted / stats_scenarios_attempted) if stats_scenarios_attempted else 0.0
+    )
+    attempt_pass_rate = (stats_accepted / stats_total_attempts) if stats_total_attempts else 0.0
+    first_try_rate = (
+        (stats_first_try_accepted / stats_scenarios_attempted) if stats_scenarios_attempted else 0.0
+    )
     traj_per_hr = (stats_accepted / elapsed * 3600.0) if elapsed > 0 else 0.0
     if stats_out is not None:
         stats_payload = {
@@ -6196,23 +6731,45 @@ def run_open_teacher_loop(
             "temperature": temperature,
             "reasoning_effort": reasoning_effort,
             "concurrency": workers,
+            "compact_ratio": compact_ratio,
+            "max_scenario_attempts": attempts_cap,
+            "strict_outcome_gates": strict_outcome_gates,
+            "smoke_index_records": smoke_index.record_count,
             "seed": seed,
             "blueprints_total": len(blueprints),
             "resumed": stats_resumed,
-            "attempted": stats_attempted,
+            "attempted": stats_scenarios_attempted,
+            "total_attempts": stats_total_attempts,
             "accepted": stats_accepted,
-            "rejected": stats_attempted - stats_accepted,
-            "pass_rate": round(pass_rate, 4),
+            "first_try_accepted": stats_first_try_accepted,
+            "rejected": stats_scenarios_attempted - stats_accepted,
+            "rejected_attempts": stats_total_attempts - stats_accepted,
+            "pass_rate": round(scenario_pass_rate, 4),
+            "attempt_pass_rate": round(attempt_pass_rate, 4),
+            "first_try_pass_rate": round(first_try_rate, 4),
             "elapsed_seconds": round(elapsed, 2),
             "trajectories_per_hour": round(traj_per_hr, 1),
+            "runtime_line_counts": dict(runtime_line_counts),
             "rejection_reasons": dict(rejection_reasons.most_common()),
             "rejection_examples": rejection_examples,
             "per_subtype": {
                 st: {
-                    "attempted": d["attempted"],
+                    "attempted": d["scenarios_attempted"],
+                    "total_attempts": d["total_attempts"],
                     "accepted": d["accepted"],
-                    "rejected": d["rejected"],
-                    "pass_rate": round(d["accepted"] / d["attempted"], 4) if d["attempted"] else 0.0,
+                    "first_try_accepted": d["first_try_accepted"],
+                    "rejected": d["scenarios_attempted"] - d["accepted"],
+                    "rejected_attempts": d["rejected_attempts"],
+                    "pass_rate": (
+                        round(d["accepted"] / d["scenarios_attempted"], 4)
+                        if d["scenarios_attempted"]
+                        else 0.0
+                    ),
+                    "attempt_pass_rate": (
+                        round(d["accepted"] / d["total_attempts"], 4)
+                        if d["total_attempts"]
+                        else 0.0
+                    ),
                     "reasons": dict(d["reasons"]),
                 }
                 for st, d in sorted(per_subtype_stats.items())
@@ -6267,7 +6824,8 @@ def build_grpo_prompt_record(
         tool_schemas = sb.tool_schemas()
 
     prompt_msgs: list[dict[str, str]] = [
-        {"role": "system", "content": bp.system_prompt},
+        {"role": "system", "content": bp.build_runtime_system_prompt(sandbox_root)},
+        *[dict(m) for m in bp.history_messages],
         {"role": "user", "content": bp.rendered_user_prompt(sandbox_root)},
     ]
     if bp.evidence:
@@ -6425,8 +6983,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compact-ratio",
         type=float,
-        default=0.5,
-        help="Fraction of examples using COMPACT_SYSTEM_PROMPT (default 0.5)",
+        default=None,
+        help="Fraction of examples using COMPACT_SYSTEM_PROMPT (default 0.0 for open-teacher, 0.5 otherwise).",
     )
     parser.add_argument(
         "--use-fixed-full",
@@ -6517,18 +7075,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON path to write open-teacher acceptance/rejection telemetry.",
     )
+    parser.add_argument(
+        "--max-scenario-attempts",
+        type=int,
+        default=1,
+        help="Rejection-sampling attempts per blueprint in open-teacher mode (default 1).",
+    )
+    parser.add_argument(
+        "--exclude-jsonl",
+        action="append",
+        default=[],
+        help="Prior dataset JSONL path(s) (e.g. smoke_v01 train/val) to exclude exact/near user prompts from.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     enable_guard = not args.no_leakage_guard
+    compact_ratio = (
+        args.compact_ratio
+        if args.compact_ratio is not None
+        else (0.0 if args.mode == "open-teacher" else 0.5)
+    )
 
     if args.mode == "seed":
         records = generate_deterministic_seed(
             args.count,
             seed=args.seed,
-            compact_ratio=args.compact_ratio,
+            compact_ratio=compact_ratio,
             use_fixed_full=args.use_fixed_full,
             max_tokens=args.max_tokens,
             enable_leakage_guard=enable_guard,
@@ -6555,7 +7130,7 @@ def main(argv: list[str] | None = None) -> int:
             args.count,
             args.out,
             seed=args.seed,
-            compact_ratio=args.compact_ratio,
+            compact_ratio=compact_ratio,
             use_fixed_full=args.use_fixed_full,
             model=args.model,
         )
@@ -6567,7 +7142,7 @@ def main(argv: list[str] | None = None) -> int:
             args.count,
             args.seed,
             args.out,
-            compact_ratio=args.compact_ratio,
+            compact_ratio=compact_ratio,
             use_fixed_full=args.use_fixed_full,
             enable_leakage_guard=enable_guard,
         )
@@ -6579,7 +7154,7 @@ def main(argv: list[str] | None = None) -> int:
         records = run_open_teacher_loop(
             args.count,
             seed=args.seed,
-            compact_ratio=args.compact_ratio,
+            compact_ratio=compact_ratio,
             use_fixed_full=args.use_fixed_full,
             subtypes=subtype_list,
             per_subtype=args.per_subtype,
@@ -6591,6 +7166,8 @@ def main(argv: list[str] | None = None) -> int:
             max_turns=args.max_turns,
             max_tokens=args.max_tokens,
             concurrency=args.concurrency,
+            max_scenario_attempts=args.max_scenario_attempts,
+            exclude_jsonl=args.exclude_jsonl,
             out_path=args.out,
             stats_out=args.stats_out,
             resume=not args.no_resume,
@@ -6614,7 +7191,7 @@ def main(argv: list[str] | None = None) -> int:
     records = run_vertex_teacher_loop(
         args.count,
         seed=args.seed,
-        compact_ratio=args.compact_ratio,
+        compact_ratio=compact_ratio,
         use_fixed_full=args.use_fixed_full,
         project=args.project,
         location=args.location,

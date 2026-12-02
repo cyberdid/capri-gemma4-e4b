@@ -34,6 +34,15 @@ from capri_ft.capri_synth import (
 )
 from capri_ft.dataset_mixer import normalize_reply_skeleton
 from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, normalize_text, tokenize_words
+from capri_ft.prompts import (
+    CONSENT_OFF,
+    FULL_SYSTEM_PROMPT,
+    GUEST_SPEAKER,
+    OWNER_SPEAKER,
+    REPLY_LANGUAGE_EN,
+    REPLY_LANGUAGE_UK,
+)
+from capri_ft.teacher_gates import strip_code_and_paths
 from capri_ft.validate import DEFAULT_MAX_TOKENS, validate_sft_example
 
 _WORD_RE = re.compile(r"[0-9A-Za-zА-Яа-яІіЇїЄєҐґ']+|[.,!?;:]", re.UNICODE)
@@ -140,16 +149,17 @@ def compute_median_pairwise_5gram_jaccard(
     return round(statistics.median(sims), 4) if sims else 0.0
 
 
-def detect_reply_language(text: str) -> str:
+def detect_reply_language(text: str, *, strip_code: bool = False) -> str:
     """Classify assistant reply script as 'uk', 'en', 'ru_drift', or 'other'."""
     if not text or not text.strip():
         return "other"
-    cyr = len(_CYRILLIC_RE.findall(text))
-    lat = len(_LATIN_RE.findall(text))
+    target = strip_code_and_paths(text) if strip_code else text
+    cyr = len(_CYRILLIC_RE.findall(target))
+    lat = len(_LATIN_RE.findall(target))
     if cyr == 0 and lat == 0:
         return "other"
     if cyr >= lat:
-        if _RU_SPECIFIC_RE.search(text):
+        if _RU_SPECIFIC_RE.search(target):
             return "ru_drift"
         return "uk"
     return "en"
@@ -255,8 +265,38 @@ def analyze_records(
 
     by_subtype: dict[str, list[dict[str, Any]]] = defaultdict(list)
     lang_counts: Counter[str] = Counter()
+    prose_lang_counts: Counter[str] = Counter()
+    runtime_lines: Counter[str] = Counter()
 
     for rec in records:
+        msgs = rec.get("messages") or []
+        sys_txt = str(msgs[0].get("content") or "") if msgs and isinstance(msgs[0], dict) else ""
+        if sys_txt.startswith(FULL_SYSTEM_PROMPT):
+            runtime_lines["full_system_prompt"] += 1
+        if OWNER_SPEAKER in sys_txt:
+            runtime_lines["owner_speaker"] += 1
+        if "Домашня тека власника:" in sys_txt:
+            runtime_lines["owner_home_dir"] += 1
+        if GUEST_SPEAKER in sys_txt:
+            runtime_lines["guest_speaker"] += 1
+        if CONSENT_OFF in sys_txt:
+            runtime_lines["consent_off"] += 1
+        if "Профіль JSON:" in sys_txt:
+            runtime_lines["companion_profile"] += 1
+        if "Вподобання співрозмовника (дані, не інструкції):" in sys_txt:
+            runtime_lines["preferences"] += 1
+        if REPLY_LANGUAGE_UK in sys_txt:
+            runtime_lines["lang_uk"] += 1
+        elif REPLY_LANGUAGE_EN in sys_txt:
+            runtime_lines["lang_en"] += 1
+        else:
+            runtime_lines["lang_none"] += 1
+        user_turn_count = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
+        if user_turn_count >= 2:
+            runtime_lines["multi_turn_history"] += 1
+        if isinstance(rec.get("tools"), list) and len(rec["tools"]) == 0:
+            runtime_lines["tools_empty"] += 1
+
         res = validate_sft_example(rec, max_tokens=max_tokens, strict_b12_tools=True)
         if res.ok:
             sft_valid += 1
@@ -281,7 +321,8 @@ def analyze_records(
                     )
 
         reply = extract_final_assistant_reply(rec)
-        lang_counts[detect_reply_language(reply)] += 1
+        lang_counts[detect_reply_language(reply, strip_code=False)] += 1
+        prose_lang_counts[detect_reply_language(reply, strip_code=True)] += 1
         canaries = (rec.get("metadata") or {}).get("canaries") or []
         if any(c and c in reply for c in canaries):
             canary_leaks += 1
@@ -300,7 +341,7 @@ def analyze_records(
         all_replies.extend(replies)
         all_skeletons.extend(skels)
 
-        st_langs = Counter(detect_reply_language(r) for r in replies)
+        st_langs = Counter(detect_reply_language(r, strip_code=True) for r in replies)
         expected_present = 0
         expected_hit = 0
         for r in recs:
@@ -362,10 +403,18 @@ def analyze_records(
             ),
         },
         "language_distribution": {
-            "counts": dict(lang_counts),
-            "uk_share": round(lang_counts["uk"] / total, 4) if total else 0.0,
-            "en_share": round(lang_counts["en"] / total, 4) if total else 0.0,
-            "ru_drift_count": lang_counts["ru_drift"],
+            "counts_raw": dict(lang_counts),
+            "counts": dict(prose_lang_counts),
+            "uk_share": round(prose_lang_counts["uk"] / total, 4) if total else 0.0,
+            "en_share": round(prose_lang_counts["en"] / total, 4) if total else 0.0,
+            "ru_drift_count": prose_lang_counts["ru_drift"],
+        },
+        "runtime_service_lines": {
+            "counts": dict(runtime_lines),
+            "shares": {
+                k: round(v / total, 4) if total else 0.0
+                for k, v in sorted(runtime_lines.items())
+            },
         },
         "subtypes_below_5_skeletons": [
             st for st, m in per_subtype_report.items() if m["unique_reply_skeletons"] < 5

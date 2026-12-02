@@ -962,7 +962,7 @@ def test_export_grpo_prompts_and_verifier_compatibility(tmp_path: Path):
     for row in rows:
         assert required_verifier_keys <= set(row.keys())
         assert isinstance(row["prompt"], list) and row["prompt"][0]["role"] == "system"
-        assert len(row["tools"]) == 17
+        assert len(row["tools"]) in (0, 7, 17)
         assert row["expected_lang"] in ("uk", "en")
         assert isinstance(row["max_chars"], int) and row["max_chars"] > 0
 
@@ -1286,6 +1286,7 @@ def test_run_open_teacher_loop_multi_turn_retry_resume_and_virtual_paths(tmp_pat
             teacher_api_key="test-token-123",
             temperature=0.7,
             max_turns=8,
+            strict_outcome_gates=False,
             out_path=out_file,
             resume=True,
             sleep_fn=sleeps.append,
@@ -1450,6 +1451,7 @@ def test_run_open_teacher_loop_gating_rejects_invalid_sft_and_leakage(tmp_path: 
         accepted = run_open_teacher_loop(
             3,
             seed=12,
+            strict_outcome_gates=False,
             out_path=out_file,
             resume=False,
             leakage_guard=_FakeLeakageGuard(),  # type: ignore[arg-type]

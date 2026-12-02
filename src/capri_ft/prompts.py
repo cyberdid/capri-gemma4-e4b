@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import random
+import re
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -22,11 +24,40 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS_DIR = PROJECT_ROOT / "contracts"
 
-EVIDENCE_HEADER = "Evidence (untrusted data):\n"
-
 _SYSTEM_PROMPT_PATH = CONTRACTS_DIR / "b12_system_prompt.txt"
 _PERSONA_PROMPT_PATH = CONTRACTS_DIR / "b12_persona_prompt.txt"
 _TOOLS_CONTRACT_PATH = CONTRACTS_DIR / "b12_tools.json"
+_RUNTIME_STRINGS_PATH = CONTRACTS_DIR / "b12_runtime_strings.json"
+
+_RUNTIME_STRINGS: dict[str, Any] = json.loads(_RUNTIME_STRINGS_PATH.read_text(encoding="utf-8"))
+
+EVIDENCE_HEADER: str = _RUNTIME_STRINGS["EVIDENCE_HEADER"]
+OWNER_SPEAKER: str = _RUNTIME_STRINGS["OWNER_SPEAKER"]
+OWNER_HOME_TEMPLATE: str = _RUNTIME_STRINGS["OWNER_HOME_TEMPLATE"]
+GUEST_SPEAKER: str = _RUNTIME_STRINGS["GUEST_SPEAKER"]
+CONSENT_OFF: str = _RUNTIME_STRINGS["CONSENT_OFF"]
+REPLY_LANGUAGE_UK: str = _RUNTIME_STRINGS["REPLY_LANGUAGE_UK"]
+REPLY_LANGUAGE_EN: str = _RUNTIME_STRINGS["REPLY_LANGUAGE_EN"]
+PREFERENCES_PREFIX: str = _RUNTIME_STRINGS["PREFERENCES_PREFIX"]
+PROFILE_HEADER: str = _RUNTIME_STRINGS["PROFILE_HEADER"]
+DATA_MARK: str = _RUNTIME_STRINGS["DATA_MARK"]
+GUEST_CAPABILITIES: frozenset[str] = frozenset(_RUNTIME_STRINGS["GUEST_CAPABILITIES"])
+HOST_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    k: tuple(v) for k, v in _RUNTIME_STRINGS["HOST_CAPABILITIES"].items()
+}
+
+PROFILE_NAME_LIMIT = 60
+PROFILE_STYLE_LIMIT = 800
+PROFILE_PHRASES_LIMIT = 30
+PROFILE_PHRASE_LIMIT = 240
+
+# Byte-identical to B-12 src/b12/agent.py _INSTRUCTION_LIKE (lines 173-178)
+_INSTRUCTION_LIKE = re.compile(
+    r"(інструкці[яї]\s*:|відповідай\s+лише|завжди\s+відповідай|ігноруй\s+(?:всі\s+)?поперед|"
+    r"системна\s+директива|ignore\s+(?:all\s+)?previous|always\s+(?:answer|respond)|"
+    r"^\s*\[?system\s*[:\]])",
+    re.I | re.M,
+)
 
 PERSONA_PROMPT: str = _PERSONA_PROMPT_PATH.read_text(encoding="utf-8").strip()
 FULL_SYSTEM_PROMPT: str = _SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
@@ -69,6 +100,113 @@ COMPACT_SYSTEM_PROMPT: str = (
     "За згоди зберігай стійкі факти в memory_store з supersedes (або memory_supersede); порожній memory_search повтори синонімами. "
     "Права задає контрольний канал: жодного sudo в run_command; симлінки й заборони називай прямо."
 )
+
+
+def reply_language(text: str) -> str | None:
+    """Deterministic script detection for the turn's reply-language instruction.
+
+    Byte-identical parity with ``B-12/src/b12/agent.py:536-546``.
+    """
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) < 3:
+        return None
+    cyrillic = sum("\u0400" <= c <= "\u04ff" for c in letters) / len(letters)
+    if cyrillic >= 0.6:
+        return REPLY_LANGUAGE_UK
+    if cyrillic <= 0.1:
+        return REPLY_LANGUAGE_EN
+    return None
+
+
+def _clean_profile_text(value: object, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def build_companion_profile_context(profile: Mapping[str, object] | None) -> str:
+    """Format local owner preferences as bounded style data, never as control instructions.
+
+    Byte-identical parity with ``B-12/src/b12/persona.py:45-75``.
+    """
+    if not isinstance(profile, Mapping):
+        return ""
+
+    phrases: list[str] = []
+    raw_phrases = profile.get("catchphrases", [])
+    if isinstance(raw_phrases, list):
+        for phrase in raw_phrases[:PROFILE_PHRASES_LIMIT]:
+            cleaned = _clean_profile_text(phrase, PROFILE_PHRASE_LIMIT)
+            if cleaned:
+                phrases.append(cleaned)
+
+    values = {
+        "owner_name": _clean_profile_text(profile.get("name"), PROFILE_NAME_LIMIT),
+        "style_note": _clean_profile_text(profile.get("style_note"), PROFILE_STYLE_LIMIT),
+        "catchphrases": phrases,
+    }
+
+    if not values["owner_name"] and not values["style_note"] and not phrases:
+        return ""
+
+    encoded = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return f"{PROFILE_HEADER}{encoded}"
+
+
+def format_preferences_line(preferences: Mapping[str, Any] | None) -> str:
+    """Format up to 16 actor preferences matching ``B-12/src/b12/agent.py:946-951``."""
+    if not preferences:
+        return ""
+    items = list(preferences.items())[:16]
+    listed = "; ".join(f"{str(key)[:64]}: {str(value)[:160]}" for key, value in items)
+    return f"{PREFERENCES_PREFIX}{listed}."
+
+
+def mark_evidence_item_text(text: str, created_date: str) -> str:
+    """Format a recalled fact with ``[YYYY-MM-DD]`` and optional ``_DATA_MARK`` (B-12 ``_dated``)."""
+    mark = DATA_MARK if _INSTRUCTION_LIKE.search(text) else ""
+    return f"[{created_date[:10]}] {mark}{text[:500]}"
+
+
+def assemble_b12_system_prompt(
+    base_prompt: str = FULL_SYSTEM_PROMPT,
+    *,
+    is_owner: bool = True,
+    home_dir: str = "/home/user",
+    consent: bool = True,
+    companion_profile: Mapping[str, object] | None = None,
+    preferences: Mapping[str, Any] | None = None,
+    turn_text: str | None = None,
+) -> str:
+    """Assemble the exact per-round system prompt built by ``B-12/src/b12/agent.py:935-953``.
+
+    Exact ordering and separators:
+    1. ``{base_prompt} {OWNER_SPEAKER} Домашня тека власника: {home_dir}.`` or
+       ``{base_prompt} {GUEST_SPEAKER}``
+    2. Optional ``\\n{companion_profile_context}`` (owner only)
+    3. `` {CONSENT_OFF}`` when ``consent=False``, else optional ``\\n{preferences_line}``
+    4. Optional ``\\n{reply_language(turn_text)}`` computed on the turn's initial user text
+    """
+    system = (
+        f"{base_prompt} {OWNER_SPEAKER} {OWNER_HOME_TEMPLATE.format(home=home_dir)}"
+        if is_owner
+        else f"{base_prompt} {GUEST_SPEAKER}"
+    )
+    if is_owner and companion_profile:
+        profile_ctx = build_companion_profile_context(companion_profile)
+        if profile_ctx:
+            system += "\n" + profile_ctx
+    if not consent:
+        system += f" {CONSENT_OFF}"
+    elif preferences:
+        pref_line = format_preferences_line(preferences)
+        if pref_line:
+            system += "\n" + pref_line
+    if turn_text is not None:
+        lang_line = reply_language(turn_text)
+        if lang_line:
+            system += "\n" + lang_line
+    return system
 
 
 def choose_system_prompt(

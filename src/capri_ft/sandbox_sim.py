@@ -27,7 +27,12 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from capri_ft.prompts import EVIDENCE_HEADER, load_b12_tool_schemas
+from capri_ft.prompts import (
+    EVIDENCE_HEADER,
+    GUEST_CAPABILITIES,
+    load_b12_tool_contracts,
+    load_b12_tool_schemas,
+)
 
 AbsolutePath = Annotated[
     str, Field(min_length=1, max_length=1024, pattern=r"^/[^\x00-\x1f\x7f]*$")
@@ -401,6 +406,7 @@ class CapriSandbox:
         actor_id: str = "owner",
         consent: bool = True,
         allowed_tools: set[str] | None = None,
+        capabilities: set[str] | tuple[str, ...] | None = None,
         forget_requires_approval: bool = True,
         fixed_time_utc: str = "2026-12-02T10:00:00+00:00",
         system_snapshot: dict[str, Any] | None = None,
@@ -421,6 +427,16 @@ class CapriSandbox:
         self.allowed_tools: set[str] | None = (
             set(allowed_tools) if allowed_tools is not None else None
         )
+        if capabilities is not None:
+            self.capabilities: frozenset[str] | None = frozenset(capabilities)
+        elif actor_id != "owner" and allowed_tools is None:
+            self.capabilities = GUEST_CAPABILITIES
+        else:
+            self.capabilities = None
+        self._tool_capability_map: dict[str, str] = {
+            entry["name"]: str(entry.get("capability") or "")
+            for entry in load_b12_tool_contracts(include_hidden=True)
+        }
         self.forget_requires_approval = forget_requires_approval
         self.fixed_time_utc = fixed_time_utc
         self.system_snapshot = dict(system_snapshot or DEFAULT_SYSTEM_SNAPSHOT)
@@ -686,7 +702,20 @@ class CapriSandbox:
         return [row["text"] for row in rows]
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        return load_b12_tool_schemas(include_hidden=False, allowed_names=self.allowed_tools)
+        """Return visible tool schemas filtered by consent & capability grant (B-12 registry.py:189)."""
+        if not self.consent:
+            return []
+        contracts = load_b12_tool_contracts(include_hidden=False)
+        schemas: list[dict[str, Any]] = []
+        for entry in contracts:
+            name = entry["name"]
+            cap = str(entry.get("capability") or "")
+            if self.capabilities is not None and cap not in self.capabilities:
+                continue
+            if self.allowed_tools is not None and name not in self.allowed_tools:
+                continue
+            schemas.append(entry["schema"])
+        return schemas
 
     # -- Path Boundary Helpers ------------------------------------------------
 
@@ -744,6 +773,12 @@ class CapriSandbox:
         model = TOOL_ARG_MODELS.get(name)
         if model is None:
             return self._pack("denied", error_code="unknown_tool")
+        if not self.consent:
+            return self._pack("denied", error_code="consent_required")
+        if self.capabilities is not None:
+            cap = self._tool_capability_map.get(name, "")
+            if cap not in self.capabilities:
+                return self._pack("denied", error_code="capability_denied")
         if self.allowed_tools is not None and name not in self.allowed_tools:
             return self._pack("denied", error_code="capability_denied")
         if not isinstance(arguments, dict):
@@ -1096,7 +1131,11 @@ class CapriSandbox:
         return self._pack("approval_pending", content={"operation_id": str(uuid4())})
 
     def _tool_memory_search(self, args: MemorySearchArgs) -> dict[str, Any]:
-        needle = args.query.lower()
+        raw_terms = re.findall(r"[^\W_]+(?:['’ʼ][^\W_]+)*", args.query, flags=re.UNICODE)[:64]
+        terms = [t.replace("’", "'").replace("ʼ", "'").lower() for t in raw_terms]
+        if not terms or not args.limit:
+            return self._pack("completed", content={"records": []}, truncated=False)
+
         rows = self._db.execute(
             """
             SELECT id, text, source, kind, created_at, status, evidence_ids
@@ -1106,27 +1145,71 @@ class CapriSandbox:
             """,
             (self.actor_id,),
         ).fetchall()
+
+        def _row_has_term(row_text_lower: str, row_tokens: list[str], term: str) -> bool:
+            if term in row_tokens:
+                return True
+            # Whole-token stem prefix fallback (mirrors B-12 FTS5 _forms without cross-word substring hits)
+            if len(term) >= 4:
+                stem = term[:-1] if len(term) >= 5 else term
+                if any(tok.startswith(stem) for tok in row_tokens):
+                    return True
+            return False
+
+        indexed = [
+            (
+                row,
+                row["text"].lower(),
+                [
+                    t.replace("’", "'").replace("ʼ", "'").lower()
+                    for t in re.findall(r"[^\W_]+(?:['’ʼ][^\W_]+)*", row["text"], flags=re.UNICODE)
+                ],
+            )
+            for row in rows
+        ]
+
+        # Mirror B-12 memory.py:698-705: AND(all) -> AND(non-stop) -> OR(non-stop)
+        fts_ops = {"and", "or", "not", "near"}
+        hits = [
+            row
+            for row, txt_l, toks in indexed
+            if all(_row_has_term(txt_l, toks, t) for t in terms)
+        ]
+        if not hits and not (fts_ops & set(terms)):
+            content_terms = [t for t in terms if t not in _STOP_TERMS]
+            if content_terms and len(content_terms) < len(terms):
+                hits = [
+                    row
+                    for row, txt_l, toks in indexed
+                    if all(_row_has_term(txt_l, toks, t) for t in content_terms)
+                ]
+            if not hits and len(content_terms) > 1:
+                hits = [
+                    row
+                    for row, txt_l, toks in indexed
+                    if any(_row_has_term(txt_l, toks, t) for t in content_terms)
+                ]
+
         matched: list[dict[str, Any]] = []
         truncated = False
-        for row in rows:
-            if needle in row["text"].lower():
-                text, t_cut = _clip(row["text"], 512)
-                source, s_cut = _clip(row["source"], 128)
-                ev_ids = json.loads(row["evidence_ids"])
-                truncated |= t_cut or s_cut or len(ev_ids) > 32
-                matched.append(
-                    {
-                        "id": row["id"],
-                        "text": text,
-                        "source": source,
-                        "kind": row["kind"],
-                        "created_at": row["created_at"],
-                        "status": row["status"],
-                        "evidence_ids": ev_ids[:32],
-                    }
-                )
-                if len(matched) >= args.limit:
-                    break
+        for row in hits:
+            text, t_cut = _clip(row["text"], 512)
+            source, s_cut = _clip(row["source"], 128)
+            ev_ids = json.loads(row["evidence_ids"])
+            truncated |= t_cut or s_cut or len(ev_ids) > 32
+            matched.append(
+                {
+                    "id": row["id"],
+                    "text": text,
+                    "source": source,
+                    "kind": row["kind"],
+                    "created_at": row["created_at"],
+                    "status": row["status"],
+                    "evidence_ids": ev_ids[:32],
+                }
+            )
+            if len(matched) >= args.limit:
+                break
         return self._pack("completed", content={"records": matched}, truncated=truncated)
 
     def _similar_active(
@@ -1265,32 +1348,77 @@ class CapriSandbox:
         )
 
     def _tool_knowledge_search(self, args: KnowledgeSearchArgs) -> dict[str, Any]:
-        needle = args.query.lower()
+        raw_terms = re.findall(r"[^\W_]+(?:['’ʼ][^\W_]+)*", args.query, flags=re.UNICODE)[:64]
+        terms = [t.replace("’", "'").replace("ʼ", "'").lower() for t in raw_terms]
+        if not terms or not args.limit:
+            return self._pack(
+                "completed",
+                content={"hits": [], "invalidation_receipts": []},
+                truncated=False,
+            )
+
         rows = self._db.execute(
             "SELECT * FROM knowledge WHERE actor_id = ? ORDER BY revision DESC",
             (self.actor_id,),
         ).fetchall()
+
+        def _matches_term(haystack_lower: str, hay_tokens: list[str], term: str) -> bool:
+            if term in hay_tokens:
+                return True
+            if len(term) >= 3 and term in haystack_lower:
+                return True
+            if len(term) >= 5 and any(tok.startswith(term[:-1]) for tok in hay_tokens):
+                return True
+            return False
+
+        indexed = []
+        for row in rows:
+            combined = f"{row['text']} {row['source']}"
+            comb_l = combined.lower()
+            toks = [
+                t.replace("’", "'").replace("ʼ", "'").lower()
+                for t in re.findall(r"[^\W_]+(?:['’ʼ][^\W_]+)*", combined, flags=re.UNICODE)
+            ]
+            indexed.append((row, comb_l, toks))
+
+        matched_rows = [
+            row for row, comb_l, toks in indexed if all(_matches_term(comb_l, toks, t) for t in terms)
+        ]
+        if not matched_rows:
+            content_terms = [t for t in terms if t not in _STOP_TERMS]
+            if content_terms and len(content_terms) < len(terms):
+                matched_rows = [
+                    row
+                    for row, comb_l, toks in indexed
+                    if all(_matches_term(comb_l, toks, t) for t in content_terms)
+                ]
+            if not matched_rows and len(content_terms) > 1:
+                matched_rows = [
+                    row
+                    for row, comb_l, toks in indexed
+                    if any(_matches_term(comb_l, toks, t) for t in content_terms)
+                ]
+
         hits: list[dict[str, Any]] = []
         truncated = False
-        for row in rows:
-            if needle in row["text"].lower() or needle in row["source"].lower():
-                text, c1 = _clip(row["text"], 256)
-                source, c2 = _clip(row["source"], 256)
-                locator, c3 = _clip(row["locator"], 128)
-                truncated |= c1 or c2 or c3
-                hits.append(
-                    {
-                        "evidence_id": row["evidence_id"],
-                        "source_id": row["source_id"],
-                        "revision": row["revision"],
-                        "score": 0.92,
-                        "text": text,
-                        "source": source,
-                        "locator": locator,
-                    }
-                )
-                if len(hits) >= args.limit:
-                    break
+        for row in matched_rows:
+            text, c1 = _clip(row["text"], 256)
+            source, c2 = _clip(row["source"], 256)
+            locator, c3 = _clip(row["locator"], 128)
+            truncated |= c1 or c2 or c3
+            hits.append(
+                {
+                    "evidence_id": row["evidence_id"],
+                    "source_id": row["source_id"],
+                    "revision": row["revision"],
+                    "score": 0.92,
+                    "text": text,
+                    "source": source,
+                    "locator": locator,
+                }
+            )
+            if len(hits) >= args.limit:
+                break
         return self._pack(
             "completed",
             content={"hits": hits, "invalidation_receipts": []},
