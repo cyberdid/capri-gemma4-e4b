@@ -129,8 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attn-implementation",
-        default="sdpa",
-        choices=["sdpa", "eager"],
+        default="eager",
+        choices=["eager", "sdpa"],
     )
     parser.add_argument("--logging-steps", type=int, default=5)
     parser.add_argument("--save-steps", type=int, default=50)

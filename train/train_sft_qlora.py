@@ -150,9 +150,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attn-implementation",
-        default="sdpa",
-        choices=["sdpa", "eager"],
-        help="Attention backend (default: sdpa; eager also supported; flash_attention_2 is unsupported on Gemma 4 global_head_dim=512).",
+        default="eager",
+        choices=["eager", "sdpa"],
+        help="Attention backend (default: eager; Gemma4AudioModel in transformers v5 requires eager).",
     )
     parser.add_argument("--logging-steps", type=int, default=5)
     parser.add_argument("--save-steps", type=int, default=200)
