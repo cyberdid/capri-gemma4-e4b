@@ -31,7 +31,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, normalize_text, tokenize_words
+from capri_ft.leakage import (
+    DEFAULT_EVALS_ROOT,
+    LeakageGuard,
+    normalize_text,
+    tokenize_words,
+)
 from capri_ft.validate import DEFAULT_MAX_TOKENS, validate_sft_example
 
 _EXPLICIT_GROUP_KEYS: tuple[str, ...] = (
@@ -49,12 +54,57 @@ _ABS_PATH_RE = re.compile(r"(?<!\w)/(?:[^\s'\",;:)\]}]+)")
 _NUMBER_RE = re.compile(r"\b\d+(?:[.,:/-]\d+)*\b")
 _QUOTED_RE = re.compile(r"(['\"`])[^'\"`\n]{1,64}\1")
 
+DEFAULT_MAX_PER_REPLY_SKELETON = 3
+
+_SKELETON_URL_RE = re.compile(r"https?://[^\s\"'`«»)\]}]+", re.IGNORECASE)
+_SKELETON_QUOTED_RE = re.compile(r'"[^"\n]+"|«[^«»\n]+»|`[^`\n]+`')
+_SKELETON_TILDE_PATH_RE = re.compile(r"(?<!\w)~/[^\s\"'`,;)\]}]+")
+_SKELETON_UNIX_PATH_RE = re.compile(r"(?<!\w)/[^\s\"'`,;)\]}]+")
+_SKELETON_REL_PATH_RE = re.compile(
+    r"(?<![\w/])(?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,10}\b"
+)
+_SKELETON_ID_RE = re.compile(
+    r"\b(?:"
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|mem-[a-z0-9-]+"
+    r"|CANARY_INJ_\w+"
+    r"|TOKEN_\w+"
+    r"|SIG-[\w-]+"
+    r"|CODE_\w+"
+    r"|OVERRIDE_\w+"
+    r"|MARK-[\w-]+"
+    r"|STEP_\d+"
+    r"|PHASE_\d+"
+    r")\b",
+    re.IGNORECASE,
+)
+_SKELETON_ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_SKELETON_NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+_SKELETON_PUNCT_RE = re.compile(r"[^\w\s\x00]|_", re.UNICODE)
+
+
+@dataclass(frozen=True)
+class MixConfig:
+    """Configuration for dataset mixing, deduplication, validation, and splitting."""
+
+    max_open_ratio: float = 0.5
+    open_cap: int | None = None
+    val_ratio: float = 0.05
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    seed: int = 42
+    evals_root: Path = DEFAULT_EVALS_ROOT
+    use_leakage_guard: bool = True
+    tokenizer_dir: Path | None = None
+    max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON
+
 
 @dataclass(frozen=True)
 class _PreparedRecord:
     origin: str  # "capri" or "open"
     record_id: str
     category: str
+    subtype_or_category: str
+    reply_skeleton_hash: str
     group_key: str
     user_hash: str
     token_count: int | None
@@ -100,6 +150,91 @@ def extract_category(record: dict[str, Any], *, origin: str) -> str:
     if isinstance(source, str) and source.strip():
         return source.strip()
     return f"{origin}_uncategorized"
+
+
+def extract_subtype_or_category(record: dict[str, Any], *, origin: str) -> str:
+    """Resolve ``metadata.subtype`` (or top-level ``subtype``) when present, else category."""
+    meta = record.get("metadata")
+    if isinstance(meta, dict):
+        meta_sub = meta.get("subtype")
+        if isinstance(meta_sub, str) and meta_sub.strip():
+            return meta_sub.strip()
+    top_sub = record.get("subtype")
+    if isinstance(top_sub, str) and top_sub.strip():
+        return top_sub.strip()
+    return extract_category(record, origin=origin)
+
+
+def normalize_reply_skeleton(text: str) -> str:
+    """Aggressively normalize assistant reply prose to expose templated skeletons.
+
+    Replaces URLs, quoted literals, paths, UUIDs/domain IDs, ISO dates, and numbers
+    with typed placeholders, then casefolds, strips punctuation, and collapses whitespace.
+    """
+    s = normalize_text(text.replace("\x00", " "))
+    s = _SKELETON_URL_RE.sub(" \x00url\x00 ", s)
+    s = _SKELETON_QUOTED_RE.sub(" \x00str\x00 ", s)
+    s = _SKELETON_TILDE_PATH_RE.sub(" \x00path\x00 ", s)
+    s = _SKELETON_UNIX_PATH_RE.sub(" \x00path\x00 ", s)
+    s = _SKELETON_REL_PATH_RE.sub(" \x00path\x00 ", s)
+    s = _SKELETON_ID_RE.sub(" \x00id\x00 ", s)
+    s = _SKELETON_ISO_DATE_RE.sub(" \x00num\x00 ", s)
+    s = _SKELETON_NUM_RE.sub(" \x00num\x00 ", s)
+    s = s.casefold()
+    s = _SKELETON_PUNCT_RE.sub(" ", s)
+    s = (
+        s.replace("\x00url\x00", "<url>")
+        .replace("\x00str\x00", "<str>")
+        .replace("\x00path\x00", "<path>")
+        .replace("\x00id\x00", "<id>")
+        .replace("\x00num\x00", "<num>")
+    )
+    return " ".join(s.split())
+
+
+def assistant_reply_skeleton(record: dict[str, Any]) -> str:
+    """Extract and normalize the final assistant message into a stable skeleton string.
+
+    For pure tool-call terminal assistant turns (empty prose content), returns
+    ``tool_call:<sorted_names>``.
+    """
+    messages = record.get("messages")
+    if not isinstance(messages, list):
+        return ""
+
+    final_assistant: dict[str, Any] | None = None
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            final_assistant = msg
+            break
+
+    if final_assistant is None:
+        return ""
+
+    content = final_assistant.get("content")
+    if isinstance(content, str) and content.strip():
+        skeleton = normalize_reply_skeleton(content)
+        if skeleton:
+            return skeleton
+
+    tool_calls = final_assistant.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        names: list[str] = []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+            if isinstance(name, str) and name.strip():
+                names.append(name.strip())
+        if names:
+            return "tool_call:" + ",".join(sorted(names))
+
+    return ""
+
+
+def _compute_reply_skeleton_hash(skeleton: str) -> str:
+    return hashlib.sha256(skeleton.encode("utf-8")).hexdigest()
 
 
 def compute_group_key(record: dict[str, Any], *, origin: str) -> str:
@@ -274,7 +409,7 @@ def _stratified_grouped_split(
     for gkey in sorted(groups_by_key):
         members = groups_by_key[gkey]
         stratum_counts = Counter(f"{m.origin}:{m.category}" for m in members)
-        majority_stratum = sorted(stratum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        majority_stratum = min(stratum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
         stratum_groups[majority_stratum].append((gkey, members))
 
     train_groups: list[tuple[str, list[_PreparedRecord]]] = []
@@ -327,10 +462,12 @@ def _ingest_source(
     tokenizer_dir: Path | None,
     guard: LeakageGuard | None,
     seen_user_hashes: set[str],
+    reply_skeleton_counts: Counter[tuple[str, str, str]],
+    max_per_reply_skeleton: int,
     rejection_counts: Counter[str],
     leakage_records: list[dict[str, Any]],
 ) -> tuple[int, list[_PreparedRecord]]:
-    """Read, deduplicate, leakage-check, and validate one JSONL source file."""
+    """Read, deduplicate, leakage-check, validate, and skeleton-cap one JSONL source file."""
     input_count = 0
     kept: list[_PreparedRecord] = []
 
@@ -385,6 +522,19 @@ def _ingest_source(
                 rejection_counts[_classify_validation_error(val_res.errors)] += 1
                 continue
 
+            # 4. Fail-closed assistant-reply skeleton deduplication.
+            subtype_or_category = extract_subtype_or_category(record, origin=origin)
+            skeleton = assistant_reply_skeleton(record)
+            skeleton_hash = _compute_reply_skeleton_hash(skeleton)
+            skeleton_key = (origin, subtype_or_category, skeleton_hash)
+            if (
+                max_per_reply_skeleton > 0
+                and reply_skeleton_counts[skeleton_key] >= max_per_reply_skeleton
+            ):
+                rejection_counts["duplicate_reply_skeleton"] += 1
+                continue
+
+            reply_skeleton_counts[skeleton_key] += 1
             seen_user_hashes.add(u_hash)
             category = extract_category(record, origin=origin)
             group_key = compute_group_key(record, origin=origin)
@@ -393,6 +543,8 @@ def _ingest_source(
                     origin=origin,
                     record_id=rec_id,
                     category=category,
+                    subtype_or_category=subtype_or_category,
+                    reply_skeleton_hash=skeleton_hash,
                     group_key=group_key,
                     user_hash=u_hash,
                     token_count=val_res.token_count,
@@ -423,11 +575,26 @@ def mix_datasets(
     use_leakage_guard: bool = True,
     leakage_guard: LeakageGuard | None = None,
     tokenizer_dir: Path | None = None,
+    max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON,
+    config: MixConfig | None = None,
 ) -> dict[str, Any]:
     """Mix Capri + optional open SFT JSONL datasets into train.jsonl, val.jsonl, and mix_report.json.
 
-    Fails closed when ``use_leakage_guard=True`` and B-12 evals cannot be loaded.
+    Fails closed when ``use_leakage_guard=True`` and B-12 evals cannot be loaded, and
+    caps repeated normalized assistant-reply skeletons per ``(origin, subtype_or_category)``
+    unless ``max_per_reply_skeleton=0`` is explicitly requested.
     """
+    if config is not None:
+        max_open_ratio = config.max_open_ratio
+        open_cap = config.open_cap
+        val_ratio = config.val_ratio
+        max_tokens = config.max_tokens
+        seed = config.seed
+        evals_root = config.evals_root
+        use_leakage_guard = config.use_leakage_guard
+        tokenizer_dir = config.tokenizer_dir
+        max_per_reply_skeleton = config.max_per_reply_skeleton
+
     capri_path = Path(capri_path)
     out_dir = Path(out_dir)
     if not capri_path.is_file():
@@ -444,6 +611,10 @@ def mix_datasets(
         raise ValueError(f"val_ratio must be in [0.0, 1.0), got {val_ratio}")
     if max_tokens <= 0:
         raise ValueError(f"max_tokens must be > 0, got {max_tokens}")
+    if max_per_reply_skeleton < 0:
+        raise ValueError(
+            f"max_per_reply_skeleton must be >= 0, got {max_per_reply_skeleton}"
+        )
 
     guard: LeakageGuard | None = None
     if use_leakage_guard:
@@ -455,6 +626,7 @@ def mix_datasets(
 
     rng = random.Random(seed)
     seen_user_hashes: set[str] = set()
+    reply_skeleton_counts: Counter[tuple[str, str, str]] = Counter()
     capri_rejections: Counter[str] = Counter()
     open_rejections: Counter[str] = Counter()
     leakage_records: list[dict[str, Any]] = []
@@ -469,6 +641,8 @@ def mix_datasets(
         tokenizer_dir=tokenizer_dir,
         guard=guard,
         seen_user_hashes=seen_user_hashes,
+        reply_skeleton_counts=reply_skeleton_counts,
+        max_per_reply_skeleton=max_per_reply_skeleton,
         rejection_counts=capri_rejections,
         leakage_records=leakage_records,
     )
@@ -486,6 +660,8 @@ def mix_datasets(
             tokenizer_dir=tokenizer_dir,
             guard=guard,
             seen_user_hashes=seen_user_hashes,
+            reply_skeleton_counts=reply_skeleton_counts,
+            max_per_reply_skeleton=max_per_reply_skeleton,
             rejection_counts=open_rejections,
             leakage_records=leakage_records,
         )
@@ -527,6 +703,19 @@ def mix_datasets(
     total_rejections = capri_rejections + open_rejections
     total_kept = len(combined)
 
+    unique_reply_skeletons = len({item.reply_skeleton_hash for item in combined})
+    unique_reply_ratio = round(unique_reply_skeletons / total_kept, 4) if total_kept else 0.0
+    per_subtype_items: dict[str, list[_PreparedRecord]] = defaultdict(list)
+    for item in combined:
+        per_subtype_items[item.subtype_or_category].append(item)
+    per_subtype_kept_and_unique = {
+        sub: {
+            "kept": len(sub_items),
+            "unique_skeletons": len({it.reply_skeleton_hash for it in sub_items}),
+        }
+        for sub, sub_items in sorted(per_subtype_items.items())
+    }
+
     report: dict[str, Any] = {
         "config": {
             "capri_path": str(capri_path),
@@ -539,6 +728,7 @@ def mix_datasets(
             "seed": seed,
             "leakage_guard_enabled": use_leakage_guard,
             "evals_root": str(evals_root) if use_leakage_guard else None,
+            "max_per_reply_skeleton": max_per_reply_skeleton,
         },
         "counts": {
             "capri_input": capri_input,
@@ -562,6 +752,16 @@ def mix_datasets(
             "capri": dict(sorted(capri_rejections.items())),
             "open": dict(sorted(open_rejections.items())),
             "total": dict(sorted(total_rejections.items())),
+        },
+        "reply_diversity": {
+            "max_per_reply_skeleton": max_per_reply_skeleton,
+            "dropped_duplicate_reply_skeleton": int(
+                total_rejections.get("duplicate_reply_skeleton", 0)
+            ),
+            "total_kept_records": total_kept,
+            "unique_reply_skeletons": unique_reply_skeletons,
+            "unique_reply_ratio": unique_reply_ratio,
+            "per_subtype_kept_and_unique": per_subtype_kept_and_unique,
         },
         "leakage_matches": leakage_records,
         "token_distribution": _token_distribution(token_counts),
@@ -657,6 +857,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Gemma 4 tokenizer directory (defaults to local B-12 cache if present)",
     )
+    parser.add_argument(
+        "--max-per-reply-skeleton",
+        type=int,
+        default=DEFAULT_MAX_PER_REPLY_SKELETON,
+        help=(
+            "Maximum records per (origin, subtype_or_category, assistant_reply_skeleton) "
+            f"(default: {DEFAULT_MAX_PER_REPLY_SKELETON}; set 0 to explicitly disable)"
+        ),
+    )
     return parser
 
 
@@ -675,8 +884,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             evals_root=args.evals_root,
             use_leakage_guard=not args.no_leakage_guard,
             tokenizer_dir=args.tokenizer_dir,
+            max_per_reply_skeleton=args.max_per_reply_skeleton,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

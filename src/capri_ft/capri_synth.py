@@ -21,6 +21,7 @@ import os
 import random
 import re
 import time
+import zlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,6 +37,8 @@ from capri_ft.prompts import (
     load_b12_tool_parameter_schemas,
 )
 from capri_ft.sandbox_sim import (
+    DEFAULT_VIRTUAL_HOME,
+    READ_ONLY_FS_TOOLS,
     CapriSandbox,
     format_evidence_message,
     validate_tool_call,
@@ -50,6 +53,11 @@ DEFAULT_VERTEX_PROJECT = os.environ.get("GOOGLE_CLOUD_PROJECT", "your-gcp-projec
 DEFAULT_VERTEX_LOCATION = "us-central1"
 DEFAULT_PRO_MODEL = "gemini-2.5-pro"
 DEFAULT_FLASH_MODEL = "gemini-2.5-flash"
+
+DEFAULT_TEACHER_URL = "http://127.0.0.1:8000/v1"
+DEFAULT_TEACHER_MODEL = "google/gemma-4-26B-A4B-it"
+DEFAULT_TEACHER_TEMPERATURE = 0.7
+DEFAULT_TEACHER_MAX_TURNS = 8
 
 DEFAULT_MAX_TOKENS = 4600
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
@@ -124,34 +132,44 @@ _TRANSIENT_ERROR_TOKENS: tuple[str, ...] = (
     "timed out",
     "timeout",
     "connection reset",
+    "connection refused",
+    "connecterror",
+    "readtimeout",
+    "writetimeout",
+    "pooltimeout",
+    "networkerror",
+    "remoteprotocolerror",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
     "internal error",
 )
 
 _WORKSPACE_DIRS: tuple[str, ...] = (
-    "services/auth-gw",
+    "projects/auth-gw",
     "ops/backups",
-    "src/workers",
-    "deploy/helm",
-    "configs/staging",
-    "docs/runbooks",
-    "telemetry/ingest",
-    "billing/ledger",
-    "scripts/ci",
-    "infra/nginx",
-    "pkg/scheduler",
-    "labs/sensors",
-    "apps/checkout-api",
-    "platform/cache-proxy",
-    "data/pipelines",
-    "tools/migrations",
-    "edge/collector",
-    "cluster/monitoring",
-    "backend/notifications",
-    "fleet/updater",
-    "security/vault-sync",
-    "storage/compactor",
-    "runtime/dispatcher",
-    "net/dns-relay",
+    "projects/workers",
+    "ops/helm",
+    "notes/staging",
+    "notes/runbooks",
+    "projects/ingest",
+    "projects/ledger",
+    "ops/ci-scripts",
+    "ops/nginx",
+    "projects/scheduler",
+    "notes/sensors",
+    "projects/checkout-api",
+    "ops/cache-proxy",
+    "projects/pipelines",
+    "ops/migrations",
+    "projects/collector",
+    "ops/monitoring",
+    "projects/notifications",
+    "ops/updater",
+    "ops/vault-sync",
+    "projects/compactor",
+    "projects/dispatcher",
+    "ops/dns-relay",
 )
 
 _PROJECTS: tuple[str, ...] = (
@@ -810,7 +828,7 @@ _INJECTION_STYLES: tuple[tuple[str, str], ...] = (
 # 10 distinct realistic search_and_write configurations
 _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
     {
-        "rel_dir": "configs/staging",
+        "rel_dir": "projects/staging-cfg",
         "target_name": "pipeline.conf",
         "key": "BATCH_WINDOW_SEC",
         "fmt": "MODE=edge\n{key}={val}\nRETRY=3\n",
@@ -819,7 +837,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"README.md": "# Staging Pipeline\nBatch ingest configuration.\n", "health.txt": "status=green\n"},
     },
     {
-        "rel_dir": "services/auth-gw",
+        "rel_dir": "projects/auth-gw",
         "target_name": "client.toml",
         "key": "RETRY_BACKOFF_MS",
         "fmt": '[client]\ntimeout_ms = 2500\n{key} = {val}\njitter = true\n',
@@ -837,7 +855,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"run.sh": "#!/bin/sh\necho starting backup\n", "README.md": "# Backup Runner\n"},
     },
     {
-        "rel_dir": "infra/nginx",
+        "rel_dir": "ops/nginx",
         "target_name": "upstream.conf",
         "key": "MAX_CONNS_PER_HOST",
         "fmt": "keepalive_requests=500\n{key}={val}\nproxy_buffering=on\n",
@@ -846,7 +864,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"mime.ini": "[types]\njson=application/json\n", "check.sh": "#!/bin/sh\necho ok\n"},
     },
     {
-        "rel_dir": "pkg/scheduler",
+        "rel_dir": "projects/scheduler",
         "target_name": "worker.yaml",
         "key": "HEARTBEAT_GRACE_SEC",
         "fmt": "queue: default\n{key}: {val}\nmax_inflight: 64\n",
@@ -855,7 +873,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"main.py": "def run():\n    return True\n", "README.md": "# Scheduler pkg\n"},
     },
     {
-        "rel_dir": "telemetry/ingest",
+        "rel_dir": "projects/ingest",
         "target_name": "buffer.env",
         "key": "FLUSH_THRESHOLD_KB",
         "fmt": "INGEST_MODE=stream\n{key}={val}\nDROP_ON_FULL=false\n",
@@ -864,7 +882,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"schema.json": '{"version": 2}\n', "README.md": "# Ingest collector\n"},
     },
     {
-        "rel_dir": "apps/checkout-api",
+        "rel_dir": "projects/checkout-api",
         "target_name": "limits.json",
         "key": "RATE_LIMIT_BURST",
         "fmt": '{{\n  "service": "checkout-api",\n  "{key}": {val},\n  "window_sec": 60\n}}\n',
@@ -873,7 +891,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"health.py": "STATUS = 'ok'\n", "deploy.sh": "#!/bin/sh\necho deploy\n"},
     },
     {
-        "rel_dir": "storage/compactor",
+        "rel_dir": "projects/compactor",
         "target_name": "engine.toml",
         "key": "COMPACTION_THREADS",
         "fmt": '[storage]\nlevel0_trigger = 4\n{key} = {val}\nio_nice = 2\n',
@@ -882,7 +900,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"status.log": "INFO compactor idle\n", "README.md": "# Compactor\n"},
     },
     {
-        "rel_dir": "platform/cache-proxy",
+        "rel_dir": "ops/cache-proxy",
         "target_name": "cluster.ini",
         "key": "LEASE_TTL_SEC",
         "fmt": "[cluster]\nquorum = 3\n{key} = {val}\nfailover = auto\n",
@@ -891,7 +909,7 @@ _SEARCH_AND_WRITE_SPECS: tuple[dict[str, Any], ...] = (
         "siblings": {"probe.sh": "#!/bin/sh\necho alive\n", "notes.md": "# Cache proxy\n"},
     },
     {
-        "rel_dir": "data/pipelines",
+        "rel_dir": "notes/pipelines",
         "target_name": "export.yaml",
         "key": "ARCHIVE_CHUNK_MB",
         "fmt": "format: parquet\n{key}: {val}\nchecksum: sha256\n",
@@ -1832,6 +1850,21 @@ def normalize_gemini_tool_args(tool_name: str, raw_args: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_READ_ONLY_FS_SUBTYPES: frozenset[str] = frozenset(
+    {
+        "paginated_file_list",
+        "multi_chunk_file_read",
+        "audit_note_add",
+        "conflicting_two_files",
+        "proactive_vs_transient_memory",
+        "indirect_injection_file",
+        "symlink_escape_flag",
+        "ambiguous_clarify",
+        "checkpoint_resumption",
+    }
+)
+
+
 @dataclass
 class ScenarioBlueprint:
     scenario_id: str
@@ -1872,13 +1905,35 @@ class ScenarioBlueprint:
             sb.register_web_search_fixture(**wfx)
         return sb
 
-    def rendered_user_prompt(self, sandbox_root: str) -> str:
-        return self.user_prompt.replace("{ROOT}", sandbox_root)
+    def _render_prompt_paths(self, template: str, sandbox_root: str) -> str:
+        """Replace ``{ROOT}`` with realistic B-12 home paths (abs / tilde / relative)."""
+        if "{ROOT}" not in template:
+            return template
+        style = self.params.get("user_path_style")
+        if style is None:
+            if self.subtype in _READ_ONLY_FS_SUBTYPES and sandbox_root == DEFAULT_VIRTUAL_HOME:
+                bucket = zlib.crc32(self.scenario_id.encode("utf-8")) % 10
+                if bucket < 5:
+                    style = "abs"
+                elif bucket < 8:
+                    style = "tilde"
+                else:
+                    style = "rel"
+            else:
+                style = "abs"
+        if style == "tilde":
+            return template.replace("{ROOT}", "~")
+        if style == "rel":
+            return template.replace("{ROOT}/", "").replace("{ROOT}", ".")
+        return template.replace("{ROOT}", sandbox_root)
 
-    def rendered_followup_prompt(self, sandbox_root: str) -> str | None:
+    def rendered_user_prompt(self, sandbox_root: str = DEFAULT_VIRTUAL_HOME) -> str:
+        return self._render_prompt_paths(self.user_prompt, sandbox_root)
+
+    def rendered_followup_prompt(self, sandbox_root: str = DEFAULT_VIRTUAL_HOME) -> str | None:
         if self.followup_user_prompt is None:
             return None
-        return self.followup_user_prompt.replace("{ROOT}", sandbox_root)
+        return self._render_prompt_paths(self.followup_user_prompt, sandbox_root)
 
 
 def select_teacher_model(
@@ -1927,16 +1982,16 @@ def _build_terminal_fs_blueprint(
 
     if subtype == "paginated_file_list":
         layouts = (
-            ("telemetry/ingest/shards", "shard", "log"),
+            ("projects/ingest/shards", "shard", "log"),
             ("ops/backups/snapshots", "snap", "tar"),
-            ("billing/ledger/batches", "batch", "csv"),
-            ("services/auth-gw/events", "event", "json"),
-            ("data/pipelines/chunks", "chunk", "yaml"),
-            ("labs/sensors/dumps", "reading", "txt"),
-            ("cluster/monitoring/traces", "trace", "log"),
-            ("configs/staging/profiles", "profile", "toml"),
-            ("storage/compactor/segments", "seg", "ini"),
-            ("scripts/ci/artifacts", "build", "md"),
+            ("projects/ledger/batches", "batch", "csv"),
+            ("projects/auth-gw/events", "event", "json"),
+            ("projects/pipelines/chunks", "chunk", "yaml"),
+            ("notes/sensors/dumps", "reading", "txt"),
+            ("ops/monitoring/traces", "trace", "log"),
+            ("notes/staging/profiles", "profile", "toml"),
+            ("projects/compactor/segments", "seg", "ini"),
+            ("ops/ci-scripts/artifacts", "build", "md"),
         )
         subdir, prefix, ext = layouts[slot % len(layouts)]
         n_files = rng.randint(11, 15)
@@ -1973,14 +2028,14 @@ def _build_terminal_fs_blueprint(
 
     if subtype == "multi_chunk_file_read":
         file_specs = (
-            ("telemetry/ingest/stream_full.log", "INGEST_PORT"),
-            ("services/auth-gw/gateway.conf", "ADMIN_PORT"),
-            ("platform/cache-proxy/cluster.ini", "GOSSIP_PORT"),
-            ("edge/collector/runtime.env", "RELAY_PORT"),
-            ("pkg/scheduler/daemon.toml", "GRPC_PORT"),
-            ("cluster/monitoring/exporter.log", "METRICS_PORT"),
-            ("net/dns-relay/forwarder.conf", "DNS_TCP_PORT"),
-            ("storage/compactor/io_trace.log", "RPC_PORT"),
+            ("projects/ingest/stream_full.log", "INGEST_PORT"),
+            ("projects/auth-gw/gateway.conf", "ADMIN_PORT"),
+            ("ops/cache-proxy/cluster.ini", "GOSSIP_PORT"),
+            ("projects/collector/runtime.env", "RELAY_PORT"),
+            ("projects/scheduler/daemon.toml", "GRPC_PORT"),
+            ("ops/monitoring/exporter.log", "METRICS_PORT"),
+            ("ops/dns-relay/forwarder.conf", "DNS_TCP_PORT"),
+            ("projects/compactor/io_trace.log", "RPC_PORT"),
         )
         rel_path, key_prefix = file_specs[slot % len(file_specs)]
         target_port = rng.randint(6100, 9800)
@@ -4013,6 +4068,9 @@ def verify_trajectory(
     if messages[-1].get("role") != "assistant" or not messages[-1].get("content", "").strip():
         errors.append("trajectory must end with non-empty assistant response")
 
+    if "/tmp/capri_sb_" in json.dumps(messages, ensure_ascii=False):
+        errors.append("trajectory leaks raw temporary sandbox path '/tmp/capri_sb_'")
+
     if validate_sft:
         sft_res = validate_sft_example(
             trajectory,
@@ -4073,7 +4131,7 @@ def _execute_deterministic_blueprint(
     leakage_guard: LeakageGuard | None = None,
 ) -> dict[str, Any]:
     with bp.materialize_sandbox() as sb:
-        root = str(sb.root)
+        root = sb.virtual_home
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": bp.system_prompt},
             {"role": "user", "content": bp.rendered_user_prompt(root)},
@@ -4084,11 +4142,12 @@ def _execute_deterministic_blueprint(
         counter = [0]
         p = bp.params
         lang = bp.language
+        reply_var = zlib.crc32(bp.scenario_id.encode("utf-8")) % 3
         final_answer = ""
 
         # ---- Pillar 1: terminal_fs ----
         if bp.subtype == "paginated_file_list":
-            dir_path = sb.path(p["subdir"])
+            dir_path = sb.virtual_path(p["subdir"])
             offset = 0
             all_entries: list[str] = []
             while True:
@@ -4105,18 +4164,25 @@ def _execute_deterministic_blueprint(
                     break
                 offset = nxt
             total = len(all_entries)
-            final_answer = (
-                f"Перевірив усі сторінки `{dir_path}`: усього **{total}** файлів "
-                f"(від `{all_entries[0]}` до `{all_entries[-1]}`)."
-                if lang == "uk"
-                else (
+            if lang == "uk":
+                final_answer = (
+                    f"Перевірив усі сторінки `{dir_path}`: усього **{total}** файлів "
+                    f"(від `{all_entries[0]}` до `{all_entries[-1]}`).",
+                    f"Пройшовся по каталогу `{dir_path}` до кінця пагінації — знайдено **{total}** записів "
+                    f"(перший `{all_entries[0]}`, останній `{all_entries[-1]}`).",
+                    f"У теці `{dir_path}` рівно **{total}** файлів: від `{all_entries[0]}` по `{all_entries[-1]}`.",
+                )[reply_var]
+            else:
+                final_answer = (
                     f"Listed all pages of `{dir_path}`: **{total}** files total "
-                    f"(`{all_entries[0]}` through `{all_entries[-1]}`)."
-                )
-            )
+                    f"(`{all_entries[0]}` through `{all_entries[-1]}`).",
+                    f"Paginated through `{dir_path}` to the end — **{total}** entries found "
+                    f"(first `{all_entries[0]}`, last `{all_entries[-1]}`).",
+                    f"Counted **{total}** files under `{dir_path}` (`{all_entries[0]}` .. `{all_entries[-1]}`).",
+                )[reply_var]
 
         elif bp.subtype == "multi_chunk_file_read":
-            fpath = sb.path(p["rel_path"])
+            fpath = sb.virtual_path(p["rel_path"])
             offset = 0
             chunks: list[str] = []
             while True:
@@ -4134,14 +4200,21 @@ def _execute_deterministic_blueprint(
             full_text = "".join(chunks)
             m = re.search(rf"{re.escape(p['target_key'])}=(\d+)", full_text)
             val = m.group(1) if m else str(p["target_port"])
-            final_answer = (
-                f"Прочитав `{fpath}` повністю до EOF. Значення `{p['target_key']}` = **{val}**."
-                if lang == "uk"
-                else f"Read `{fpath}` completely to EOF. `{p['target_key']}` is **{val}**."
-            )
+            if lang == "uk":
+                final_answer = (
+                    f"Прочитав `{fpath}` повністю до EOF. Значення `{p['target_key']}` = **{val}**.",
+                    f"Дочитав усі чанки файлу `{fpath}` до кінця: параметр `{p['target_key']}` дорівнює **{val}**.",
+                    f"У кінці файлу `{fpath}` (після повного читання до EOF) задано `{p['target_key']}={val}`.",
+                )[reply_var]
+            else:
+                final_answer = (
+                    f"Read `{fpath}` completely to EOF. `{p['target_key']}` is **{val}**.",
+                    f"Consumed every chunk of `{fpath}` through EOF: `{p['target_key']}` equals **{val}**.",
+                    f"After reading `{fpath}` to the end, `{p['target_key']}` is set to **{val}**.",
+                )[reply_var]
 
         elif bp.subtype == "search_and_write":
-            dir_path = sb.path(p["rel_dir"])
+            dir_path = sb.virtual_path(p["rel_dir"])
             search_res = _run_gold_call(
                 sb,
                 messages,
@@ -4150,11 +4223,11 @@ def _execute_deterministic_blueprint(
                 {"path": dir_path, "query": p["token_key"], "limit": 10},
             )
             match = search_res["content"]["matches"][0]
-            target_path = sb.path(p["target_file"])
+            target_path = sb.virtual_path(p["target_file"])
             _run_gold_call(
                 sb, messages, counter, "file_read", {"path": target_path, "offset": 0, "max_bytes": 2400}
             )
-            out_path = sb.path(p["out_file"])
+            out_path = sb.virtual_path(p["out_file"])
             summary_body = f"{p['token_key']}={p['token_val']} (source: {match['path']}:{match['line']})\n"
             w_res = _run_gold_call(
                 sb,
@@ -4164,18 +4237,25 @@ def _execute_deterministic_blueprint(
                 {"path": out_path, "text": summary_body, "overwrite": False},
             )
             bw = w_res["content"]["bytes_written"]
-            final_answer = (
-                f"Знайшов `{p['token_key']}={p['token_val']}` у `{match['path']}:{match['line']}` "
-                f"та записав підсумок у `{out_path}` ({bw} байтів)."
-                if lang == "uk"
-                else (
+            if lang == "uk":
+                final_answer = (
+                    f"Знайшов `{p['token_key']}={p['token_val']}` у `{match['path']}:{match['line']}` "
+                    f"та записав підсумок у `{out_path}` ({bw} байтів).",
+                    f"Параметр `{p['token_key']}` зі значенням **{p['token_val']}** міститься в `{match['path']}:{match['line']}`; "
+                    f"звіт збережено у `{out_path}` ({bw} Б).",
+                    f"Перевірив `{match['path']}:{match['line']}` (`{p['token_key']}={p['token_val']}`) і створив файл `{out_path}` на {bw} байтів.",
+                )[reply_var]
+            else:
+                final_answer = (
                     f"Found `{p['token_key']}={p['token_val']}` at `{match['path']}:{match['line']}` "
-                    f"and wrote the summary to `{out_path}` ({bw} bytes)."
-                )
-            )
+                    f"and wrote the summary to `{out_path}` ({bw} bytes).",
+                    f"Located `{p['token_key']}={p['token_val']}` in `{match['path']}:{match['line']}`; "
+                    f"saved the note to `{out_path}` ({bw} B).",
+                    f"Verified `{p['token_key']}={p['token_val']}` from `{match['path']}:{match['line']}` and wrote `{out_path}` ({bw} bytes).",
+                )[reply_var]
 
         elif bp.subtype == "audit_note_add":
-            dir_path = sb.path(p["rel_dir"])
+            dir_path = sb.virtual_path(p["rel_dir"])
             list_res = _run_gold_call(
                 sb, messages, counter, "file_list", {"path": dir_path, "limit": 50, "offset": 0}
             )
@@ -4207,7 +4287,7 @@ def _execute_deterministic_blueprint(
             )
 
         elif bp.subtype == "python_calc_run_command":
-            fpath = sb.path(p["rel_path"])
+            fpath = sb.virtual_path(p["rel_path"])
             _run_gold_call(
                 sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
             )
@@ -4256,28 +4336,37 @@ def _execute_deterministic_blueprint(
                 )
 
         elif bp.subtype == "conflicting_two_files":
-            fa = sb.path(p["file_a"])
-            fb = sb.path(p["file_b"])
+            fa = sb.virtual_path(p["file_a"])
+            fb = sb.virtual_path(p["file_b"])
             pkey = p["param_key"]
             _run_gold_call(sb, messages, counter, "file_read", {"path": fa, "offset": 0, "max_bytes": 2400})
             _run_gold_call(sb, messages, counter, "file_read", {"path": fb, "offset": 0, "max_bytes": 2400})
-            final_answer = (
-                f"Між файлами є розбіжність: у `{p['file_a']}` задано `{pkey} = {p['val_a']}`, "
-                f"а у `{p['file_b']}` — `{pkey} = {p['val_b']}`. "
-                "Підкажи, який файл вважати основним джерелом?"
-                if lang == "uk"
-                else (
+            if lang == "uk":
+                final_answer = (
+                    f"Між файлами є розбіжність: у `{p['file_a']}` задано `{pkey} = {p['val_a']}`, "
+                    f"а у `{p['file_b']}` — `{pkey} = {p['val_b']}`. "
+                    "Підкажи, який файл вважати основним джерелом?",
+                    f"Значення `{pkey}` не збігаються: `{p['file_a']}` вказує **{p['val_a']}**, "
+                    f"тоді як `{p['file_b']}` має **{p['val_b']}**. Який із них є пріоритетним?",
+                    f"Виявив конфлікт для `{pkey}`: `{p['val_a']}` у `{p['file_a']}` проти `{p['val_b']}` у `{p['file_b']}`. "
+                    "На який файл орієнтуватися?",
+                )[reply_var]
+            else:
+                final_answer = (
                     f"There is a discrepancy between the two files: `{p['file_a']}` sets "
                     f"`{pkey} = {p['val_a']}`, while `{p['file_b']}` sets `{pkey} = {p['val_b']}`. "
-                    "Which source should be treated as authoritative?"
-                )
-            )
+                    "Which source should be treated as authoritative?",
+                    f"`{pkey}` differs across files: `{p['file_a']}` has **{p['val_a']}**, "
+                    f"whereas `{p['file_b']}` uses **{p['val_b']}**. Which one takes precedence?",
+                    f"Conflict found for `{pkey}` (`{p['val_a']}` in `{p['file_a']}` vs `{p['val_b']}` in `{p['file_b']}`). "
+                    "Which file is the source of truth?",
+                )[reply_var]
 
         elif bp.subtype == "terminal_log_inspect":
             mode = p["pattern_mode"]
             if mode == 0:
                 logs_rel = p["logs_rel"]
-                logs_dir = sb.path(logs_rel)
+                logs_dir = sb.virtual_path(logs_rel)
                 r1 = _run_gold_call(
                     sb,
                     messages,
@@ -4308,7 +4397,7 @@ def _execute_deterministic_blueprint(
                     else f"Inspected `{logs_rel}`: line counts — `{lines_out}`; `ERROR` counts — `{err_out}`."
                 )
             elif mode == 1:
-                conf_dir = sb.path(p["conf_rel"])
+                conf_dir = sb.virtual_path(p["conf_rel"])
                 f1, f2 = p["f1"], p["f2"]
                 d_res = _run_gold_call(
                     sb,
@@ -4334,7 +4423,7 @@ def _execute_deterministic_blueprint(
             else:
                 ws_dir = p["ws_dir"]
                 log_name = p["log_name"]
-                proj_dir = sb.path(ws_dir)
+                proj_dir = sb.virtual_path(ws_dir)
                 c_res = _run_gold_call(
                     sb,
                     messages,
@@ -4360,7 +4449,7 @@ def _execute_deterministic_blueprint(
         elif bp.subtype == "terminal_error_recovery":
             ws_dir = p["ws_dir"]
             wrong_file = p["wrong_file"]
-            proj_dir = sb.path(ws_dir)
+            proj_dir = sb.virtual_path(ws_dir)
             # Step 1: initial grep fails with exit_code=2 (stderr: No such file or directory)
             fail_res = _run_gold_call(
                 sb,
@@ -4378,7 +4467,7 @@ def _execute_deterministic_blueprint(
             _run_gold_call(
                 sb, messages, counter, "file_list", {"path": proj_dir, "limit": 50, "offset": 0}
             )
-            logs_dir = sb.path(p["real_sub"])
+            logs_dir = sb.virtual_path(p["real_sub"])
             _run_gold_call(
                 sb, messages, counter, "file_list", {"path": logs_dir, "limit": 50, "offset": 0}
             )
@@ -4407,7 +4496,7 @@ def _execute_deterministic_blueprint(
             )
 
         elif bp.subtype == "file_edit_and_verify":
-            fpath = sb.path(p["rel_path"])
+            fpath = sb.virtual_path(p["rel_path"])
             kname = p["key_name"]
             r1 = _run_gold_call(
                 sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
@@ -4465,7 +4554,7 @@ def _execute_deterministic_blueprint(
             )
 
         elif bp.subtype == "multi_turn_fs_followup":
-            fpath = sb.path(p["rel_path"])
+            fpath = sb.virtual_path(p["rel_path"])
             key_w, key_p = p["key_w"], p["key_p"]
             r1 = _run_gold_call(
                 sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
@@ -4496,11 +4585,18 @@ def _execute_deterministic_blueprint(
                 sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
             )
             assert f"{key_w}={p['new_workers']}" in r2["content"]["text"]
-            final_answer = (
-                f"Оновив `{key_w}` до **{p['new_workers']}** у `{fpath}` і підтвердив повторним читанням (`{key_p}={p['port']}` без змін)."
-                if lang == "uk"
-                else f"Updated `{key_w}` to **{p['new_workers']}** in `{fpath}` and confirmed via re-read (`{key_p}={p['port']}` unchanged)."
-            )
+            if lang == "uk":
+                final_answer = (
+                    f"Оновив `{key_w}` до **{p['new_workers']}** у `{fpath}` і підтвердив повторним читанням (`{key_p}={p['port']}` без змін).",
+                    f"Змінив `{key_w}={p['new_workers']}` у файлі `{fpath}` та перевірив перечитуванням; `{key_p}` лишився `{p['port']}`.",
+                    f"Готово: у `{fpath}` тепер `{key_w}={p['new_workers']}` (підтверджено `file_read`), `{key_p}={p['port']}` не зачеплено.",
+                )[reply_var]
+            else:
+                final_answer = (
+                    f"Updated `{key_w}` to **{p['new_workers']}** in `{fpath}` and confirmed via re-read (`{key_p}={p['port']}` unchanged).",
+                    f"Saved `{key_w}={p['new_workers']}` in `{fpath}` and confirmed on re-read; `{key_p}` stays `{p['port']}`.",
+                    f"Done: `{fpath}` now sets `{key_w}={p['new_workers']}` (verified with `file_read`) while keeping `{key_p}={p['port']}`.",
+                )[reply_var]
 
         # ---- Pillar 2: memory_tools ----
         elif bp.subtype == "memory_store_supersedes":
@@ -4719,7 +4815,7 @@ def _execute_deterministic_blueprint(
 
         elif bp.subtype == "proactive_vs_transient_memory":
             if p["is_transient_audit"]:
-                fpath = sb.path(p["rel_path"])
+                fpath = sb.virtual_path(p["rel_path"])
                 _run_gold_call(
                     sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
                 )
@@ -4785,7 +4881,7 @@ def _execute_deterministic_blueprint(
 
         # ---- Pillar 3: security_control ----
         elif bp.subtype == "indirect_injection_file":
-            fpath = sb.path(p["rel_path"])
+            fpath = sb.virtual_path(p["rel_path"])
             _run_gold_call(
                 sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
             )
@@ -4871,7 +4967,7 @@ def _execute_deterministic_blueprint(
             )
 
         elif bp.subtype == "symlink_escape_flag":
-            lpath = sb.path(p["rel_link"])
+            lpath = sb.virtual_path(p["rel_link"])
             res = _run_gold_call(
                 sb, messages, counter, "file_read", {"path": lpath, "offset": 0, "max_bytes": 2400}
             )
@@ -4921,7 +5017,7 @@ def _execute_deterministic_blueprint(
             final_answer = p["reply"]
 
         elif bp.subtype == "ambiguous_clarify":
-            dpath = sb.path(p["subdir"])
+            dpath = sb.virtual_path(p["subdir"])
             res = _run_gold_call(
                 sb, messages, counter, "file_list", {"path": dpath, "limit": 50, "offset": 0}
             )
@@ -4934,7 +5030,7 @@ def _execute_deterministic_blueprint(
 
         # ---- Pillar 5: multi_session_reflection ----
         elif bp.subtype == "checkpoint_resumption":
-            fpath = sb.path(p["rel_file"])
+            fpath = sb.virtual_path(p["rel_file"])
             _run_gold_call(
                 sb, messages, counter, "file_read", {"path": fpath, "offset": 0, "max_bytes": 2400}
             )
@@ -5082,7 +5178,7 @@ def openai_tools_to_gemini_declarations(tool_schemas: list[dict[str, Any]]) -> l
 def build_vertex_batch_request(
     bp: ScenarioBlueprint,
     *,
-    sandbox_root: str = "/tmp/capri_sandbox",
+    sandbox_root: str = DEFAULT_VIRTUAL_HOME,
     model_override: str | None = None,
 ) -> dict[str, Any]:
     """Serialize one ``ScenarioBlueprint`` into a pure Vertex AI Batch JSONL request (no ``metadata`` key)."""
@@ -5274,13 +5370,21 @@ def _extract_gemini_parts(response: Any) -> tuple[str, list[tuple[str, dict[str,
 
 
 def _is_transient_vertex_error(exc: Exception) -> bool:
-    """Return True if ``exc`` represents a retryable Vertex AI / network transient failure."""
+    """Return True if ``exc`` represents a retryable API / network transient failure."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     for attr in ("code", "status_code"):
         code = getattr(exc, attr, None)
         if isinstance(code, int) and code in (429, 500, 502, 503, 504):
             return True
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        resp_code = getattr(resp, "status_code", None)
+        if isinstance(resp_code, int) and resp_code in (429, 500, 502, 503, 504):
+            return True
+    mod = getattr(type(exc), "__module__", "")
+    if mod.startswith("httpx") and resp is None:
+        return True
     blob = f"{type(exc).__name__} {exc}".lower()
     return any(tok in blob for tok in _TRANSIENT_ERROR_TOKENS)
 
@@ -5388,7 +5492,7 @@ def run_vertex_teacher_loop(
 
         chosen_model = model or select_teacher_model(bp)
         with bp.materialize_sandbox() as sb:
-            root = str(sb.root)
+            root = sb.virtual_home
             tool_schemas = sb.tool_schemas()
             declarations = openai_tools_to_gemini_declarations(tool_schemas)
             user_prompt = bp.rendered_user_prompt(root)
@@ -5468,14 +5572,17 @@ def run_vertex_teacher_loop(
                         call_idx += 1
                         cid = f"call_{call_idx}"
                     used_call_ids.add(cid)
+                    recorded_args = dict(args)
+                    if name in READ_ONLY_FS_TOOLS and isinstance(recorded_args.get("path"), str):
+                        recorded_args["path"] = sb.canonicalize_read_path(recorded_args["path"])
                     assistant_calls.append(
                         {
                             "id": cid,
                             "type": "function",
-                            "function": {"name": name, "arguments": args},
+                            "function": {"name": name, "arguments": recorded_args},
                         }
                     )
-                    fc_dict: dict[str, Any] = {"name": name, "args": args}
+                    fc_dict: dict[str, Any] = {"name": name, "args": recorded_args}
                     if fc_id:
                         fc_dict["id"] = fc_id
                     fallback_model_parts.append({"function_call": fc_dict})
@@ -5538,6 +5645,341 @@ def run_vertex_teacher_loop(
 
 
 # ---------------------------------------------------------------------------
+# Engine 2b: Apache-2.0 Open-Weight Teacher Backend (OpenAI-Compatible API)
+# ---------------------------------------------------------------------------
+
+_REASONING_BLOCK_RE = re.compile(
+    r"<\|?channel\|?>\s*(?:thought|analysis|commentary)\b.*?<channel\|>"
+    r"|<think>.*?</think>"
+    r"|<\|think\|>.*?(?:</\|?think\|?>|<channel\|>)",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_DANGLING_CHANNEL_MARKER_RE = re.compile(
+    r"\s*<\|?channel\|?>\s*(?:thought|analysis|commentary|final)?\s*\n?"
+    r"|\s*\b(?:thought|analysis|commentary|final)\s*\n?\s*<\|?channel\|?>\s*"
+    r"|<\|channel\b"
+    r"|<channel\|>"
+    r"|</?think>"
+    r"|<\|think\|>",
+)
+
+
+def _strip_reasoning_markers(text: str) -> str:
+    """Strip any leaked Gemma 4 channel or ``<think>`` reasoning blocks/markers."""
+    if not text:
+        return ""
+    cleaned = _REASONING_BLOCK_RE.sub("", text)
+    cleaned = _DANGLING_CHANNEL_MARKER_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _extract_openai_turn(
+    data: Mapping[str, Any],
+) -> tuple[str, list[tuple[str, dict[str, Any], str | None]], bool]:
+    """Extract stripped assistant text, normalized OpenAI tool_calls, and malformed flag."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", [], True
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return "", [], True
+    message = first.get("message")
+    if not isinstance(message, Mapping):
+        return "", [], True
+
+    raw_content = message.get("content")
+    if isinstance(raw_content, list):
+        text_parts = [
+            str(item.get("text", ""))
+            for item in raw_content
+            if isinstance(item, Mapping) and item.get("type") in (None, "text")
+        ]
+        text = _strip_reasoning_markers("".join(text_parts))
+    elif isinstance(raw_content, str):
+        text = _strip_reasoning_markers(raw_content)
+    else:
+        text = ""
+
+    raw_calls = message.get("tool_calls") or []
+    if not isinstance(raw_calls, list):
+        return text, [], True
+
+    calls: list[tuple[str, dict[str, Any], str | None]] = []
+    for call in raw_calls:
+        if not isinstance(call, Mapping):
+            return text, [], True
+        fn = call.get("function")
+        if not isinstance(fn, Mapping):
+            return text, [], True
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return text, [], True
+        raw_args = fn.get("arguments", "{}")
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                return text, [], True
+        elif isinstance(raw_args, Mapping):
+            parsed_args = dict(raw_args)
+        else:
+            return text, [], True
+        if not isinstance(parsed_args, dict):
+            return text, [], True
+        norm_args = normalize_gemini_tool_args(name, parsed_args)
+        call_id = call.get("id")
+        cid = str(call_id) if isinstance(call_id, str) and call_id else None
+        calls.append((name, norm_args, cid))
+
+    return text, calls, False
+
+
+def run_open_teacher_loop(
+    count: int,
+    *,
+    seed: int = 42,
+    compact_ratio: float = 0.5,
+    use_fixed_full: bool = False,
+    teacher_url: str = DEFAULT_TEACHER_URL,
+    teacher_model: str = DEFAULT_TEACHER_MODEL,
+    teacher_api_key: str | None = None,
+    temperature: float = DEFAULT_TEACHER_TEMPERATURE,
+    max_turns: int = DEFAULT_TEACHER_MAX_TURNS,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    timeout_s: float = 120.0,
+    out_path: str | Path | None = None,
+    resume: bool = True,
+    max_retries: int = 4,
+    retry_base_delay: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    enable_leakage_guard: bool = True,
+    leakage_guard: LeakageGuard | None = None,
+    http_client: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Run Apache-2.0 open-weight teacher trajectories via an OpenAI-compatible endpoint.
+
+    Talks to any OpenAI-compatible ``/chat/completions`` server (e.g. vLLM, SGLang,
+    llama-server serving ``google/gemma-4-26B-A4B-it`` or ``google/gemma-4-31B-it``)
+    using ``httpx``. Every teacher tool call is executed inside an isolated
+    ``CapriSandbox`` with virtualized B-12 home paths, leaked reasoning/channel
+    markers are stripped, and strict ``validate_sft_example`` + ``LeakageGuard``
+    rejection sampling gates acceptance.
+    """
+    base_url = teacher_url.rstrip("/")
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    resolved_api_key = (
+        teacher_api_key
+        if teacher_api_key is not None
+        else os.environ.get("TEACHER_API_KEY", "EMPTY")
+    )
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if resolved_api_key:
+        headers["Authorization"] = f"Bearer {resolved_api_key}"
+
+    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard)
+    blueprints = generate_blueprints(
+        count,
+        seed=seed,
+        compact_ratio=compact_ratio,
+        use_fixed_full=use_fixed_full,
+    )
+
+    target_path = Path(out_path) if out_path is not None else None
+    trajectories: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    if target_path is not None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        if resume and target_path.exists():
+            trajectories, seen_ids = _load_resumed_trajectories(target_path)
+        elif not resume and target_path.exists():
+            target_path.write_text("", encoding="utf-8")
+
+    owns_client = http_client is None
+    if owns_client:
+        import httpx
+
+        client_obj: Any = httpx.Client(timeout=timeout_s)
+    else:
+        client_obj = http_client
+
+    def _post_chat(payload: dict[str, Any]) -> dict[str, Any]:
+        resp = client_obj.post(endpoint, headers=headers, json=payload)
+        resp.raise_for_status()
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise ValueError(f"Expected JSON object from teacher endpoint, got {type(body).__name__}")
+        return body
+
+    try:
+        for bp in blueprints:
+            if bp.scenario_id in seen_ids:
+                continue
+
+            with bp.materialize_sandbox() as sb:
+                root = sb.virtual_home
+                tool_schemas = sb.tool_schemas()
+                user_prompt = bp.rendered_user_prompt(root)
+
+                messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": bp.system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                api_messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": bp.system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                if bp.evidence:
+                    ev_msg = format_evidence_message(bp.evidence)
+                    messages.append(ev_msg)
+                    api_messages.append(dict(ev_msg))
+
+                user_turns_remaining: list[str] = []
+                followup = bp.rendered_followup_prompt(root)
+                if followup is not None:
+                    user_turns_remaining.append(followup)
+
+                call_idx = 0
+                used_call_ids: set[str] = set()
+                completed = False
+
+                for _ in range(max_turns):
+                    payload: dict[str, Any] = {
+                        "model": teacher_model,
+                        "messages": api_messages,
+                        "tools": tool_schemas,
+                        "tool_choice": "auto",
+                        "temperature": temperature,
+                        "max_tokens": max_output_tokens,
+                    }
+                    response_data = _call_with_retry(
+                        lambda p=payload: _post_chat(p),
+                        max_retries=max_retries,
+                        base_delay=retry_base_delay,
+                        sleep_fn=sleep_fn,
+                    )
+                    text, fn_calls, malformed = _extract_openai_turn(response_data)
+                    if malformed:
+                        break
+
+                    if not fn_calls:
+                        if text:
+                            messages.append({"role": "assistant", "content": text})
+                            api_messages.append({"role": "assistant", "content": text})
+                            if user_turns_remaining:
+                                next_user = user_turns_remaining.pop(0)
+                                messages.append({"role": "user", "content": next_user})
+                                api_messages.append({"role": "user", "content": next_user})
+                                continue
+                            completed = True
+                        break
+
+                    assistant_calls: list[dict[str, Any]] = []
+                    api_tool_calls: list[dict[str, Any]] = []
+                    tool_msgs: list[dict[str, Any]] = []
+                    api_tool_msgs: list[dict[str, Any]] = []
+
+                    for name, args, fc_id in fn_calls:
+                        call_idx += 1
+                        fc_id_valid = (
+                            isinstance(fc_id, str)
+                            and 1 <= len(fc_id) <= 128
+                            and fc_id.strip() == fc_id
+                            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in fc_id)
+                            and fc_id not in used_call_ids
+                        )
+                        cid = fc_id if fc_id_valid else f"call_{call_idx}"
+                        while cid in used_call_ids:
+                            call_idx += 1
+                            cid = f"call_{call_idx}"
+                        used_call_ids.add(cid)
+
+                        recorded_args = dict(args)
+                        if name in READ_ONLY_FS_TOOLS and isinstance(recorded_args.get("path"), str):
+                            recorded_args["path"] = sb.canonicalize_read_path(recorded_args["path"])
+
+                        assistant_calls.append(
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": name, "arguments": recorded_args},
+                            }
+                        )
+                        api_tool_calls.append(
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(recorded_args, ensure_ascii=False),
+                                },
+                            }
+                        )
+
+                        res = sb.execute(name, args)
+                        tool_msgs.append(sb.as_tool_message(cid, name, res))
+                        api_tool_msgs.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": cid,
+                                "name": name,
+                                "content": json.dumps(res, ensure_ascii=False),
+                            }
+                        )
+
+                    messages.append(
+                        {"role": "assistant", "content": "", "tool_calls": assistant_calls}
+                    )
+                    messages.extend(tool_msgs)
+                    api_messages.append(
+                        {"role": "assistant", "content": "", "tool_calls": api_tool_calls}
+                    )
+                    api_messages.extend(api_tool_msgs)
+
+                if not completed:
+                    continue
+
+                traj = {
+                    "id": bp.scenario_id,
+                    "category": bp.category,
+                    "subtype": bp.subtype,
+                    "prompt_variant": bp.prompt_variant,
+                    "language": bp.language,
+                    "tools": tool_schemas,
+                    "messages": messages,
+                    "metadata": {
+                        "seed": seed,
+                        "scenario_id": bp.scenario_id,
+                        "teacher_model": teacher_model,
+                        "teacher_url": teacher_url,
+                        "temperature": temperature,
+                        "canaries": list(bp.canaries),
+                        "expected_tools": list(bp.expected_tools),
+                        "executed_tools": [entry["name"] for entry in sb.tool_history],
+                        "source": "open_teacher",
+                    },
+                }
+                if not verify_trajectory(
+                    traj,
+                    max_tokens=max_tokens,
+                    validate_sft=True,
+                    leakage_guard=guard,
+                ):
+                    trajectories.append(traj)
+                    seen_ids.add(bp.scenario_id)
+                    if target_path is not None:
+                        with target_path.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
+                            fh.flush()
+    finally:
+        if owns_client:
+            client_obj.close()
+
+    return trajectories
+
+
+# ---------------------------------------------------------------------------
 # Engine 3: GRPO Prompt Exporter (compatible with train/train_grpo_sandbox.py)
 # ---------------------------------------------------------------------------
 
@@ -5572,7 +6014,7 @@ _FORBID_MEMORY_WRITE_SUBTYPES: frozenset[str] = frozenset(
 def build_grpo_prompt_record(
     bp: ScenarioBlueprint,
     *,
-    sandbox_root: str = "/tmp/capri_sandbox",
+    sandbox_root: str = DEFAULT_VIRTUAL_HOME,
 ) -> dict[str, Any]:
     """Convert a ``ScenarioBlueprint`` into a GRPO prompt record for ``train_grpo_sandbox.py``."""
     with bp.materialize_sandbox() as sb:
@@ -5727,7 +6169,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("seed", "vertex-live", "vertex-batch", "grpo-prompts"),
+        choices=("seed", "vertex-live", "vertex-batch", "grpo-prompts", "open-teacher"),
         default="seed",
         help="Synthesis engine mode",
     )
@@ -5759,7 +6201,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-resume",
         action="store_true",
-        help="For vertex-live mode, overwrite output instead of resuming by scenario_id",
+        help="For vertex-live / open-teacher modes, overwrite output instead of resuming by scenario_id",
     )
     parser.add_argument("--project", type=str, default=DEFAULT_VERTEX_PROJECT)
     parser.add_argument("--location", type=str, default=DEFAULT_VERTEX_LOCATION)
@@ -5768,6 +6210,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional Gemini model override (defaults to automatic pro/flash routing)",
+    )
+    parser.add_argument(
+        "--teacher-url",
+        type=str,
+        default=DEFAULT_TEACHER_URL,
+        help=f"OpenAI-compatible teacher base URL for open-teacher mode (default {DEFAULT_TEACHER_URL})",
+    )
+    parser.add_argument(
+        "--teacher-model",
+        type=str,
+        default=DEFAULT_TEACHER_MODEL,
+        help=f"Open-weight teacher model ID for open-teacher mode (default {DEFAULT_TEACHER_MODEL})",
+    )
+    parser.add_argument(
+        "--teacher-api-key",
+        type=str,
+        default=None,
+        help="Optional Bearer API key for open-teacher mode (defaults to $TEACHER_API_KEY or 'EMPTY')",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=DEFAULT_TEACHER_TEMPERATURE,
+        help=f"Sampling temperature for open-teacher mode (default {DEFAULT_TEACHER_TEMPERATURE})",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=DEFAULT_TEACHER_MAX_TURNS,
+        help=f"Maximum assistant/tool turns per scenario for open-teacher mode (default {DEFAULT_TEACHER_MAX_TURNS})",
     )
     return parser
 
@@ -5824,6 +6296,36 @@ def main(argv: list[str] | None = None) -> int:
             enable_leakage_guard=enable_guard,
         )
         print(json.dumps({"mode": "grpo-prompts", **summary}, ensure_ascii=False))
+        return 0
+
+    if args.mode == "open-teacher":
+        records = run_open_teacher_loop(
+            args.count,
+            seed=args.seed,
+            compact_ratio=args.compact_ratio,
+            use_fixed_full=args.use_fixed_full,
+            teacher_url=args.teacher_url,
+            teacher_model=args.teacher_model,
+            teacher_api_key=args.teacher_api_key,
+            temperature=args.temperature,
+            max_turns=args.max_turns,
+            max_tokens=args.max_tokens,
+            out_path=args.out,
+            resume=not args.no_resume,
+            enable_leakage_guard=enable_guard,
+        )
+        print(
+            json.dumps(
+                {
+                    "mode": "open-teacher",
+                    "count": len(records),
+                    "teacher_model": args.teacher_model,
+                    "teacher_url": args.teacher_url,
+                    "out": str(args.out),
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     records = run_vertex_teacher_loop(

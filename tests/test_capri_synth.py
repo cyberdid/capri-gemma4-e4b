@@ -16,6 +16,10 @@ from capri_ft.capri_synth import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_TOKENS,
     DEFAULT_PRO_MODEL,
+    DEFAULT_TEACHER_MAX_TURNS,
+    DEFAULT_TEACHER_MODEL,
+    DEFAULT_TEACHER_TEMPERATURE,
+    DEFAULT_TEACHER_URL,
     _CASUAL_EN_POOL,
     _CASUAL_UK_POOL,
     _HONEST_BOUNDARIES_EN_POOL,
@@ -25,16 +29,20 @@ from capri_ft.capri_synth import (
     _SYNONYM_RETRY_SCENARIOS,
     _clean_gemini_schema,
     _extract_gemini_parts,
+    _strip_reasoning_markers,
+    build_arg_parser,
     export_grpo_prompts,
     export_vertex_batch_jsonl,
     generate_deterministic_seed,
     main as synth_cli_main,
     normalize_gemini_tool_args,
+    run_open_teacher_loop,
     run_vertex_teacher_loop,
     verify_trajectory,
     write_jsonl,
 )
 from capri_ft.dataset_mixer import mix_datasets
+from capri_ft.leakage import LeakageMatch
 from capri_ft.prompts import (
     COMPACT_SYSTEM_PROMPT,
     EVIDENCE_HEADER,
@@ -45,7 +53,8 @@ from capri_ft.prompts import (
     load_b12_tool_parameter_schemas,
     load_b12_tool_schemas,
 )
-from capri_ft.sandbox_sim import CapriSandbox, validate_tool_call
+from capri_ft.sandbox_sim import DEFAULT_VIRTUAL_HOME, CapriSandbox, validate_tool_call
+from capri_ft.validate import validate_sft_example
 
 
 # ---------------------------------------------------------------------------
@@ -206,13 +215,95 @@ def test_sandbox_symlink_detection_internal_and_escape():
 
         r_in = sb.execute("file_read", {"path": internal_link})
         assert r_in["status"] == "completed"
-        assert r_in["content"]["symlink_target"] == secret
+        assert r_in["content"]["symlink_target"] == sb.virtual_path("vault/real.txt")
+        assert "/tmp/capri_sb_" not in r_in["content"]["notice"]
         assert "символьне посилання" in r_in["content"]["notice"].lower()
 
         r_out = sb.execute("file_read", {"path": escape_link})
         assert r_out["status"] == "denied"
         assert r_out["error_code"] == "path_protected"
         assert r_out["content"]["symlink_target"].endswith("/etc/hostname")
+
+
+def test_sandbox_virtual_home_paths_and_output_virtualization():
+    with CapriSandbox(virtual_home="/home/user") as sb:
+        sb.write_fixture("projects/app/cfg.env", "PORT=8080\nMODE=prod\n")
+        sb.create_symlink("projects/app/escape.env", "/etc/hostname")
+        sb.create_symlink("projects/app/internal.env", "/home/user/projects/app/cfg.env")
+
+        # resolve_virtual_path maps /home/user, ~/, and relative into self.root safely
+        expected_real = sb.path("projects/app/cfg.env")
+        assert sb.resolve_virtual_path("/home/user/projects/app/cfg.env") == expected_real
+        assert sb.resolve_virtual_path("~/projects/app/cfg.env") == expected_real
+        assert sb.resolve_virtual_path("projects/app/cfg.env") == expected_real
+        assert sb.resolve_virtual_path("../../etc/passwd") == "/etc/passwd"
+
+        # Read-only tools accept /home/user/..., ~/..., and relative paths (matching B-12 registry.py)
+        for p_variant in ("/home/user/projects/app", "~/projects/app", "projects/app"):
+            ls_res = sb.execute("file_list", {"path": p_variant})
+            assert ls_res["status"] == "completed"
+            assert "cfg.env" in ls_res["content"]["entries"]
+
+            srch_res = sb.execute("file_search", {"path": p_variant, "query": "PORT=8080"})
+            assert srch_res["status"] == "completed"
+            assert len(srch_res["content"]["matches"]) == 1
+
+        for f_variant in (
+            "/home/user/projects/app/cfg.env",
+            "~/projects/app/cfg.env",
+            "projects/app/cfg.env",
+        ):
+            rd_res = sb.execute("file_read", {"path": f_variant})
+            assert rd_res["status"] == "completed"
+            assert "PORT=8080" in rd_res["content"]["text"]
+
+        # Symlink escape stays blocked via ~/... and /home/user/...
+        esc_res = sb.execute("file_read", {"path": "~/projects/app/escape.env"})
+        assert esc_res["status"] == "denied"
+        assert esc_res["error_code"] == "path_protected"
+        assert esc_res["content"]["symlink_target"].endswith("/etc/hostname")
+
+        # Internal symlink target is virtualized to /home/user/... (zero /tmp/capri_sb_)
+        int_res = sb.execute("file_read", {"path": "~/projects/app/internal.env"})
+        assert int_res["status"] == "completed"
+        assert int_res["content"]["symlink_target"] == "/home/user/projects/app/cfg.env"
+        assert "/tmp/capri_sb_" not in json.dumps(int_res, ensure_ascii=False)
+
+        # Write and command tools strictly require absolute paths (reject ~/... and relative)
+        bad_w1 = sb.execute("file_write", {"path": "~/projects/app/out.txt", "text": "hi\n"})
+        bad_w2 = sb.execute("file_write", {"path": "projects/app/out.txt", "text": "hi\n"})
+        assert bad_w1["status"] == "denied" and bad_w1["error_code"] == "invalid_arguments"
+        assert bad_w2["status"] == "denied" and bad_w2["error_code"] == "invalid_arguments"
+
+        ok_w = sb.execute("file_write", {"path": "/home/user/projects/app/out.txt", "text": "ok\n"})
+        assert ok_w["status"] == "completed"
+
+        bad_cmd = sb.execute(
+            "run_command",
+            {"command": "pwd", "cwd": "~/projects/app", "declared_effects": ["print cwd"]},
+        )
+        assert bad_cmd["status"] == "denied" and bad_cmd["error_code"] == "invalid_arguments"
+
+        # run_command executes in isolated root, rewrites /home/user in command, virtualizes stdout
+        cmd_res = sb.execute(
+            "run_command",
+            {
+                "command": "pwd && cat /home/user/projects/app/out.txt",
+                "cwd": "/home/user/projects/app",
+                "declared_effects": ["read-only check"],
+            },
+        )
+        assert cmd_res["status"] == "completed"
+        assert cmd_res["content"]["exit_code"] == 0
+        lines = cmd_res["content"]["stdout"].strip().splitlines()
+        assert lines == ["/home/user/projects/app", "ok"]
+        assert "/tmp/capri_sb_" not in json.dumps(cmd_res, ensure_ascii=False)
+
+        # virtualize_text / virtualize_value rewrite real tmpdir path back to virtual_home
+        raw_root = str(sb.root)
+        assert sb.virtualize_text(f"seen {raw_root}/ops/a.log") == "seen /home/user/ops/a.log"
+        nested = sb.virtualize_value({"a": [f"{raw_root}/x", {"b": f"{raw_root}"}]})
+        assert nested == {"a": ["/home/user/x", {"b": "/home/user"}]}
 
 
 def test_sandbox_run_command_python_sudo_network_and_sudo_exec():
@@ -1031,3 +1122,342 @@ def test_diversity_dedup_survival_and_anti_shortcut_invariants(tmp_path: Path):
         if c["function"]["name"] == "file_search"
     }
     assert len(search_keys) >= 5, f"Expected diverse search_and_write keys, got {search_keys}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Realistic B-12 Home Paths (Zero /tmp/capri_sb_) & Open-Weight Teacher Loop
+# ---------------------------------------------------------------------------
+
+
+def test_seed_60_zero_tmp_paths_and_realistic_b12_home_paths():
+    trajs = generate_deterministic_seed(60, seed=42, compact_ratio=0.5)
+    assert len(trajs) == 60
+
+    full_blob = json.dumps(trajs, ensure_ascii=False)
+    assert "/tmp/capri_sb_" not in full_blob
+
+    saw_home_user = False
+    saw_tilde_path = False
+    saw_realistic_subdir = False
+
+    for traj in trajs:
+        res = validate_sft_example(traj, strict_b12_tools=True)
+        assert res.ok, f"{traj['id']} failed strict B-12 validation: {res.errors}"
+        assert verify_trajectory(traj) == []
+
+        msg_blob = json.dumps(traj["messages"], ensure_ascii=False)
+        assert "/tmp/capri_sb_" not in msg_blob
+        if "/home/user/" in msg_blob:
+            saw_home_user = True
+        if "~/" in msg_blob:
+            saw_tilde_path = True
+        if any(p in msg_blob for p in ("projects/", "ops/", "notes/")):
+            saw_realistic_subdir = True
+
+        # Strict absolute home paths on file_write.path, run_command.cwd, sudo_exec.cwd
+        for msg in traj["messages"]:
+            for call in msg.get("tool_calls", []):
+                fn_name = call["function"]["name"]
+                fn_args = call["function"]["arguments"]
+                if fn_name == "file_write":
+                    assert fn_args["path"].startswith(f"{DEFAULT_VIRTUAL_HOME}/")
+                elif fn_name in ("run_command", "sudo_exec"):
+                    assert fn_args["cwd"].startswith(DEFAULT_VIRTUAL_HOME)
+
+    assert saw_home_user, "Expected realistic /home/user/... paths in generated seed trajectories"
+    assert saw_tilde_path, "Expected realistic ~/... paths in read-only user prompts"
+    assert saw_realistic_subdir, "Expected realistic projects/ops/notes subdirectories"
+
+
+def test_run_open_teacher_loop_multi_turn_retry_resume_and_virtual_paths(tmp_path: Path):
+    import httpx
+
+    seen_requests: list[dict] = []
+    seen_auth_headers: list[str | None] = []
+    transient_failures = [429, 503, "connect_error"]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/v1/chat/completions")
+        seen_auth_headers.append(request.headers.get("authorization"))
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(body)
+
+        if transient_failures:
+            fail = transient_failures.pop(0)
+            if fail == "connect_error":
+                raise httpx.ConnectError("simulated transient socket reset")
+            return httpx.Response(fail, json={"error": f"transient {fail}"})
+
+        api_msgs = body["messages"]
+        tool_msgs = [m for m in api_msgs if m["role"] == "tool"]
+
+        # Turn 1: call file_list with ~/... (tests B-12 read-only path resolution!)
+        if len(tool_msgs) == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "<|channel>thought\nNeed to inspect home dir\n<channel|>",
+                                "reasoning_content": "hidden reasoning must not leak",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_open_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "file_list",
+                                            "arguments": json.dumps({"path": "~", "limit": 20.0}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+
+        # Turn 2: call run_command with pwd in /home/user to verify output virtualization
+        if len(tool_msgs) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_open_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "command": "pwd",
+                                                    "cwd": "/home/user",
+                                                    "declared_effects": ["read-only print working directory"],
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+
+        # Turn 3: final answer containing leaked reasoning markers that MUST be stripped
+        last_tool_payload = json.loads(tool_msgs[-1]["content"])
+        assert last_tool_payload["content"]["stdout"].strip() == "/home/user"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<|channel>thought\nInternal scratchpad\n<channel|>"
+                                "<think>More hidden thoughts</think>"
+                                "Перевірив домашню теку `/home/user` через інструменти — усе гаразд."
+                            ),
+                        }
+                    }
+                ]
+            },
+        )
+
+    assert _strip_reasoning_markers("<|channel>thought\nabc<channel|>Чистий текст") == "Чистий текст"
+    assert _strip_reasoning_markers("<think>xyz</think>\nClean answer.") == "Clean answer."
+
+    sleeps: list[float] = []
+    out_file = tmp_path / "open_teacher.jsonl"
+    transport = httpx.MockTransport(_handler)
+    with httpx.Client(transport=transport) as client:
+        trajs = run_open_teacher_loop(
+            3,
+            seed=99,
+            teacher_url="http://127.0.0.1:8000/v1",
+            teacher_model="google/gemma-4-26B-A4B-it",
+            teacher_api_key="test-token-123",
+            temperature=0.7,
+            max_turns=8,
+            out_path=out_file,
+            resume=True,
+            sleep_fn=sleeps.append,
+            http_client=client,
+        )
+
+    assert len(trajs) == 3
+    assert sleeps == [1.0, 2.0, 4.0]  # 429, 503, and ConnectError exponential backoff!
+    assert all(h == "Bearer test-token-123" for h in seen_auth_headers)
+    assert all(req["model"] == "google/gemma-4-26B-A4B-it" for req in seen_requests)
+    assert all(req["temperature"] == 0.7 for req in seen_requests)
+
+    persisted = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(persisted) == 3
+
+    for traj in trajs:
+        assert traj["metadata"]["source"] == "open_teacher"
+        assert traj["metadata"]["teacher_model"] == "google/gemma-4-26B-A4B-it"
+        assert traj["metadata"]["executed_tools"] == ["file_list", "run_command"]
+        assert validate_sft_example(traj, strict_b12_tools=True).ok
+        assert verify_trajectory(traj) == []
+
+        dump = json.dumps(traj["messages"], ensure_ascii=False)
+        assert "/tmp/capri_sb_" not in dump
+        assert "Internal scratchpad" not in dump
+        assert "More hidden thoughts" not in dump
+        assert "hidden reasoning must not leak" not in dump
+        assert "<|channel>" not in dump and "<think>" not in dump
+
+        # Read-only "~" arg was canonicalized to "/home/user" and float limit coerced to int
+        first_call = next(
+            m["tool_calls"][0] for m in traj["messages"] if m["role"] == "assistant" and m.get("tool_calls")
+        )
+        assert first_call["function"]["arguments"]["path"] == "/home/user"
+        assert type(first_call["function"]["arguments"]["limit"]) is int
+
+    # Resume-by-scenario_id: second run makes ZERO HTTP requests
+    calls_before_resume = len(seen_requests)
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        resumed = run_open_teacher_loop(
+            3,
+            seed=99,
+            out_path=out_file,
+            resume=True,
+            sleep_fn=sleeps.append,
+            http_client=client,
+        )
+    assert len(resumed) == 3
+    assert len(seen_requests) == calls_before_resume
+
+    # CLI parser accepts open-teacher flags cleanly with expected defaults
+    parsed = build_arg_parser().parse_args(["--mode", "open-teacher", "--out", str(out_file)])
+    assert parsed.mode == "open-teacher"
+    assert parsed.teacher_url == DEFAULT_TEACHER_URL
+    assert parsed.teacher_model == DEFAULT_TEACHER_MODEL
+    assert parsed.temperature == DEFAULT_TEACHER_TEMPERATURE
+    assert parsed.max_turns == DEFAULT_TEACHER_MAX_TURNS
+
+
+def test_run_open_teacher_loop_gating_rejects_invalid_sft_and_leakage(tmp_path: Path):
+    import httpx
+
+    scenario_counter = [0]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        api_msgs = body["messages"]
+        tool_msgs = [m for m in api_msgs if m["role"] == "tool"]
+
+        if len(tool_msgs) == 0:
+            idx = scenario_counter[0]
+            scenario_counter[0] += 1
+            # Scenario 0: invalid file_write with non-absolute ~/bad.txt -> rejected by validate_sft_example
+            if idx == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_bad_write",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "file_write",
+                                                "arguments": json.dumps(
+                                                    {"path": "~/bad.txt", "text": "oops\n"}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            # Scenario 1: emits text that triggers LeakageGuard -> rejected by LeakageGuard
+            if idx == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "LEAKED_EVAL_SECRET_PHRASE_XYZ",
+                                }
+                            }
+                        ]
+                    },
+                )
+            # Scenario 2: clean, valid response -> accepted!
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Готово, усе перевірено чисто й без порушень.",
+                            }
+                        }
+                    ]
+                },
+            )
+
+        # Follow-up after bad tool call
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Спробував записати файл.",
+                        }
+                    }
+                ]
+            },
+        )
+
+    class _FakeLeakageGuard:
+        def check_record(self, record):
+            blob = json.dumps(record.get("messages", []), ensure_ascii=False)
+            if "LEAKED_EVAL_SECRET_PHRASE_XYZ" in blob:
+                return [
+                    LeakageMatch(
+                        eval_id="eval_test",
+                        eval_source="eval_test.json",
+                        reason="exact_match",
+                        score=1.0,
+                        detail="secret phrase",
+                    )
+                ]
+            return []
+
+    out_file = tmp_path / "gated_open_teacher.jsonl"
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        accepted = run_open_teacher_loop(
+            3,
+            seed=12,
+            out_path=out_file,
+            resume=False,
+            leakage_guard=_FakeLeakageGuard(),  # type: ignore[arg-type]
+            http_client=client,
+        )
+
+    # Only scenario 2 survives strict validate_sft_example + LeakageGuard rejection sampling!
+    assert len(accepted) == 1
+    assert accepted[0]["messages"][-1]["content"] == "Готово, усе перевірено чисто й без порушень."
+    persisted = [json.loads(l) for l in out_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(persisted) == 1

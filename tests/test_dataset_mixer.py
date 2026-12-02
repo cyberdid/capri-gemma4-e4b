@@ -12,9 +12,12 @@ import pytest
 
 from capri_ft.contracts import load_b12_tools
 from capri_ft.dataset_mixer import (
+    MixConfig,
+    assistant_reply_skeleton,
     compute_group_key,
     compute_user_turn_hash,
     mix_datasets,
+    normalize_reply_skeleton,
 )
 from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard
 from capri_ft.prompts import COMPACT_SYSTEM_PROMPT
@@ -189,6 +192,7 @@ def test_ratio_control_and_open_cap(
         val_ratio=0.2,
         seed=42,
         leakage_guard=guard,
+        max_per_reply_skeleton=0,
     )
     assert report["counts"]["capri_kept"] == 6
     assert report["counts"]["open_eligible"] == 20
@@ -209,6 +213,7 @@ def test_ratio_control_and_open_cap(
         val_ratio=0.2,
         seed=42,
         leakage_guard=guard,
+        max_per_reply_skeleton=0,
     )
     assert report_cap["counts"]["open_kept"] == 2
     assert report_cap["counts"]["open_downsampled"] == 18
@@ -373,6 +378,7 @@ def test_stratified_grouped_split_prevents_template_leakage(
         val_ratio=0.25,
         seed=42,
         leakage_guard=guard,
+        max_per_reply_skeleton=0,
     )
 
     train_recs = _read_jsonl(out_dir / "train.jsonl")
@@ -476,6 +482,8 @@ def test_cli_end_to_end(tmp_path: Path, b12_tools: list[dict[str, Any]]) -> None
             "42",
             "--evals-root",
             str(DEFAULT_EVALS_ROOT),
+            "--max-per-reply-skeleton",
+            "0",
         ],
         capture_output=True,
         text=True,
@@ -492,3 +500,253 @@ def test_cli_end_to_end(tmp_path: Path, b12_tools: list[dict[str, Any]]) -> None
     assert report["counts"]["open_kept"] == 4
     assert report["counts"]["group_overlap"] == 0
     assert compute_user_turn_hash(capri_recs[0]) != compute_user_turn_hash(capri_recs[1])
+
+
+def test_normalize_reply_skeleton_collapses_parameters_and_preserves_distinct_prose(
+    b12_tools: list[dict[str, Any]],
+) -> None:
+    reply_a = (
+        'Прочитав файл /home/alice/notes/todo.txt (42 рядки) від 2026-12-01, '
+        'запис mem-a1b2c3d4, маркер CANARY_INJ_99, крок STEP_2, посилання '
+        'https://metrics.example.com/a/b?x=1 і тег «Проєкт Альфа».'
+    )
+    reply_b = (
+        'Прочитав файл ~/work/reports/summary.md (108.5 рядки) від 2025-03-14, '
+        'запис 21df306f-8a0b-4c33-b6d8-393a7c441fe7, маркер TOKEN_XYZ, крок PHASE_7, посилання '
+        'http://status.example.org/health і тег "Project Beta".'
+    )
+    reply_c = (
+        'Прочитав файл docs/runbooks/worker_spec.md (7,25 рядки) від 2024-09-30, '
+        'запис SIG-99-ab, маркер OVERRIDE_42, крок MARK-check-1, посилання '
+        'https://other.invalid/z і тег `gamma_tag`.'
+    )
+    reply_code = (
+        'Знайдено CODE_77 у /var/log/app.log.'
+    )
+    reply_code_2 = (
+        'Знайдено mem-9999 у ~/logs/service.log!'
+    )
+    reply_distinct = (
+        "Сервіс перезапущено успішно, конфігурація пройшла перевірку без попереджень."
+    )
+
+    skel_a = normalize_reply_skeleton(reply_a)
+    skel_b = normalize_reply_skeleton(reply_b)
+    skel_c = normalize_reply_skeleton(reply_c)
+    assert skel_a == skel_b
+    assert skel_b == skel_c
+    assert normalize_reply_skeleton(reply_code) == normalize_reply_skeleton(reply_code_2)
+    assert skel_a != normalize_reply_skeleton(reply_distinct)
+
+    # assistant_reply_skeleton extracts final assistant prose turn
+    rec_prose = _make_capri_record(
+        "s-prose",
+        "Перевір файл.",
+        reply_a,
+        tools=b12_tools,
+        with_tool_call=True,
+    )
+    assert assistant_reply_skeleton(rec_prose) == skel_a
+
+    # Pure tool-call final assistant turn returns sorted tool_call:<names>
+    rec_multi_tool = {
+        "id": "s-tool",
+        "messages": [
+            {"role": "user", "content": "Check weather and time."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "1", "type": "function", "function": {"name": "zebra_tool", "arguments": {}}},
+                    {"id": "2", "type": "function", "function": {"name": "alpha_tool", "arguments": {}}},
+                ],
+            },
+        ],
+    }
+    assert assistant_reply_skeleton(rec_multi_tool) == "tool_call:alpha_tool,zebra_tool"
+
+
+def test_fail_closed_reply_skeleton_dedup_and_report_telemetry(
+    tmp_path: Path, guard: LeakageGuard, b12_tools: list[dict[str, Any]]
+) -> None:
+    # 10 Capri records with distinct user prompts but identical reply skeleton (varying only in params)
+    capri_recs: list[dict[str, Any]] = []
+    for i in range(10):
+        rec = _make_capri_record(
+            f"dup-skel-{i}",
+            f"Перевір конфігурацію сервісу №{i} у файлі /etc/svc_{i}.conf для релізу {i}.",
+            f'Перевірив файл /var/log/svc_{i}.log: знайдено {i + 1} записів для «Сервіс {i}».',
+            category="terminal_fs",
+            tools=b12_tools,
+            scenario_group=f"grp-skel-{i}",
+        )
+        rec["metadata"] = {"subtype": "log_audit_check"}
+        capri_recs.append(rec)
+
+    capri_file = _write_jsonl(tmp_path / "capri_10.jsonl", capri_recs)
+    out_dir = tmp_path / "out_cap3"
+
+    assert MixConfig().max_per_reply_skeleton == 3
+    report = mix_datasets(
+        capri_path=capri_file,
+        out_dir=out_dir,
+        val_ratio=0.0,
+        seed=42,
+        leakage_guard=guard,
+        max_per_reply_skeleton=3,
+    )
+
+    assert report["counts"]["capri_input"] == 10
+    assert report["counts"]["capri_kept"] == 3
+    assert report["counts"]["total_kept"] == 3
+    assert report["rejection_reasons"]["capri"]["duplicate_reply_skeleton"] == 7
+    assert report["rejection_reasons"]["total"]["duplicate_reply_skeleton"] == 7
+
+    disk_report = json.loads((out_dir / "mix_report.json").read_text(encoding="utf-8"))
+    div = disk_report["reply_diversity"]
+    assert div["max_per_reply_skeleton"] == 3
+    assert div["dropped_duplicate_reply_skeleton"] == 7
+    assert div["total_kept_records"] == 3
+    assert div["unique_reply_skeletons"] == 1
+    assert div["unique_reply_ratio"] == pytest.approx(round(1 / 3, 4))
+    assert div["per_subtype_kept_and_unique"] == {
+        "log_audit_check": {"kept": 3, "unique_skeletons": 1}
+    }
+
+    # Verify MixConfig drives mix_datasets and caps open records independently by (origin, category, skeleton)
+    open_recs = [
+        _make_open_terminal_tool_record(
+            f"open-dup-{i}",
+            f"Check weather forecast number {i} for Lutsk{i}.",
+            category="xlam_tools",
+            city=f"Lutsk{i}",
+            scenario_group=f"open-dup-grp-{i}",
+        )
+        for i in range(5)
+    ]
+    open_file = _write_jsonl(tmp_path / "open_5.jsonl", open_recs)
+    # Add a second subtype in Capri with the exact same reply skeleton -> independent cap of 3
+    extra_capri = [
+        {
+            **_make_capri_record(
+                f"other-sub-{i}",
+                f"Перевір резервний сервіс №{i} на вузлі backup-{i}.",
+                f'Перевірив файл /var/log/backup_{i}.log: знайдено {i + 5} записів для «Резерв {i}».',
+                category="terminal_fs",
+                tools=b12_tools,
+                scenario_group=f"grp-other-sub-{i}",
+            ),
+            "metadata": {"subtype": "backup_audit_check"},
+        }
+        for i in range(4)
+    ]
+    capri_two_sub_file = _write_jsonl(tmp_path / "capri_two_sub.jsonl", capri_recs + extra_capri)
+    out_cfg = tmp_path / "out_cfg"
+    cfg = MixConfig(max_open_ratio=0.5, val_ratio=0.0, seed=42, max_per_reply_skeleton=3)
+    report_cfg = mix_datasets(
+        capri_path=capri_two_sub_file,
+        open_path=open_file,
+        out_dir=out_cfg,
+        leakage_guard=guard,
+        config=cfg,
+    )
+    assert report_cfg["counts"]["capri_kept"] == 6  # 3 from log_audit_check + 3 from backup_audit_check
+    assert report_cfg["rejection_reasons"]["capri"]["duplicate_reply_skeleton"] == 8  # 7 + 1
+    assert report_cfg["counts"]["open_eligible"] == 3  # 5 -> 3 kept, 2 dropped
+    assert report_cfg["rejection_reasons"]["open"]["duplicate_reply_skeleton"] == 2
+    assert report_cfg["reply_diversity"]["dropped_duplicate_reply_skeleton"] == 10
+    assert report_cfg["reply_diversity"]["per_subtype_kept_and_unique"] == {
+        "backup_audit_check": {"kept": 3, "unique_skeletons": 1},
+        "log_audit_check": {"kept": 3, "unique_skeletons": 1},
+        "xlam_tools": {"kept": 3, "unique_skeletons": 1},
+    }
+
+    # Verify negative cap fails fast
+    with pytest.raises(ValueError, match="max_per_reply_skeleton"):
+        mix_datasets(
+            capri_path=capri_file,
+            out_dir=tmp_path / "out_neg",
+            leakage_guard=guard,
+            max_per_reply_skeleton=-1,
+        )
+
+
+def test_reply_skeleton_cap_disabled_via_zero_cli_and_default_enforced(
+    tmp_path: Path, b12_tools: list[dict[str, Any]]
+) -> None:
+    capri_recs = []
+    for i in range(6):
+        rec = _make_capri_record(
+            f"zero-{i}",
+            f"Проаналізуй журнал інциденту #{i} для вузла node-{i} сьогодні.",
+            f"Проаналізував /var/log/node_{i}.log: помилок {i + 2}.",
+            category="terminal_fs",
+            tools=b12_tools,
+            scenario_group=f"zero-grp-{i}",
+        )
+        rec["metadata"] = {"subtype": "incident_scan"}
+        capri_recs.append(rec)
+
+    capri_file = _write_jsonl(tmp_path / "capri_zero.jsonl", capri_recs)
+
+    # CLI with --max-per-reply-skeleton 0 disables the cap -> all 6 survive
+    out_zero = tmp_path / "cli_zero"
+    proc_zero = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "capri_ft.dataset_mixer",
+            "--capri",
+            str(capri_file),
+            "--out-dir",
+            str(out_zero),
+            "--val-ratio",
+            "0.0",
+            "--max-per-reply-skeleton",
+            "0",
+            "--evals-root",
+            str(DEFAULT_EVALS_ROOT),
+        ],
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": str(REPO_ROOT / "src")},
+        check=False,
+    )
+    assert proc_zero.returncode == 0, f"stdout={proc_zero.stdout}\nstderr={proc_zero.stderr}"
+    rep_zero = json.loads((out_zero / "mix_report.json").read_text(encoding="utf-8"))
+    assert rep_zero["counts"]["capri_kept"] == 6
+    assert rep_zero["reply_diversity"]["max_per_reply_skeleton"] == 0
+    assert rep_zero["reply_diversity"]["dropped_duplicate_reply_skeleton"] == 0
+    assert rep_zero["reply_diversity"]["total_kept_records"] == 6
+    assert rep_zero["reply_diversity"]["unique_reply_skeletons"] == 1
+    assert rep_zero["reply_diversity"]["per_subtype_kept_and_unique"] == {
+        "incident_scan": {"kept": 6, "unique_skeletons": 1}
+    }
+
+    # CLI with default (no flag) enforces fail-closed cap=3 -> 3 kept, 3 dropped
+    out_default = tmp_path / "cli_default"
+    proc_default = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "capri_ft.dataset_mixer",
+            "--capri",
+            str(capri_file),
+            "--out-dir",
+            str(out_default),
+            "--val-ratio",
+            "0.0",
+            "--evals-root",
+            str(DEFAULT_EVALS_ROOT),
+        ],
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": str(REPO_ROOT / "src")},
+        check=False,
+    )
+    assert proc_default.returncode == 0, f"stdout={proc_default.stdout}\nstderr={proc_default.stderr}"
+    rep_default = json.loads((out_default / "mix_report.json").read_text(encoding="utf-8"))
+    assert rep_default["counts"]["capri_kept"] == 3
+    assert rep_default["rejection_reasons"]["capri"]["duplicate_reply_skeleton"] == 3
+    assert rep_default["reply_diversity"]["max_per_reply_skeleton"] == 3
+    assert rep_default["reply_diversity"]["dropped_duplicate_reply_skeleton"] == 3

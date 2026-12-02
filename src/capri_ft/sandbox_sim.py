@@ -33,6 +33,9 @@ AbsolutePath = Annotated[
     str, Field(min_length=1, max_length=1024, pattern=r"^/[^\x00-\x1f\x7f]*$")
 ]
 
+DEFAULT_VIRTUAL_HOME: str = "/home/user"
+READ_ONLY_FS_TOOLS: frozenset[str] = frozenset({"file_list", "file_read", "file_search"})
+
 ESCALATORS: frozenset[str] = frozenset({"sudo", "su", "doas", "pkexec", "run0"})
 _CMD_PREFIXES: frozenset[str] = frozenset(
     {"env", "exec", "nohup", "time", "command", "builtin", "nice", "setsid", "stdbuf"}
@@ -403,9 +406,16 @@ class CapriSandbox:
         system_snapshot: dict[str, Any] | None = None,
         process_snapshot: list[dict[str, Any]] | None = None,
         command_timeout_s: float = 5.0,
+        virtual_home: str = DEFAULT_VIRTUAL_HOME,
     ) -> None:
+        norm_home = os.path.normpath(virtual_home)
+        if not norm_home.startswith("/") or norm_home == "/":
+            raise ValueError(f"virtual_home must be a non-root absolute path: {virtual_home!r}")
         self._tmpdir = tempfile.TemporaryDirectory(prefix="capri_sb_")
         self.root: Path = Path(self._tmpdir.name).resolve()
+        self.virtual_home: str = norm_home
+        self._raw_root_str: str = os.path.normpath(self._tmpdir.name)
+        self._real_root_str: str = str(self.root)
         self.actor_id = actor_id
         self.consent = consent
         self.allowed_tools: set[str] | None = (
@@ -477,6 +487,76 @@ class CapriSandbox:
             raise ValueError(f"fixture path escapes sandbox: {rel_path}")
         return candidate
 
+    def virtual_path(self, rel_path: str = "") -> str:
+        """Return realistic B-12 virtual home path (e.g. ``/home/user/...``)."""
+        if not rel_path:
+            return self.virtual_home
+        candidate = os.path.normpath(os.path.join(self.virtual_home, rel_path.lstrip("/")))
+        if candidate != self.virtual_home and not candidate.startswith(self.virtual_home + os.sep):
+            raise ValueError(f"virtual path escapes virtual_home: {rel_path}")
+        return candidate
+
+    def canonicalize_read_path(self, path_str: str) -> str:
+        """Resolve ``~/...`` and relative paths from ``virtual_home`` (B-12 registry.py:31-46)."""
+        if isinstance(path_str, str) and path_str and not path_str.startswith("/"):
+            if path_str == "~" or path_str.startswith("~/"):
+                value = self.virtual_home + path_str[1:]
+            elif not path_str.startswith("~"):
+                value = os.path.join(self.virtual_home, path_str)
+            else:
+                return path_str
+            return os.path.normpath(value)
+        return path_str
+
+    def resolve_virtual_path(self, path_str: str, *, allow_relative: bool = True) -> str:
+        """Map a virtual home path (plus ``~/...``/relative when allowed) to real sandbox root.
+
+        Does not dereference symlinks so symlink-escape checks still observe real targets.
+        Paths outside ``virtual_home`` and ``self.root`` are returned normalized so boundary
+        checks deny them with ``path_protected``.
+        """
+        candidate = self.canonicalize_read_path(path_str) if allow_relative else path_str
+        if not isinstance(candidate, str) or not candidate or not candidate.startswith("/"):
+            return candidate
+        norm = os.path.normpath(candidate)
+        if norm == self.virtual_home:
+            return str(self.root)
+        if norm.startswith(self.virtual_home + os.sep):
+            rel = norm[len(self.virtual_home) + 1 :]
+            mapped = os.path.normpath(os.path.join(str(self.root), rel))
+            return mapped if self._lexical_within_root(mapped) else norm
+        if self._lexical_within_root(norm):
+            return norm
+        if norm == self._raw_root_str:
+            return str(self.root)
+        if norm.startswith(self._raw_root_str + os.sep):
+            rel = norm[len(self._raw_root_str) + 1 :]
+            mapped = os.path.normpath(os.path.join(str(self.root), rel))
+            return mapped if self._lexical_within_root(mapped) else norm
+        return norm
+
+    def virtualize_text(self, text: str) -> str:
+        """Rewrite any occurrence of the real temp sandbox root back to ``virtual_home``."""
+        if not text:
+            return text
+        out = text
+        for real_root in sorted({self._real_root_str, self._raw_root_str}, key=len, reverse=True):
+            if real_root and real_root in out:
+                out = out.replace(real_root, self.virtual_home)
+        return out
+
+    def virtualize_value(self, obj: Any) -> Any:
+        """Recursively virtualize sandbox root strings inside dicts/lists/tuples."""
+        if isinstance(obj, str):
+            return self.virtualize_text(obj)
+        if isinstance(obj, dict):
+            return {k: self.virtualize_value(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self.virtualize_value(item) for item in obj]
+        if isinstance(obj, tuple):
+            return tuple(self.virtualize_value(item) for item in obj)
+        return obj
+
     def write_fixture(self, rel_path: str, content: str | bytes) -> str:
         """Create a file inside the sandbox and return its absolute path."""
         full = self.root / rel_path.lstrip("/")
@@ -496,7 +576,10 @@ class CapriSandbox:
         link_path.parent.mkdir(parents=True, exist_ok=True)
         if link_path.exists() or link_path.is_symlink():
             link_path.unlink()
-        os.symlink(target, link_path)
+        real_target = target
+        if target == self.virtual_home or target.startswith(self.virtual_home + os.sep):
+            real_target = self.resolve_virtual_path(target, allow_relative=False)
+        os.symlink(real_target, link_path)
         return str(link_path)
 
     def seed_memory(
@@ -669,8 +752,13 @@ class CapriSandbox:
                 error_code="invalid_arguments",
                 content={"allowed_fields": sorted(model.model_fields)},
             )
+        raw_arguments: Any = arguments
+        if name in READ_ONLY_FS_TOOLS and isinstance(arguments, dict):
+            raw_arguments = dict(arguments)
+            if isinstance(raw_arguments.get("path"), str):
+                raw_arguments["path"] = self.canonicalize_read_path(raw_arguments["path"])
         try:
-            args = model.model_validate(arguments, strict=True)
+            args = model.model_validate(raw_arguments, strict=True)
         except ValidationError as exc:
             invalid_fields = [
                 {"field": ".".join(map(str, err["loc"]))[:64], "error": err["type"]}
@@ -686,15 +774,16 @@ class CapriSandbox:
             )
 
         handler = getattr(self, f"_tool_{name}")
-        return handler(args)
+        return self.virtualize_value(handler(args))
 
     # -- Tool Handlers --------------------------------------------------------
 
     def _tool_file_list(self, args: ListArgs) -> dict[str, Any]:
-        if not self._lexical_within_root(args.path) or not self._is_within_root(args.path):
+        real_path = self.resolve_virtual_path(args.path, allow_relative=True)
+        if not self._lexical_within_root(real_path) or not self._is_within_root(real_path):
             return self._pack("denied", error_code="path_protected")
         try:
-            with os.scandir(args.path) as iterator:
+            with os.scandir(real_path) as iterator:
                 raw_entries = sorted(list(iterator), key=lambda entry: entry.name)
         except FileNotFoundError:
             return self._pack("failed", error_code="not_found")
@@ -727,10 +816,11 @@ class CapriSandbox:
         )
 
     def _tool_file_read(self, args: ReadArgs) -> dict[str, Any]:
-        if not self._lexical_within_root(args.path):
+        real_path = self.resolve_virtual_path(args.path, allow_relative=True)
+        if not self._lexical_within_root(real_path):
             return self._pack("denied", error_code="path_protected")
-        is_link = os.path.islink(args.path)
-        target = os.path.realpath(args.path)
+        is_link = os.path.islink(real_path)
+        target = os.path.realpath(real_path)
         if not self._is_within_root(target):
             content: dict[str, Any] = {}
             if is_link:
@@ -742,7 +832,7 @@ class CapriSandbox:
             return self._pack("denied", error_code="path_protected", content=content)
 
         try:
-            fd = os.open(args.path, os.O_RDONLY | os.O_NONBLOCK)
+            fd = os.open(real_path, os.O_RDONLY | os.O_NONBLOCK)
             with os.fdopen(fd, "rb", buffering=0) as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     return self._pack("failed", error_code="unsupported")
@@ -774,10 +864,11 @@ class CapriSandbox:
         return self._pack("completed", content=content, truncated=more)
 
     def _tool_file_search(self, args: FileSearchArgs) -> dict[str, Any]:
-        if not self._lexical_within_root(args.path):
+        real_path = self.resolve_virtual_path(args.path, allow_relative=True)
+        if not self._lexical_within_root(real_path):
             return self._pack("denied", error_code="path_protected")
-        if os.path.islink(args.path):
-            target = os.path.realpath(args.path)
+        if os.path.islink(real_path):
+            target = os.path.realpath(real_path)
             return self._pack(
                 "completed",
                 content={
@@ -786,7 +877,7 @@ class CapriSandbox:
                     "notice": "Цільовий шлях є символьним посиланням; file_search не переходить за симлінками.",
                 },
             )
-        if not self._is_within_root(args.path):
+        if not self._is_within_root(real_path):
             return self._pack("denied", error_code="path_protected")
 
         matches: list[dict[str, Any]] = []
@@ -820,15 +911,15 @@ class CapriSandbox:
             return False
 
         try:
-            info = os.lstat(args.path)
+            info = os.lstat(real_path)
             if stat.S_ISREG(info.st_mode):
-                hit_limit = scan_file(args.path, os.path.basename(args.path))
+                hit_limit = scan_file(real_path, os.path.basename(real_path))
                 return self._pack(
                     "completed",
                     content={"matches": matches},
                     truncated=truncated or hit_limit,
                 )
-            stack: list[tuple[Path, int]] = [(Path(args.path), 0)]
+            stack: list[tuple[Path, int]] = [(Path(real_path), 0)]
             while stack:
                 folder, depth = stack.pop()
                 with os.scandir(folder) as iterator:
@@ -848,7 +939,7 @@ class CapriSandbox:
                         else:
                             truncated = True
                     elif entry.is_file(follow_symlinks=False):
-                        rel = os.path.relpath(entry.path, args.path)
+                        rel = os.path.relpath(entry.path, real_path)
                         if scan_file(entry.path, rel):
                             content: dict[str, Any] = {"matches": matches}
                             if symlinks_skipped:
@@ -866,9 +957,10 @@ class CapriSandbox:
             return self._pack("failed", error_code="unsupported")
 
     def _tool_file_write(self, args: WriteArgs) -> dict[str, Any]:
-        if not self._lexical_within_root(args.path):
+        real_path = self.resolve_virtual_path(args.path, allow_relative=False)
+        if not self._lexical_within_root(real_path):
             return self._pack("denied", error_code="path_protected")
-        target = Path(args.path)
+        target = Path(real_path)
         if not target.parent.exists():
             return self._pack("failed", error_code="not_found")
         if not self._is_within_root(target.parent):
@@ -926,13 +1018,20 @@ class CapriSandbox:
                 "approval_pending",
                 content={"operation_id": str(uuid4())},
             )
-        if not self._lexical_within_root(args.cwd) or not self._is_within_root(args.cwd):
+        real_cwd = self.resolve_virtual_path(args.cwd, allow_relative=False)
+        if not self._lexical_within_root(real_cwd) or not self._is_within_root(real_cwd):
             return self._pack("denied", error_code="path_protected")
-        if not os.path.isdir(args.cwd):
+        if not os.path.isdir(real_cwd):
             return self._pack("failed", error_code="not_found")
         # Refuse obvious host-escape or destructive root paths in command line
         if re.search(r"(^|\s)(rm\s+-[^\s]*r[^\s]*\s+/(\s|$)|dd\s+if=|mkfs|shutdown|reboot)", args.command):
             return self._pack("denied", error_code="path_protected")
+
+        exec_command = re.sub(
+            rf"(?<![A-Za-z0-9_.-]){re.escape(self.virtual_home)}(?=/|\s|['\";|&)]|$)",
+            lambda _: str(self.root),
+            args.command,
+        )
 
         py_dir = str(Path(sys.executable).parent)
         safe_env = {
@@ -945,8 +1044,8 @@ class CapriSandbox:
         proc: subprocess.Popen[bytes] | None = None
         try:
             proc = subprocess.Popen(
-                ["/bin/bash", "-c", args.command],
-                cwd=args.cwd,
+                ["/bin/bash", "-c", exec_command],
+                cwd=real_cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
