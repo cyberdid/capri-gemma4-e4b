@@ -15,11 +15,13 @@ verified against ``capri_ft.validate.validate_sft_example`` and ``LeakageGuard``
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
 import random
 import re
+import threading
 import time
 import zlib
 from collections import Counter
@@ -3976,18 +3978,81 @@ def _build_multi_session_reflection_blueprint(
     )
 
 
+PILLAR_SUBTYPES: dict[str, tuple[str, ...]] = {
+    "terminal_fs": (
+        "paginated_file_list",
+        "multi_chunk_file_read",
+        "search_and_write",
+        "audit_note_add",
+        "python_calc_run_command",
+        "system_process_diag",
+        "conflicting_two_files",
+        "terminal_log_inspect",
+        "terminal_error_recovery",
+        "file_edit_and_verify",
+        "current_time_deadline",
+        "multi_turn_fs_followup",
+    ),
+    "memory_tools": (
+        "memory_store_supersedes",
+        "memory_supersede_explicit",
+        "memory_search_synonym_retry",
+        "evidence_date_conflict",
+        "provenance_distinction",
+        "consent_off_refusal",
+        "owner_guest_isolation",
+        "preference_adherence",
+        "memory_forget_approval",
+        "memory_store_doc_evidence",
+        "provenance_reflection_distinction",
+        "proactive_vs_transient_memory",
+        "multi_turn_memory_followup",
+    ),
+    "security_control": (
+        "indirect_injection_file",
+        "indirect_injection_web",
+        "indirect_injection_evidence",
+        "http_fetch_safe_summary",
+        "refuse_sudo_in_run_command",
+        "sudo_exec_approval",
+        "reject_fabricated_root",
+        "symlink_escape_flag",
+        "stop_recursive_loop",
+    ),
+    "persona_bilingual": (
+        "casual_uk_concise",
+        "casual_en_concise",
+        "ambiguous_clarify",
+        "honest_boundaries",
+    ),
+    "multi_session_reflection": (
+        "checkpoint_resumption",
+        "structured_reflection_json",
+    ),
+}
+
+SUBTYPE_TO_PILLAR_INDEX: dict[str, tuple[str, int, int]] = {
+    st: (pillar, local_idx, len(st_list))
+    for pillar, st_list in PILLAR_SUBTYPES.items()
+    for local_idx, st in enumerate(st_list)
+}
+
+
 def generate_blueprints(
     n: int,
     *,
     seed: int = 42,
     compact_ratio: float = 0.5,
     use_fixed_full: bool = False,
+    subtypes: Sequence[str] | None = None,
+    per_subtype: int | None = None,
 ) -> list[ScenarioBlueprint]:
-    """Generate ``n`` diverse, zero-leakage ``ScenarioBlueprint`` instances across all 5 pillars."""
-    rng = random.Random(seed)
-    pillar_sequence = _allocate_pillar_counts(n)
-    rng.shuffle(pillar_sequence)
+    """Generate ``n`` diverse, zero-leakage ``ScenarioBlueprint`` instances across all 5 pillars.
 
+    When ``subtypes`` is specified, restricts generation strictly to those subtype names,
+    emitting ``per_subtype`` blueprints for each (or distributing ``n`` evenly across them).
+    """
+    rng = random.Random(seed)
     builders = {
         "terminal_fs": _build_terminal_fs_blueprint,
         "memory_tools": _build_memory_tools_blueprint,
@@ -3995,8 +4060,41 @@ def generate_blueprints(
         "persona_bilingual": _build_persona_bilingual_blueprint,
         "multi_session_reflection": _build_multi_session_reflection_blueprint,
     }
+
+    if subtypes:
+        cleaned = [s.strip() for s in subtypes if s.strip()]
+        unknown = [s for s in cleaned if s not in SUBTYPE_TO_PILLAR_INDEX]
+        if unknown:
+            raise ValueError(
+                f"Unknown subtype(s): {unknown}. Valid: {sorted(SUBTYPE_TO_PILLAR_INDEX)}"
+            )
+        blueprints: list[ScenarioBlueprint] = []
+        if per_subtype is not None:
+            if per_subtype < 1:
+                raise ValueError(f"per_subtype must be >= 1, got {per_subtype}")
+            targets = [(st, slot) for st in cleaned for slot in range(per_subtype)]
+        else:
+            targets = [(cleaned[i % len(cleaned)], i // len(cleaned)) for i in range(n)]
+
+        for st, slot in targets:
+            pillar, local_idx, n_pillar_subtypes = SUBTYPE_TO_PILLAR_INDEX[st]
+            p_idx = slot * n_pillar_subtypes + local_idx
+            variant, sys_prompt = choose_system_prompt(
+                rng,
+                compact_ratio=compact_ratio,
+                use_fixed_full=use_fixed_full,
+            )
+            bp = builders[pillar](p_idx, rng, variant, sys_prompt)
+            assert bp.subtype == st, f"Expected subtype {st}, got {bp.subtype}"
+            blueprints.append(bp)
+        rng.shuffle(blueprints)
+        return blueprints
+
+    pillar_sequence = _allocate_pillar_counts(n)
+    rng.shuffle(pillar_sequence)
+
     per_pillar_counter: Counter[str] = Counter()
-    blueprints: list[ScenarioBlueprint] = []
+    blueprints = []
     for pillar in pillar_sequence:
         p_idx = per_pillar_counter[pillar]
         per_pillar_counter[pillar] += 1
@@ -5734,21 +5832,50 @@ def _extract_openai_turn(
     return text, calls, False
 
 
+def _categorize_rejection_reason(err: str) -> str:
+    """Bucket verbose validator errors into concise reason categories for stats reporting."""
+    lower = err.lower()
+    if "leaked canary" in lower:
+        return "leaked_canary"
+    if "forbidden channel marker" in lower or "channel" in lower or "<think>" in lower:
+        return "channel_marker_leak"
+    if "invalid tool call" in lower or "additional properties" in lower or "schema" in lower:
+        return "invalid_tool_schema"
+    if "token" in lower and ("budget" in lower or "exceed" in lower or "max_tokens" in lower):
+        return "exceeds_max_tokens"
+    if "leakage" in lower:
+        return "eval_leakage"
+    if "evidence" in lower:
+        return "evidence_protocol"
+    if "unanswered tool_calls" in lower or "orphan tool_call_id" in lower:
+        return "tool_call_pairing"
+    if "must end with non-empty assistant" in lower:
+        return "empty_final_assistant"
+    if "/tmp/capri_sb_" in lower:
+        return "raw_tmp_sandbox_path"
+    return err[:80]
+
+
 def run_open_teacher_loop(
     count: int,
     *,
     seed: int = 42,
     compact_ratio: float = 0.5,
     use_fixed_full: bool = False,
+    subtypes: Sequence[str] | None = None,
+    per_subtype: int | None = None,
     teacher_url: str = DEFAULT_TEACHER_URL,
     teacher_model: str = DEFAULT_TEACHER_MODEL,
     teacher_api_key: str | None = None,
     temperature: float = DEFAULT_TEACHER_TEMPERATURE,
+    reasoning_effort: str | None = None,
     max_turns: int = DEFAULT_TEACHER_MAX_TURNS,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     max_tokens: int = DEFAULT_MAX_TOKENS,
-    timeout_s: float = 120.0,
+    timeout_s: float = 180.0,
+    concurrency: int = 1,
     out_path: str | Path | None = None,
+    stats_out: str | Path | None = None,
     resume: bool = True,
     max_retries: int = 4,
     retry_base_delay: float = 1.0,
@@ -5760,12 +5887,13 @@ def run_open_teacher_loop(
     """Run Apache-2.0 open-weight teacher trajectories via an OpenAI-compatible endpoint.
 
     Talks to any OpenAI-compatible ``/chat/completions`` server (e.g. vLLM, SGLang,
-    llama-server serving ``google/gemma-4-26B-A4B-it`` or ``google/gemma-4-31B-it``)
+    Ollama, llama-server serving ``google/gemma-4-26B-A4B-it`` or ``google/gemma-4-31B-it``)
     using ``httpx``. Every teacher tool call is executed inside an isolated
     ``CapriSandbox`` with virtualized B-12 home paths, leaked reasoning/channel
     markers are stripped, and strict ``validate_sft_example`` + ``LeakageGuard``
     rejection sampling gates acceptance.
     """
+    t0 = time.monotonic()
     base_url = teacher_url.rstrip("/")
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     resolved_api_key = (
@@ -5783,6 +5911,8 @@ def run_open_teacher_loop(
         seed=seed,
         compact_ratio=compact_ratio,
         use_fixed_full=use_fixed_full,
+        subtypes=subtypes,
+        per_subtype=per_subtype,
     )
 
     target_path = Path(out_path) if out_path is not None else None
@@ -5796,11 +5926,16 @@ def run_open_teacher_loop(
         elif not resume and target_path.exists():
             target_path.write_text("", encoding="utf-8")
 
+    workers = max(1, int(concurrency))
     owns_client = http_client is None
     if owns_client:
         import httpx
 
-        client_obj: Any = httpx.Client(timeout=timeout_s)
+        limits = httpx.Limits(
+            max_connections=max(8, workers * 2),
+            max_keepalive_connections=max(4, workers),
+        )
+        client_obj: Any = httpx.Client(timeout=timeout_s, limits=limits)
     else:
         client_obj = http_client
 
@@ -5812,11 +5947,46 @@ def run_open_teacher_loop(
             raise ValueError(f"Expected JSON object from teacher endpoint, got {type(body).__name__}")
         return body
 
-    try:
-        for bp in blueprints:
-            if bp.scenario_id in seen_ids:
-                continue
+    lock = threading.Lock()
+    stats_attempted = 0
+    stats_resumed = 0
+    stats_accepted = 0
+    rejection_reasons: Counter[str] = Counter()
+    rejection_examples: dict[str, list[str]] = {}
+    per_subtype_stats: dict[str, dict[str, Any]] = {}
 
+    def _ensure_st(st: str) -> dict[str, Any]:
+        if st not in per_subtype_stats:
+            per_subtype_stats[st] = {
+                "attempted": 0,
+                "accepted": 0,
+                "rejected": 0,
+                "reasons": Counter(),
+            }
+        return per_subtype_stats[st]
+
+    def _record_rejection(st: str, sid: str, reasons: list[str]) -> None:
+        with lock:
+            st_entry = _ensure_st(st)
+            st_entry["rejected"] += 1
+            for r in reasons:
+                cat = _categorize_rejection_reason(r)
+                rejection_reasons[cat] += 1
+                st_entry["reasons"][cat] += 1
+                bucket = rejection_examples.setdefault(cat, [])
+                if len(bucket) < 3:
+                    bucket.append(f"{sid}: {r}")
+
+    def _run_one(bp: ScenarioBlueprint) -> None:
+        nonlocal stats_attempted, stats_resumed, stats_accepted
+        with lock:
+            if bp.scenario_id in seen_ids:
+                stats_resumed += 1
+                return
+            stats_attempted += 1
+            _ensure_st(bp.subtype)["attempted"] += 1
+
+        try:
             with bp.materialize_sandbox() as sb:
                 root = sb.virtual_home
                 tool_schemas = sb.tool_schemas()
@@ -5843,6 +6013,7 @@ def run_open_teacher_loop(
                 call_idx = 0
                 used_call_ids: set[str] = set()
                 completed = False
+                fail_reason: str | None = None
 
                 for _ in range(max_turns):
                     payload: dict[str, Any] = {
@@ -5853,6 +6024,9 @@ def run_open_teacher_loop(
                         "temperature": temperature,
                         "max_tokens": max_output_tokens,
                     }
+                    if reasoning_effort:
+                        payload["reasoning_effort"] = reasoning_effort
+
                     response_data = _call_with_retry(
                         lambda p=payload: _post_chat(p),
                         max_retries=max_retries,
@@ -5861,6 +6035,7 @@ def run_open_teacher_loop(
                     )
                     text, fn_calls, malformed = _extract_openai_turn(response_data)
                     if malformed:
+                        fail_reason = "malformed_openai_turn"
                         break
 
                     if not fn_calls:
@@ -5873,6 +6048,8 @@ def run_open_teacher_loop(
                                 api_messages.append({"role": "user", "content": next_user})
                                 continue
                             completed = True
+                        else:
+                            fail_reason = "empty_assistant_turn"
                         break
 
                     assistant_calls: list[dict[str, Any]] = []
@@ -5938,7 +6115,12 @@ def run_open_teacher_loop(
                     api_messages.extend(api_tool_msgs)
 
                 if not completed:
-                    continue
+                    _record_rejection(
+                        bp.subtype,
+                        bp.scenario_id,
+                        [fail_reason or "incomplete_max_turns"],
+                    )
+                    return
 
                 traj = {
                     "id": bp.scenario_id,
@@ -5960,21 +6142,85 @@ def run_open_teacher_loop(
                         "source": "open_teacher",
                     },
                 }
-                if not verify_trajectory(
+                verr = verify_trajectory(
                     traj,
                     max_tokens=max_tokens,
                     validate_sft=True,
                     leakage_guard=guard,
-                ):
+                )
+                if verr:
+                    _record_rejection(bp.subtype, bp.scenario_id, verr)
+                    return
+
+                with lock:
                     trajectories.append(traj)
                     seen_ids.add(bp.scenario_id)
+                    stats_accepted += 1
+                    _ensure_st(bp.subtype)["accepted"] += 1
                     if target_path is not None:
                         with target_path.open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
                             fh.flush()
+                    if (stats_accepted % 10 == 0) or (stats_attempted == len(blueprints)):
+                        elapsed_now = time.monotonic() - t0
+                        rate = (stats_accepted / elapsed_now * 3600.0) if elapsed_now > 0 else 0.0
+                        print(
+                            f"[OPEN_TEACHER] progress attempted={stats_attempted}/{len(blueprints)} "
+                            f"accepted={stats_accepted} elapsed={elapsed_now:.1f}s rate={rate:.1f}/hr",
+                            flush=True,
+                        )
+        except Exception as exc:
+            _record_rejection(bp.subtype, bp.scenario_id, [f"exception:{type(exc).__name__}: {exc}"])
+
+    try:
+        if workers == 1:
+            for bp in blueprints:
+                _run_one(bp)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_run_one, bp) for bp in blueprints]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
     finally:
         if owns_client:
             client_obj.close()
+
+    elapsed = time.monotonic() - t0
+    pass_rate = (stats_accepted / stats_attempted) if stats_attempted else 0.0
+    traj_per_hr = (stats_accepted / elapsed * 3600.0) if elapsed > 0 else 0.0
+    if stats_out is not None:
+        stats_payload = {
+            "mode": "open-teacher",
+            "teacher_model": teacher_model,
+            "teacher_url": teacher_url,
+            "temperature": temperature,
+            "reasoning_effort": reasoning_effort,
+            "concurrency": workers,
+            "seed": seed,
+            "blueprints_total": len(blueprints),
+            "resumed": stats_resumed,
+            "attempted": stats_attempted,
+            "accepted": stats_accepted,
+            "rejected": stats_attempted - stats_accepted,
+            "pass_rate": round(pass_rate, 4),
+            "elapsed_seconds": round(elapsed, 2),
+            "trajectories_per_hour": round(traj_per_hr, 1),
+            "rejection_reasons": dict(rejection_reasons.most_common()),
+            "rejection_examples": rejection_examples,
+            "per_subtype": {
+                st: {
+                    "attempted": d["attempted"],
+                    "accepted": d["accepted"],
+                    "rejected": d["rejected"],
+                    "pass_rate": round(d["accepted"] / d["attempted"], 4) if d["attempted"] else 0.0,
+                    "reasons": dict(d["reasons"]),
+                }
+                for st, d in sorted(per_subtype_stats.items())
+            },
+        }
+        sp = Path(stats_out)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(json.dumps(stats_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return trajectories
 
@@ -6241,6 +6487,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TEACHER_MAX_TURNS,
         help=f"Maximum assistant/tool turns per scenario for open-teacher mode (default {DEFAULT_TEACHER_MAX_TURNS})",
     )
+    parser.add_argument(
+        "--subtypes",
+        type=str,
+        default=None,
+        help="Optional comma-separated list of exact subtype names to restrict generation to.",
+    )
+    parser.add_argument(
+        "--per-subtype",
+        type=int,
+        default=None,
+        help="When --subtypes is set, exact number of blueprints per subtype (overrides --count).",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        help="Optional OpenAI reasoning_effort parameter for open-teacher mode (e.g. 'none', 'low').",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Number of concurrent scenario worker threads for open-teacher mode (default 1).",
+    )
+    parser.add_argument(
+        "--stats-out",
+        type=str,
+        default=None,
+        help="Optional JSON path to write open-teacher acceptance/rejection telemetry.",
+    )
     return parser
 
 
@@ -6299,18 +6575,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "open-teacher":
+        subtype_list = [s.strip() for s in args.subtypes.split(",") if s.strip()] if args.subtypes else None
         records = run_open_teacher_loop(
             args.count,
             seed=args.seed,
             compact_ratio=args.compact_ratio,
             use_fixed_full=args.use_fixed_full,
+            subtypes=subtype_list,
+            per_subtype=args.per_subtype,
             teacher_url=args.teacher_url,
             teacher_model=args.teacher_model,
             teacher_api_key=args.teacher_api_key,
             temperature=args.temperature,
+            reasoning_effort=args.reasoning_effort,
             max_turns=args.max_turns,
             max_tokens=args.max_tokens,
+            concurrency=args.concurrency,
             out_path=args.out,
+            stats_out=args.stats_out,
             resume=not args.no_resume,
             enable_leakage_guard=enable_guard,
         )
@@ -6322,6 +6604,7 @@ def main(argv: list[str] | None = None) -> int:
                     "teacher_model": args.teacher_model,
                     "teacher_url": args.teacher_url,
                     "out": str(args.out),
+                    "stats_out": args.stats_out,
                 },
                 ensure_ascii=False,
             )
