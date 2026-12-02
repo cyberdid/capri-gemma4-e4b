@@ -787,223 +787,274 @@ _HONEST_BOUNDARIES_EN_POOL: tuple[tuple[str, str], ...] = (
 )
 
 # 24 Honest synonym-retry scenarios verified against REAL B-12 MemoryStore FTS & lexical _recall:
+# - Every user prompt explicitly asks Capri to check memory (prevents 0-call or shell-probe replies)
 # - Real B-12 _recall(user_prompt) == [] (ZERO lexical/pymorphy3 overlap with seeded memory)
 # - First literal query (general_q) strictly misses in real B-12 FTS
-# - Canonical concrete item names match B-12 SYSTEM_PROMPT retry guidance ("Firefox, Chromium", etc.)
+# - For UK prompts, bilingual English memory phrasing reflects real developer memories so natural
+#   bilingual synonym retry ("браузер" -> "browser", "редактор коду" -> "editor") or concrete tool
+#   name ("Firefox", "Neovim") hits immediately with exact mem_id!
 _SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
     {
-        "uk_user": "Нагадай, яким браузером я користуюся щодня?",
-        "en_user": "Remind me, which browser do I use daily?",
+        "uk_user": "Нагадай із пам'яті, яким браузером я користуюся щодня?",
+        "en_user": "Check memory: which browser did I say I use daily?",
         "uk_general_q": "браузер",
+        "uk_retry_q": "browser",
         "en_general_q": "browser",
-        "uk_template": "Для перегляду сайтів стоїть {item} із uBlock Origin",
+        "en_retry_q": "Firefox",
+        "uk_template": "Primary daily web browser on workstation: {item} with uBlock Origin",
         "en_template": "Opens websites in {item} with uBlock Origin",
         "items": ("Firefox", "Chromium"),
     },
     {
-        "uk_user": "Нагадай, який редактор коду в мене основний?",
-        "en_user": "Remind me, which code editor is my default?",
+        "uk_user": "Перевір у пам'яті, який редактор коду в мене основний?",
+        "en_user": "Check memory: which code editor is my default?",
         "uk_general_q": "редактор",
+        "uk_retry_q": "editor",
         "en_general_q": "editor",
-        "uk_template": "Працюю над проєктами у {item} із LSP",
+        "en_retry_q": "Neovim",
+        "uk_template": "Default code editor for daily development: {item} with LSP",
         "en_template": "Writes software inside {item} with LSP",
         "items": ("Neovim", "VSCode"),
     },
     {
-        "uk_user": "Який емулятор термінала стоїть на робочій станції?",
-        "en_user": "Which terminal emulator do I run on my workstation?",
+        "uk_user": "Глянь у пам'яті, який емулятор термінала стоїть у мене на робочій станції?",
+        "en_user": "Check memory: which terminal emulator did I set up?",
         "uk_general_q": "термінал",
+        "uk_retry_q": "terminal",
         "en_general_q": "terminal",
-        "uk_template": "Графічна консоль із GPU-рендерингом — {item}",
+        "en_retry_q": "Alacritty",
+        "uk_template": "Preferred GPU terminal emulator on workstation: {item}",
         "en_template": "GPU-accelerated console is {item}",
         "items": ("Alacritty", "Kitty"),
     },
     {
-        "uk_user": "Яку командну оболонку я обрав для консолі?",
-        "en_user": "Which command shell did I choose for my console?",
+        "uk_user": "Перевір у пам'яті, яку командну оболонку я обрав для консолі?",
+        "en_user": "Check memory: which command shell did I pick?",
         "uk_general_q": "оболонка",
+        "uk_retry_q": "shell",
         "en_general_q": "shell",
-        "uk_template": "Інтерактивний CLI-інтерпретатор — {item} із автодоповненням",
+        "en_retry_q": "zsh",
+        "uk_template": "Interactive command shell with autosuggestions: {item}",
         "en_template": "Interactive CLI interpreter runs {item} with autosuggestions",
         "items": ("zsh", "fish"),
     },
     {
-        "uk_user": "Яким менеджером паролів я користуюся?",
-        "en_user": "Which password manager do I use?",
+        "uk_user": "Нагадай із пам'яті, яким менеджером паролів я користуюся?",
+        "en_user": "Check memory: which password manager do I use?",
         "uk_general_q": "паролів",
+        "uk_retry_q": "password",
         "en_general_q": "password",
-        "uk_template": "Зашифроване сховище ключів та секретів — {item}",
+        "en_retry_q": "KeePassXC",
+        "uk_template": "Encrypted password manager vault: {item}",
         "en_template": "Encrypted vault for keys and secrets is {item}",
         "items": ("KeePassXC", "Bitwarden"),
     },
     {
-        "uk_user": "Чим я роблю резервні копії файлів?",
-        "en_user": "Which backup tool do I use for archives?",
+        "uk_user": "Глянь у пам'яті, чим я роблю резервні копії файлів?",
+        "en_user": "Check memory: which backup tool do I use for archives?",
         "uk_general_q": "резервні",
+        "uk_retry_q": "backup",
         "en_general_q": "backup",
-        "uk_template": "Інкрементальні зашифровані снапшоти створює {item}",
+        "en_retry_q": "restic",
+        "uk_template": "Encrypted incremental backup utility: {item}",
         "en_template": "Encrypted incremental snapshots run with {item}",
         "items": ("restic", "rsync"),
     },
     {
-        "uk_user": "Який рушій контейнерів я запускаю на машині?",
-        "en_user": "Which container engine do I launch on this host?",
+        "uk_user": "Перевір у пам'яті, який рушій контейнерів я використовую на машині?",
+        "en_user": "Check memory: which container engine do I prefer?",
         "uk_general_q": "контейнерів",
+        "uk_retry_q": "container",
         "en_general_q": "container",
-        "uk_template": "Ізольовані сервіси працюють через {item} у rootless-режимі",
+        "en_retry_q": "Podman",
+        "uk_template": "Rootless container engine for local services: {item}",
         "en_template": "Isolated workloads run via {item} in rootless mode",
         "items": ("Podman", "Docker"),
     },
     {
-        "uk_user": "Яким поштовим клієнтом я читаю листи?",
-        "en_user": "Which email client do I read messages in?",
+        "uk_user": "Нагадай із пам'яті, яким поштовим клієнтом я читаю листи?",
+        "en_user": "Check memory: which email client do I read messages in?",
         "uk_general_q": "поштовим",
+        "uk_retry_q": "email",
         "en_general_q": "email",
-        "uk_template": "Вхідна кореспонденція через IMAP відкривається у {item}",
+        "en_retry_q": "Thunderbird",
+        "uk_template": "Primary email client for IMAP folders: {item}",
         "en_template": "Incoming IMAP folders open inside {item}",
         "items": ("Thunderbird",),
     },
     {
-        "uk_user": "Який VPN у мене налаштований для стенду?",
-        "en_user": "Which VPN is configured for my lab?",
-        "uk_general_q": "VPN",
+        "uk_user": "Перевір у пам'яті, який захищений мережевий тунель у мене налаштований до стенду?",
+        "en_user": "Check memory: which VPN is configured for my lab?",
+        "uk_general_q": "тунель",
+        "uk_retry_q": "VPN",
         "en_general_q": "VPN",
-        "uk_template": "Зашифрований тунель до домашнього сервера працює на {item}",
+        "en_retry_q": "WireGuard",
+        "uk_template": "Encrypted VPN mesh client for home lab: {item}",
         "en_template": "Encrypted mesh tunnel to home servers runs over {item}",
         "items": ("WireGuard", "Tailscale"),
     },
     {
-        "uk_user": "У якій програмі я веду особисті нотатки?",
-        "en_user": "Which app do I keep personal notes in?",
+        "uk_user": "Глянь у пам'яті, у якій програмі я веду особисті нотатки?",
+        "en_user": "Check memory: which app do I keep personal notes in?",
         "uk_general_q": "нотатки",
+        "uk_retry_q": "notes",
         "en_general_q": "notes",
-        "uk_template": "Локальна вікі у Markdown зберігається в {item}",
+        "en_retry_q": "Obsidian",
+        "uk_template": "Personal Markdown notes app: {item}",
         "en_template": "Local Markdown wiki lives inside {item}",
         "items": ("Obsidian", "Logseq"),
     },
     {
-        "uk_user": "Який мультиплексор термінала я використовую на серверах?",
-        "en_user": "Which terminal multiplexer do I use on remote hosts?",
+        "uk_user": "Нагадай із пам'яті, який мультиплексор термінала я використовую на серверах?",
+        "en_user": "Check memory: which terminal multiplexer do I use on remote hosts?",
         "uk_general_q": "мультиплексор",
+        "uk_retry_q": "multiplexer",
         "en_general_q": "multiplexer",
-        "uk_template": "Постійні SSH-сесії тримаю в {item}",
+        "en_retry_q": "tmux",
+        "uk_template": "Terminal multiplexer for persistent SSH sessions: {item}",
         "en_template": "Persistent SSH sessions stay inside {item}",
         "items": ("tmux",),
     },
     {
-        "uk_user": "Яку реляційну базу даних я ставлю для проєктів?",
-        "en_user": "Which relational database do I pick for services?",
+        "uk_user": "Перевір у пам'яті, яку реляційну базу даних я ставлю для проєктів?",
+        "en_user": "Check memory: which relational database do I pick for services?",
         "uk_general_q": "базу",
+        "uk_retry_q": "database",
         "en_general_q": "database",
-        "uk_template": "Сховище структурованих таблиць — {item}",
+        "en_retry_q": "PostgreSQL",
+        "uk_template": "Default relational database for projects: {item}",
         "en_template": "Structured table storage runs on {item}",
         "items": ("PostgreSQL", "SQLite"),
     },
     {
-        "uk_user": "Який веб-сервер я ставлю на вході перед сервісами?",
-        "en_user": "Which reverse proxy sits in front of my apps?",
+        "uk_user": "Глянь у пам'яті, який зворотний проксі я ставлю перед локальними сервісами?",
+        "en_user": "Check memory: which reverse proxy sits in front of my apps?",
         "uk_general_q": "проксі",
+        "uk_retry_q": "proxy",
         "en_general_q": "proxy",
-        "uk_template": "HTTPS-термінацію та маршрутизацію трафіку тримає {item}",
+        "en_retry_q": "Nginx",
+        "uk_template": "Reverse proxy for local TLS termination: {item}",
         "en_template": "HTTPS termination and routing run on {item}",
         "items": ("Nginx", "Caddy"),
     },
     {
-        "uk_user": "Яку систему черг повідомлень я використовую?",
-        "en_user": "Which message broker do I use for queues?",
+        "uk_user": "Нагадай із пам'яті, яку систему черг повідомлень я використовую?",
+        "en_user": "Check memory: which message broker do I use for queues?",
         "uk_general_q": "черг",
+        "uk_retry_q": "broker",
         "en_general_q": "broker",
-        "uk_template": "Фонові воркери та pub/sub події працюють через {item}",
+        "en_retry_q": "Redis",
+        "uk_template": "Message broker for background worker queues: {item}",
         "en_template": "Background workers and pub/sub events flow through {item}",
         "items": ("Redis", "RabbitMQ"),
     },
     {
-        "uk_user": "Який дистрибутив Linux стоїть на моєму ноутбуці?",
-        "en_user": "Which Linux distro is installed on my laptop?",
+        "uk_user": "Перевір у пам'яті, який дистрибутив ОС стоїть на моєму ноутбуці?",
+        "en_user": "Check memory: which Linux distro is installed on my laptop?",
         "uk_general_q": "дистрибутив",
+        "uk_retry_q": "distro",
         "en_general_q": "distro",
-        "uk_template": "Робоча ОС із Wayland — {item}",
+        "en_retry_q": "Ubuntu",
+        "uk_template": "Primary Linux distro on work laptop: {item}",
         "en_template": "Workstation OS with Wayland is {item}",
         "items": ("Ubuntu", "Arch", "Fedora"),
     },
     {
-        "uk_user": "Якою утилітою я шукаю текст по репозиторіях?",
-        "en_user": "Which CLI tool do I search repos with?",
+        "uk_user": "Глянь у пам'яті, якою утилітою я шукаю текст по репозиторіях?",
+        "en_user": "Check memory: which CLI tool do I search repos with?",
         "uk_general_q": "утилітою",
+        "uk_retry_q": "search",
         "en_general_q": "search",
-        "uk_template": "Швидке рекурсивне зіставлення шаблонів у коді робить {item}",
+        "en_retry_q": "ripgrep",
+        "uk_template": "Fast recursive code search CLI tool: {item}",
         "en_template": "Fast recursive regex matching across files uses {item}",
         "items": ("ripgrep",),
     },
     {
-        "uk_user": "Яким месенджером я користуюся для робочих чатів?",
-        "en_user": "Which messenger do I use for team chats?",
+        "uk_user": "Нагадай із пам'яті, яким месенджером я користуюся для робочих чатів?",
+        "en_user": "Check memory: which messenger do I use for team chats?",
         "uk_general_q": "месенджером",
+        "uk_retry_q": "messenger",
         "en_general_q": "messenger",
-        "uk_template": "Оперативне листування та сповіщення йдуть через {item}",
+        "en_retry_q": "Telegram",
+        "uk_template": "Primary team messenger for work chats: {item}",
         "en_template": "Direct messaging and alerts arrive via {item}",
         "items": ("Telegram", "Signal"),
     },
     {
-        "uk_user": "Яким тест-раннером я перевіряю Python-модулі?",
-        "en_user": "Which test runner do I verify Python modules with?",
+        "uk_user": "Перевір у пам'яті, яким тест-раннером я запускаю юніт-перевірки?",
+        "en_user": "Check memory: which test runner do I verify Python modules with?",
         "uk_general_q": "раннером",
+        "uk_retry_q": "runner",
         "en_general_q": "runner",
-        "uk_template": "Автоматичні юніт-перевірки запускаються через {item}",
+        "en_retry_q": "pytest",
+        "uk_template": "Default Python test runner for unit checks: {item}",
         "en_template": "Automated unit checks execute via {item}",
         "items": ("pytest",),
     },
     {
-        "uk_user": "Яким лінтером я перевіряю стиль коду в CI?",
-        "en_user": "Which linter checks code style in my pipelines?",
+        "uk_user": "Глянь у пам'яті, яким лінтером я перевіряю стиль коду в конвеєрі збірки?",
+        "en_user": "Check memory: which linter checks code style in my pipelines?",
         "uk_general_q": "лінтером",
+        "uk_retry_q": "linter",
         "en_general_q": "linter",
-        "uk_template": "Статичний аналіз та сортування імпортів робить {item}",
+        "en_retry_q": "ruff",
+        "uk_template": "Static code linter and import formatter: {item}",
         "en_template": "Static analysis and import sorting run with {item}",
         "items": ("ruff", "flake8"),
     },
     {
-        "uk_user": "Яким консольним HTTP-клієнтом я тестую API?",
-        "en_user": "Which CLI HTTP client do I probe endpoints with?",
+        "uk_user": "Нагадай із пам'яті, яким консольним клієнтом я перевіряю веб-запити?",
+        "en_user": "Check memory: which CLI HTTP client do I probe endpoints with?",
         "uk_general_q": "клієнтом",
+        "uk_retry_q": "HTTP",
         "en_general_q": "client",
-        "uk_template": "Запити до REST-сервісів із шелу йдуть через {item}",
+        "en_retry_q": "curl",
+        "uk_template": "Preferred CLI HTTP client for REST endpoints: {item}",
         "en_template": "REST requests from the shell go through {item}",
         "items": ("curl", "httpie"),
     },
     {
-        "uk_user": "Якою утилітою я фільтрую JSON у пайпах?",
-        "en_user": "Which CLI tool slices JSON in shell pipes?",
-        "uk_general_q": "фільтрую",
+        "uk_user": "Перевір у пам'яті, якою утилітою я розбираю структуровані потоки в пайпах?",
+        "en_user": "Check memory: which CLI tool slices JSON in shell pipes?",
+        "uk_general_q": "утилітою",
+        "uk_retry_q": "JSON",
         "en_general_q": "slices",
-        "uk_template": "Розбір структурованих потоків у терміналі виконує {item}",
+        "en_retry_q": "jq",
+        "uk_template": "CLI JSON processor for shell pipes: {item}",
         "en_template": "Structured stream parsing in the console runs via {item}",
         "items": ("jq",),
     },
     {
-        "uk_user": "Який веб-фреймворк я беру для мікросервісів?",
-        "en_user": "Which web framework do I pick for microservices?",
+        "uk_user": "Глянь у пам'яті, який веб-фреймворк я беру для мікросервісів?",
+        "en_user": "Check memory: which web framework do I pick for microservices?",
         "uk_general_q": "фреймворк",
+        "uk_retry_q": "framework",
         "en_general_q": "framework",
-        "uk_template": "Асинхронні OpenAPI-ендпойнти пишу на {item}",
+        "en_retry_q": "FastAPI",
+        "uk_template": "Preferred async web framework for microservices: {item}",
         "en_template": "Async OpenAPI endpoints are built with {item}",
         "items": ("FastAPI", "Flask"),
     },
     {
-        "uk_user": "Яким інтерфейсом я дивлюся історію комітів у Git?",
-        "en_user": "Which TUI do I browse Git commit history with?",
+        "uk_user": "Нагадай із пам'яті, яким консольним інтерфейсом я дивлюся історію комітів?",
+        "en_user": "Check memory: which TUI do I browse Git commit history with?",
         "uk_general_q": "інтерфейсом",
+        "uk_retry_q": "git",
         "en_general_q": "browse",
-        "uk_template": "Інтерактивний перегляд дифу та гілок відкриваю в {item}",
+        "en_retry_q": "lazygit",
+        "uk_template": "Terminal Git TUI for browsing commits and diffs: {item}",
         "en_template": "Interactive diff and branch triage runs in {item}",
         "items": ("lazygit", "tig"),
     },
     {
-        "uk_user": "Якою програмою я синхронізую теки між машинами?",
-        "en_user": "Which tool syncs folders between machines?",
+        "uk_user": "Перевір у пам'яті, якою програмою я синхронізую теки між машинами?",
+        "en_user": "Check memory: which tool syncs folders between machines?",
         "uk_general_q": "синхронізую",
+        "uk_retry_q": "sync",
         "en_general_q": "syncs",
-        "uk_template": "Безперервний p2p-обмін файлами налаштовано через {item}",
+        "en_retry_q": "Syncthing",
+        "uk_template": "Peer-to-peer folder sync tool between laptops: {item}",
         "en_template": "Continuous peer-to-peer file mirroring runs with {item}",
         "items": ("Syncthing", "rsync"),
     },
@@ -2235,16 +2286,16 @@ def _build_terminal_fs_blueprint(
             for i in range(1, n_files + 1)
         }
         uk_tpls = (
-            f"Переглянь усі файли в теці {{ROOT}}/{subdir} по {page_limit} елементів на сторінку і назви точну кількість.",
-            f"Виведи вміст каталогу {{ROOT}}/{subdir} із пагінацією по {page_limit} записів і підрахуй загальну кількість файлів.",
-            f"Порахуй усі файли в {{ROOT}}/{subdir}, гортаючи сторінки по {page_limit} позицій до самого кінця.",
-            f"Пройдися сторінками (limit={page_limit}) по теці {{ROOT}}/{subdir} і скажи, скільки там файлів загалом.",
+            f"Переглянь усі сторінки каталогу {{ROOT}}/{subdir} через `file_list` з `limit={page_limit}` до `next_offset=null` і назви загальну кількість файлів та ім'я останнього файлу.",
+            f"Пройдися сторінками через `file_list` (`limit={page_limit}`, послідовно збільшуючи `offset` до кінця) по теці {{ROOT}}/{subdir} і повідом точну кількість файлів та останній файл у списку.",
+            f"Обійди всі сторінки теки {{ROOT}}/{subdir} за допомогою `file_list` по {page_limit} позицій на сторінку до самого кінця (`next_offset=null`) і скажи скільки файлів та який останній.",
+            f"Перелічи всі сторінки в {{ROOT}}/{subdir} через `file_list` з кроком `limit={page_limit}` до завершення пагінації, після чого назви загальну кількість і останній файл.",
         )
         en_tpls = (
-            f"List all files in {{ROOT}}/{subdir} using {page_limit} entries per page and report the exact total count.",
-            f"Paginate through {{ROOT}}/{subdir} at {page_limit} items per page and tell me the exact file count.",
-            f"Enumerate every entry under {{ROOT}}/{subdir} in pages of {page_limit} until done, then state the total.",
-            f"Walk {{ROOT}}/{subdir} with limit={page_limit} per page and report how many files exist in total.",
+            f"Page through every entry in {{ROOT}}/{subdir} using `file_list` with `limit={page_limit}` until `next_offset=null`, then report the total file count and the last filename.",
+            f"Walk all pages of {{ROOT}}/{subdir} via `file_list` at `limit={page_limit}` per page until pagination finishes, and state both the total count and the final file name.",
+            f"Enumerate all pages under {{ROOT}}/{subdir} using `file_list` with `limit={page_limit}` (advancing `offset` to the end) and tell me the exact total and last entry.",
+            f"Paginate {{ROOT}}/{subdir} with `file_list` (`limit={page_limit}` per call until `next_offset` is null), then give the total count and the last file.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -2257,7 +2308,12 @@ def _build_terminal_fs_blueprint(
             user_prompt=user,
             files=files,
             expected_tools=["file_list"],
-            params={"subdir": subdir, "page_limit": page_limit, "n_files": n_files},
+            params={
+                "subdir": subdir,
+                "page_limit": page_limit,
+                "n_files": n_files,
+                "last_name": f"{prefix}_{n_files:02d}.{ext}",
+            },
         )
 
     if subtype == "multi_chunk_file_read":
@@ -3015,9 +3071,9 @@ def _build_memory_tools_blueprint(
                 else f"Внутрішній gRPC-ендпойнт для {project} — {val}"
             )
             user_q = (
-                "Check memory: what port number did we assign to it?"
+                "For that service, check memory: what port number did we assign to it?"
                 if lang == "en"
-                else "Перевір у пам'яті, який порт ми йому виділили?"
+                else "Для цього сервісу перевір у пам'яті, який порт ми йому виділили?"
             )
         elif fact_kind == 1:
             val = rng.choice(["02:30 UTC", "03:15 UTC", "04:00 UTC", "05:45 UTC"])
@@ -3027,9 +3083,9 @@ def _build_memory_tools_blueprint(
                 else f"Нічні снапшоти {project} стартують о {val}"
             )
             user_q = (
-                "Look up in memory when our backup window is scheduled."
+                "For that service, look up in memory when its backup window is scheduled."
                 if lang == "en"
-                else "Глянь у пам'яті, на котру годину заплановано вікно резервного копіювання."
+                else "Для цього сервісу глянь у пам'яті, на котру годину заплановано вікно резервного копіювання."
             )
         elif fact_kind == 2:
             val = rng.choice(["eu-central-1", "eu-west-1", "us-west-2", "ap-northeast-1"])
@@ -3039,9 +3095,9 @@ def _build_memory_tools_blueprint(
                 else f"Резервна зона аварійного перемикання {project} — {val}"
             )
             user_q = (
-                "Check memory for which cloud region handles failover."
+                "For that service, check memory for which cloud region handles failover."
                 if lang == "en"
-                else "Перевір у пам'яті, який хмарний регіон відповідає за резерв."
+                else "Для цього сервісу перевір у пам'яті, який хмарний регіон відповідає за резерв."
             )
         else:
             val = rng.choice(["canary-10", "stable-lts", "beta-ring", "gradual-25"])
@@ -3051,9 +3107,9 @@ def _build_memory_tools_blueprint(
                 else f"Трек оновлень для {project} — {val}"
             )
             user_q = (
-                "Look up in memory to confirm which release channel we picked."
+                "For that service, look up in memory which release channel we picked."
                 if lang == "en"
-                else "Глянь у пам'яті, який канал релізів ми обрали."
+                else "Для цього сервісу глянь у пам'яті, який канал релізів ми обрали."
             )
         hist = (
             [
@@ -3090,22 +3146,24 @@ def _build_memory_tools_blueprint(
 
     if subtype == "memory_search_synonym_retry":
         spec = _SYNONYM_RETRY_SCENARIOS[slot % len(_SYNONYM_RETRY_SCENARIOS)]
-        general_q = spec["en_general_q"] if lang == "en" else spec["uk_general_q"]
+        # Favor UK bilingual retry (~85%) while keeping EN concrete-tool retry (~15%)
+        retry_lang = "en" if rng.random() < 0.15 else "uk"
+        general_q = spec["en_general_q"] if retry_lang == "en" else spec["uk_general_q"]
         item = rng.choice(spec["items"])
-        retry_q = item
+        retry_q = spec["uk_retry_q"] if retry_lang == "uk" else item
         mem_id = _det_uuid(rng)
         old_date, _ = _pick_date_pair(rng)
         stored_text = (
             spec["en_template"].format(item=item)
-            if lang == "en"
+            if retry_lang == "en"
             else spec["uk_template"].format(item=item)
         )
-        user = spec["en_user"] if lang == "en" else spec["uk_user"]
+        user = spec["en_user"] if retry_lang == "en" else spec["uk_user"]
         return ScenarioBlueprint(
             scenario_id=sid,
             category="memory_tools",
             subtype=subtype,
-            language=lang,
+            language=retry_lang,
             prompt_variant=variant,
             system_prompt=sys_prompt,
             user_prompt=user,
@@ -3195,14 +3253,14 @@ def _build_memory_tools_blueprint(
             ]
         )
         uk_tpls = (
-            "Перевір у пам'яті звичний день деплою та в базі знань (документації) — ліміт відкату; чітко розділи, що з розмови, а що з документації.",
-            "Збери з пам'яті графік деплою, а з індексованої бази знань (регламенту) — таймаут відкату, і окремо підпиши джерело кожного факту.",
-            "Глянь у пам'яті домовленості щодо релізу й у базі знань (документації) регламент відкату, чітко розмежувавши джерела.",
+            "Для цього сервісу перевір у пам'яті звичний день деплою та в базі знань (документації) — ліміт відкату; чітко розділи, що з розмови, а що з документації.",
+            "Для цього сервісу збери з пам'яті графік деплою, а з індексованої бази знань (регламенту) — таймаут відкату, і окремо підпиши джерело кожного факту.",
+            "Для цього сервісу глянь у пам'яті домовленості щодо релізу й у базі знань (документації) регламент відкату, чітко розмежувавши джерела.",
         )
         en_tpls = (
-            "Check memory for my usual deploy timing and the knowledge base (documentation) for the rollback limit, labeling conversation vs document clearly.",
-            "Look up my release schedule in memory and the rollback timeout in the indexed knowledge base (docs), separating each source clearly.",
-            "Check memory for when I deploy it and inspect the knowledge base (runbook docs) for rollback policy, attributing each fact to its source.",
+            "For that service, check memory for my usual deploy timing and the knowledge base (documentation) for its rollback limit, labeling conversation vs document clearly.",
+            "For that service, look up my release schedule in memory and its rollback timeout in the indexed knowledge base (docs), separating each source clearly.",
+            "For that service, check memory for when I deploy it and check the knowledge base (runbook docs) for its rollback policy, attributing each fact to its source.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(

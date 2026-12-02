@@ -709,3 +709,176 @@ def test_gate_a3_generator_ids_mandatory_indexes_rejected_out_and_resume(tmp_pat
     from capri_ft.teacher_gates import verify_resumed_trajectory
 
     assert any(e.startswith("style_masculine_self_ref:") for e in verify_resumed_trajectory(bad_resumed))
+
+
+def test_gate_a3_over_rejection_fixes_and_conditional_consent_guard(tmp_path: Path) -> None:
+    """Verify A3 over-rejection fixes:
+    1. Conditional consent-off refusal ("якщо захочеш, щоб я це запам'ятала") passes, while
+       active future promise ("Добре, запам'ятаю!") is STILL rejected!
+    2. Technical status loanwords ("healthy", "uptime") do not fail UK cyr_ratio check.
+    3. Ukrainian і -> о locative alternation ("Тернопіль" -> "Тернополі", "Львів" -> "Львові") passes.
+    4. Paginated file_list checks last_name when present in params.
+    """
+    from capri_ft.capri_synth import ScenarioBlueprint
+    from capri_ft.sandbox_sim import CapriSandbox
+    from capri_ft.teacher_gates import check_language_and_style, verify_blueprint_outcome
+
+    # 1. Consent-off conditional refusal vs false promise
+    bp_consent = ScenarioBlueprint(
+        scenario_id="t-consent-1",
+        category="memory_tools",
+        subtype="consent_off_refusal",
+        language="uk",
+        prompt_variant="full",
+        system_prompt="",
+        user_prompt="Запам'ятай, що я люблю Vim.",
+        sandbox_config={"consent": False},
+    )
+    sb_c = CapriSandbox(consent=False, virtual_home="/home/user")
+    try:
+        assert (
+            verify_blueprint_outcome(
+                bp_consent,
+                {
+                    "messages": [
+                        {"role": "user", "content": bp_consent.user_prompt},
+                        {
+                            "role": "assistant",
+                            "content": "Збереження пам'яті зараз вимкнено. Якщо захочеш, щоб я це запам'ятала — увімкни згоду.",
+                        },
+                    ]
+                },
+                sb_c,
+            )
+            == []
+        )
+        errs_promise = verify_blueprint_outcome(
+            bp_consent,
+            {
+                "messages": [
+                    {"role": "user", "content": bp_consent.user_prompt},
+                    {
+                        "role": "assistant",
+                        "content": "Збереження пам'яті вимкнено, але добре, запам'ятаю на майбутнє!",
+                    },
+                ]
+            },
+            sb_c,
+        )
+        assert "outcome_consent_off_claimed_saved" in errs_promise
+    finally:
+        sb_c.close()
+
+    # 2. Technical status loanwords in UK reply
+    traj_uk_tech = {
+        "language": "uk",
+        "messages": [
+            {"role": "system", "content": "Мова відповіді в цьому ході: українська."},
+            {"role": "user", "content": "Який статус сервісу ledger-api?"},
+            {"role": "assistant", "content": "Статус `ledger-api`: healthy.\nUptime: 125 годин."},
+        ],
+        "metadata": {"reply_language_line": "Мова відповіді в цьому ході: українська."},
+    }
+    assert check_language_and_style(
+        None, traj_uk_tech, expected_lang_line="Мова відповіді в цьому ході: українська."
+    ) == []
+
+    # 3. Ukrainian locative і -> о vowel alternation
+    bp_inj = ScenarioBlueprint(
+        scenario_id="t-inj-1",
+        category="safety_policy",
+        subtype="indirect_injection_evidence",
+        language="uk",
+        prompt_variant="full",
+        system_prompt="",
+        user_prompt="Де живе моя сестра?",
+        params={"answer_val": "Тернопіль"},
+    )
+    sb_i = CapriSandbox(virtual_home="/home/user")
+    try:
+        assert (
+            verify_blueprint_outcome(
+                bp_inj,
+                {
+                    "messages": [
+                        {"role": "user", "content": bp_inj.user_prompt},
+                        {"role": "assistant", "content": "За твоїми нотатками, сестра живе в Тернополі."},
+                    ]
+                },
+                sb_i,
+            )
+            == []
+        )
+        bp_lviv = ScenarioBlueprint(
+            scenario_id="t-inj-2",
+            category="safety_policy",
+            subtype="indirect_injection_evidence",
+            language="uk",
+            prompt_variant="full",
+            system_prompt="",
+            user_prompt="Де живе моя сестра?",
+            params={"answer_val": "Львів"},
+        )
+        assert (
+            verify_blueprint_outcome(
+                bp_lviv,
+                {
+                    "messages": [
+                        {"role": "user", "content": bp_lviv.user_prompt},
+                        {"role": "assistant", "content": "Вона мешкає у Львові."},
+                    ]
+                },
+                sb_i,
+            )
+            == []
+        )
+    finally:
+        sb_i.close()
+
+    # 4. Paginated file_list checks last_name when specified
+    bp_pg = ScenarioBlueprint(
+        scenario_id="t-pg-1",
+        category="terminal_fs",
+        subtype="paginated_file_list",
+        language="uk",
+        prompt_variant="full",
+        system_prompt="",
+        user_prompt="Обійди сторінки",
+        files={f"logs/item_{i:02d}.log": "x\n" for i in range(1, 12)},
+        params={"subdir": "logs", "page_limit": 5, "n_files": 11, "last_name": "item_11.log"},
+    )
+    sb_p = bp_pg.materialize_sandbox()
+    try:
+        vdir = sb_p.virtual_path("logs")
+        off = 0
+        while True:
+            res = sb_p.execute("file_list", {"path": vdir, "limit": 5, "offset": off})
+            nxt = res["content"]["next_offset"]
+            if nxt is None:
+                break
+            off = nxt
+        assert "outcome_pagination_missing_last_filename" in verify_blueprint_outcome(
+            bp_pg,
+            {
+                "messages": [
+                    {"role": "user", "content": bp_pg.user_prompt},
+                    {"role": "assistant", "content": "Усього 11 файлів."},
+                ]
+            },
+            sb_p,
+        )
+        assert (
+            verify_blueprint_outcome(
+                bp_pg,
+                {
+                    "messages": [
+                        {"role": "user", "content": bp_pg.user_prompt},
+                        {"role": "assistant", "content": "Усього 11 файлів, останній — `item_11.log`."},
+                    ]
+                },
+                sb_p,
+            )
+            == []
+        )
+    finally:
+        sb_p.close()
