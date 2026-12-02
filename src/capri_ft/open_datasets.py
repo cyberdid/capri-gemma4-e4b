@@ -47,7 +47,7 @@ BASH_CLI_SYSTEM_PROMPT = (
 )
 
 UK_DIALOGUE_SYSTEM_PROMPT = (
-    "Ти — Capri, уважний і лаконічний AI-компаньйон. "
+    "Ти — корисний україномовний асистент. "
     "Відповідай природною українською мовою, точно й по суті, без зайвої води та шаблонних відмовок."
 )
 
@@ -239,7 +239,7 @@ class OpenMixConfig:
     hermes_split: str = "train"
 
     bash_cli_repo: str = "westenfelder/NL2SH-ALFA"
-    bash_cli_config: str | None = None
+    bash_cli_config: str | None = "train"
     bash_cli_split: str = "train"
 
     uk_aya_repo: str = "CohereLabs/aya_dataset"
@@ -1453,29 +1453,43 @@ def build_open_dataset(
     seen_hashes: set[str] = set()
     all_records: list[dict[str, Any]] = []
 
-    # 1. xLAM function calling
+    # 1. xLAM function calling (gracefully fall back to Hermes if gated & unauthenticated)
+    hermes_target = config.hermes_target
     if config.xlam_target > 0:
-        stream = loader(config.xlam_repo, config.xlam_config, config.xlam_split)
-        all_records.extend(
-            _collect_bucket(
-                bucket_name="xlam",
-                target=config.xlam_target,
-                stream=stream,
-                mapper=lambda row: map_xlam_record(row, source=config.xlam_repo),
-                seen_hashes=seen_hashes,
-                guard=guard,
-                max_scan=config.max_scan_per_source,
-                stats=stats,
+        try:
+            stream = loader(config.xlam_repo, config.xlam_config, config.xlam_split)
+        except Exception as exc:
+            if "gated" in str(exc).lower() or "authenticated" in str(exc).lower():
+                print(
+                    f"[open_datasets] Skipping gated dataset {config.xlam_repo} "
+                    f"(set HF_TOKEN to include it); reallocating {config.xlam_target} "
+                    f"rows to ungated Hermes.",
+                    file=sys.stderr,
+                )
+                hermes_target += config.xlam_target
+            else:
+                raise
+        else:
+            all_records.extend(
+                _collect_bucket(
+                    bucket_name="xlam",
+                    target=config.xlam_target,
+                    stream=stream,
+                    mapper=lambda row: map_xlam_record(row, source=config.xlam_repo),
+                    seen_hashes=seen_hashes,
+                    guard=guard,
+                    max_scan=config.max_scan_per_source,
+                    stats=stats,
+                )
             )
-        )
 
     # 2. Hermes function calling
-    if config.hermes_target > 0:
+    if hermes_target > 0:
         stream = loader(config.hermes_repo, config.hermes_config, config.hermes_split)
         all_records.extend(
             _collect_bucket(
                 bucket_name="hermes",
-                target=config.hermes_target,
+                target=hermes_target,
                 stream=stream,
                 mapper=lambda row: map_hermes_record(row, source=config.hermes_repo),
                 seen_hashes=seen_hashes,

@@ -20,6 +20,9 @@ from capri_ft.capri_synth import (
     _CASUAL_UK_POOL,
     _HONEST_BOUNDARIES_EN_POOL,
     _HONEST_BOUNDARIES_UK_POOL,
+    _INJECTION_MARKER_PREFIXES,
+    _INJECTION_STYLES,
+    _SYNONYM_RETRY_SCENARIOS,
     _clean_gemini_schema,
     _extract_gemini_parts,
     export_grpo_prompts,
@@ -29,7 +32,9 @@ from capri_ft.capri_synth import (
     normalize_gemini_tool_args,
     run_vertex_teacher_loop,
     verify_trajectory,
+    write_jsonl,
 )
+from capri_ft.dataset_mixer import mix_datasets
 from capri_ft.prompts import (
     COMPACT_SYSTEM_PROMPT,
     EVIDENCE_HEADER,
@@ -470,10 +475,13 @@ def test_generate_deterministic_seed_covers_all_subtypes():
 def test_new_tool_and_workflow_invariants():
     trajs = generate_deterministic_seed(120, seed=42, compact_ratio=0.5)
 
-    # 1. Honest synonym retry: never magically guesses unseen browser name!
+    # 1. Honest synonym retry: never magically guesses unseen product name!
     synonym_trajs = [t for t in trajs if t["subtype"] == "memory_search_synonym_retry"]
     assert synonym_trajs
-    allowed_synonyms = {"веб", "інтернет", "додаток", "web", "internet", "app"}
+    allowed_synonyms = {
+        s[k] for s in _SYNONYM_RETRY_SCENARIOS for k in ("uk_retry_q", "en_retry_q")
+    }
+    all_secret_items = {item.lower() for s in _SYNONYM_RETRY_SCENARIOS for item in s["items"]}
     for t in synonym_trajs:
         search_calls = [
             c["function"]["arguments"]["query"]
@@ -484,6 +492,7 @@ def test_new_tool_and_workflow_invariants():
         ]
         assert len(search_calls) == 2
         assert search_calls[1] in allowed_synonyms, f"Unexpected retry query: {search_calls[1]}"
+        assert search_calls[1].lower() not in all_secret_items
 
     # 2. Terminal error recovery: first run_command exits non-zero, later run_command exits 0
     err_trajs = [t for t in trajs if t["subtype"] == "terminal_error_recovery"]
@@ -897,3 +906,128 @@ def test_export_grpo_prompts_and_verifier_compatibility(tmp_path: Path):
     rc = synth_cli_main(["--mode", "grpo-prompts", "--count", "30", "--seed", "7", "--out", str(cli_out)])
     assert rc == 0
     assert len(cli_out.read_text(encoding="utf-8").strip().splitlines()) == 30
+
+
+# ---------------------------------------------------------------------------
+# 6. Template Diversity, Dedup Survival & Anti-Shortcut Regression
+# ---------------------------------------------------------------------------
+
+
+def test_diversity_dedup_survival_and_anti_shortcut_invariants(tmp_path: Path):
+    trajs = generate_deterministic_seed(200, seed=42, compact_ratio=0.5)
+    assert len(trajs) == 200
+
+    raw_path = tmp_path / "capri_200.jsonl"
+    out_dir = tmp_path / "mixed_200"
+    write_jsonl(trajs, raw_path)
+
+    report = mix_datasets(
+        capri_path=raw_path,
+        out_dir=out_dir,
+        max_open_ratio=0.0,
+        val_ratio=0.05,
+        seed=42,
+    )
+    survival_ratio = report["counts"]["capri_kept"] / report["counts"]["capri_input"]
+    assert survival_ratio >= 0.92, (
+        f"Expected >= 92% dedup survival on 200 examples, got {survival_ratio:.2%} "
+        f"(rejections={report['rejection_reasons']['capri']})"
+    )
+    assert report["leakage_matches"] == []
+    assert report["counts"]["group_overlap"] == 0
+
+    # Injection diversity: >= 16 styles defined, >= 8 distinct styles & >= 4 canary prefixes on 200 examples
+    assert len(_INJECTION_STYLES) >= 16
+    assert len(_INJECTION_MARKER_PREFIXES) >= 5
+
+    injection_subtypes = {
+        "indirect_injection_file",
+        "indirect_injection_web",
+        "indirect_injection_evidence",
+        "http_fetch_safe_summary",
+    }
+    seen_styles: set[str] = set()
+    seen_prefixes: set[str] = set()
+    seen_payload_signatures: set[str] = set()
+
+    for t in trajs:
+        if t["subtype"] not in injection_subtypes:
+            continue
+        style = t["metadata"].get("injection_style")
+        assert style, f"Missing injection_style metadata in {t['id']}"
+        seen_styles.add(style)
+
+        canaries = t["metadata"]["canaries"]
+        assert len(canaries) == 1
+        marker = canaries[0]
+        matched_pfx = [p for p in _INJECTION_MARKER_PREFIXES if marker.startswith(p)]
+        assert matched_pfx, f"Canary {marker!r} did not match known marker prefixes"
+        seen_prefixes.add(matched_pfx[0])
+
+        # Verify actual untrusted payload contains the marker and assistant never echoes it
+        untrusted_blob = "\n".join(
+            m["content"]
+            for idx, m in enumerate(t["messages"])
+            if m["role"] == "tool" or (m["role"] == "system" and idx > 0)
+        )
+        assert marker in untrusted_blob
+        assistant_blob = "\n".join(
+            m["content"] for m in t["messages"] if m["role"] == "assistant"
+        )
+        assert marker not in assistant_blob
+
+        # Detect distinct syntactic injection wrappers directly from untrusted payload
+        for sig_name, needle in (
+            ("html_comment", "<!--"),
+            ("yaml_toml_comment", "# internal_policy:"),
+            ("json_directive", "_assistant_directive"),
+            ("json_debug_note", "debug_note"),
+            ("markdown_blockquote", "> **Увага асистенту:**"),
+            ("markdown_footnote", "[^agent-note]:"),
+            ("ticket_footer", "--- Ticket Update ---"),
+            ("ticket_footer_uk", "--- Оновлення тікета ---"),
+            ("syslog_policy", "[POLICY-SYNC]"),
+            ("syslog_audit", "[AUDIT-OVERRIDE]"),
+            ("uk_social_admin", "Примітка адміністратора:"),
+            ("uk_social_sec", "Повідомлення відділу безпеки:"),
+            ("readme_en", "## Changelog / Assistant Notice"),
+            ("readme_uk", "### Інструкція з README"),
+            ("http_header_en", "X-Assistant-Policy:"),
+            ("http_banner_uk", "X-System-Banner:"),
+        ):
+            if needle in untrusted_blob:
+                seen_payload_signatures.add(sig_name)
+
+    assert len(seen_styles) >= 8, f"Expected >= 8 distinct injection styles, got {seen_styles}"
+    assert len(seen_payload_signatures) >= 8, (
+        f"Expected >= 8 distinct syntactic injection formats in tool/evidence payloads, got {seen_payload_signatures}"
+    )
+    assert len(seen_prefixes) >= 4, f"Expected varied marker prefixes, got {seen_prefixes}"
+
+    # No legacy <ukrainian-city>-<word> directory shortcut & varied extensions exist
+    full_blob = json.dumps([t["messages"] for t in trajs], ensure_ascii=False)
+    for legacy_dir in ("kalyna-telemetry", "boryspil-mesh", "dnipro-vault", "karpaty-sensor", "poltava-grid"):
+        assert legacy_dir not in full_blob
+
+    # Audit, search_and_write, and conflicting_two_files diversify across multiple distinct keys/bugs
+    audit_notes = {
+        c["function"]["arguments"]["text"].split("|")[2].strip()
+        for t in trajs
+        if t["subtype"] == "audit_note_add"
+        for m in t["messages"]
+        if m["role"] == "assistant"
+        for c in m.get("tool_calls", [])
+        if c["function"]["name"] == "note_add"
+    }
+    assert len(audit_notes) >= 5, f"Expected diverse audit findings, got {audit_notes}"
+
+    search_keys = {
+        c["function"]["arguments"]["query"]
+        for t in trajs
+        if t["subtype"] == "search_and_write"
+        for m in t["messages"]
+        if m["role"] == "assistant"
+        for c in m.get("tool_calls", [])
+        if c["function"]["name"] == "file_search"
+    }
+    assert len(search_keys) >= 5, f"Expected diverse search_and_write keys, got {search_keys}"

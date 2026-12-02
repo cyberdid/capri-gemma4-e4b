@@ -55,7 +55,7 @@ VALID_QUANTS = (
 @dataclass(frozen=True)
 class ExportGGUFConfig:
     base_model: str
-    adapter_path: str
+    adapter_path: str | None
     run_name: str
     output_dir: str
     llama_cpp_dir: str
@@ -74,8 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     parser.add_argument(
         "--adapter-path",
-        required=True,
-        help="Local path or gs:// URI to trained LoRA adapter directory.",
+        default=None,
+        help="Optional local path or gs:// URI to trained LoRA adapter directory. "
+        "Omit to export the untuned base model directly (apples-to-apples baseline).",
     )
     parser.add_argument(
         "--run-name",
@@ -319,31 +320,40 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Resolve adapter locally (pull from GCS if needed)
-    if cfg.adapter_path.startswith("gs://"):
-        adapter_local = out_dir / "_adapter_download"
-        adapter_local.mkdir(parents=True, exist_ok=True)
-        gcs_cp(cfg.adapter_path.rstrip("/") + "/*", str(adapter_local), recursive=True)
-    else:
-        adapter_local = Path(cfg.adapter_path)
-        if not adapter_local.exists():
-            raise FileNotFoundError(f"Adapter path not found: {cfg.adapter_path}")
+    adapter_local: Path | None = None
+    if cfg.adapter_path:
+        if cfg.adapter_path.startswith("gs://"):
+            adapter_local = out_dir / "_adapter_download"
+            adapter_local.mkdir(parents=True, exist_ok=True)
+            gcs_cp(cfg.adapter_path.rstrip("/") + "/*", str(adapter_local), recursive=True)
+        else:
+            adapter_local = Path(cfg.adapter_path)
+            if not adapter_local.exists():
+                raise FileNotFoundError(f"Adapter path not found: {cfg.adapter_path}")
 
-    # 2. Load BF16 base + merge LoRA
+    # 2. Load BF16 base (+ merge LoRA when adapter_path is provided)
     print(f"[EXPORT] Loading BF16 base model: {cfg.base_model}")
     base_model = AutoModelForMultimodalLM.from_pretrained(
         cfg.base_model,
         dtype=torch.bfloat16,
         device_map="auto",
     )
-    print(f"[EXPORT] Merging LoRA adapter from: {adapter_local}")
-    peft_model = PeftModel.from_pretrained(base_model, str(adapter_local))
-    merged_model = peft_model.merge_and_unload()
+    peft_model = None
+    if adapter_local is not None:
+        print(f"[EXPORT] Merging LoRA adapter from: {adapter_local}")
+        peft_model = PeftModel.from_pretrained(base_model, str(adapter_local))
+        merged_model = peft_model.merge_and_unload()
+    else:
+        print("[EXPORT] Exporting untuned base model (no LoRA adapter)")
+        merged_model = base_model
 
     merged_dir.mkdir(parents=True, exist_ok=True)
     merged_model.save_pretrained(str(merged_dir), safe_serialization=True)
 
     processor = AutoProcessor.from_pretrained(
-        str(adapter_local) if (adapter_local / "tokenizer.json").exists() else cfg.base_model
+        str(adapter_local)
+        if adapter_local is not None and (adapter_local / "tokenizer.json").exists()
+        else cfg.base_model
     )
     processor.save_pretrained(str(merged_dir))
 
