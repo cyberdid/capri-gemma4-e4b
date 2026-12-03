@@ -163,12 +163,157 @@ def verify_export_bundle_checksums(bundle_dir: Path) -> dict[str, Any]:
     return {"gguf_files": gguf_files, "verified_files": entries}
 
 
+def should_install_torch(
+    *,
+    installed_version: str | None,
+    cuda_available: bool,
+    cuda_version: str | None,
+) -> bool:
+    """Return True unless the runtime ALREADY has the pinned CUDA-enabled torch build
+    (NEVER accepts a ``+cpu`` wheel or a CUDA-less build!).
+    """
+    if not installed_version:
+        return True
+    ver_s = str(installed_version)
+    if "+cpu" in ver_s.lower():
+        return True
+    if not cuda_available or not cuda_version:
+        return True
+    return ver_s.split("+", 1)[0] != PINNED_TORCH_VERSION
+
+
+def run_cuda_preflight(
+    *,
+    expected_pins: Sequence[str] = PINNED_COLAB_PACKAGES,
+    expected_torch_version: str = PINNED_TORCH_VERSION,
+    require_4bit_override: bool | None = None,
+) -> dict[str, Any]:
+    """Fail-closed CUDA + BF16 + SDPA + pinned-imports + conditional bitsandbytes preflight.
+
+    Must pass on the target Colab GPU runtime BEFORE SFT training starts.
+    Rejects ``torch ...+cpu``, verifies real CUDA BF16 matmul and Gemma-4-shaped SDPA forward,
+    verifies exact pinned library versions, and tests a real CUDA ``bitsandbytes`` NF4 op
+    whenever the GPU tier uses 4-bit QLoRA (e.g. L4 / <36 GiB VRAM).
+    """
+    import importlib
+    import importlib.metadata as importlib_metadata
+    import torch
+    import torch.nn.functional as F
+
+    torch_ver = str(getattr(torch, "__version__", ""))
+    cuda_ver = getattr(getattr(torch, "version", None), "cuda", None)
+    if "+cpu" in torch_ver.lower():
+        raise RuntimeError(f"CUDA_PREFLIGHT_FAILED: CPU-only torch wheel rejected ({torch_ver})")
+    if not cuda_ver:
+        raise RuntimeError(f"CUDA_PREFLIGHT_FAILED: torch has no CUDA build (version={torch_ver}, cuda={cuda_ver!r})")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        raise RuntimeError(
+            f"CUDA_PREFLIGHT_FAILED: torch.cuda.is_available() is False (version={torch_ver}, cuda={cuda_ver})"
+        )
+    if torch_ver.split("+", 1)[0] != expected_torch_version:
+        raise RuntimeError(
+            f"CUDA_PREFLIGHT_FAILED: torch version mismatch: expected {expected_torch_version}, got {torch_ver}"
+        )
+
+    gpu_name = str(torch.cuda.get_device_name(0))
+    props = torch.cuda.get_device_properties(0)
+    vram_gib = round(float(props.total_memory) / (1024.0**3), 2)
+
+    # 1. Real BF16 matmul on GPU
+    a = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
+    c = torch.matmul(a, b)
+    torch.cuda.synchronize()
+    if c.dtype != torch.bfloat16 or not bool(torch.isfinite(c).all().item()):
+        raise RuntimeError("CUDA_PREFLIGHT_FAILED: GPU BF16 matmul produced invalid/non-finite output")
+
+    # 2. Real SDPA forward on GPU (Gemma 4 sliding head_dim=256 GQA + causal)
+    q = torch.randn((1, 4, 64, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 1, 64, 256), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn((1, 1, 64, 256), device="cuda", dtype=torch.bfloat16)
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+    torch.cuda.synchronize()
+    if tuple(out.shape) != tuple(q.shape) or not bool(torch.isfinite(out).all().item()):
+        raise RuntimeError("CUDA_PREFLIGHT_FAILED: GPU SDPA forward produced invalid/non-finite output")
+
+    # 3. Verify pinned ML library imports & exact versions
+    pin_map: dict[str, str] = {}
+    for spec in expected_pins:
+        if "==" in spec:
+            pkg, ver = spec.split("==", 1)
+            pin_map[pkg.lower()] = ver
+
+    checked_versions: dict[str, str] = {"torch": torch_ver}
+    for mod_name, dist_name in (
+        ("transformers", "transformers"),
+        ("peft", "peft"),
+        ("trl", "trl"),
+        ("accelerate", "accelerate"),
+        ("datasets", "datasets"),
+    ):
+        importlib.import_module(mod_name)
+        inst_ver = importlib_metadata.version(dist_name)
+        checked_versions[dist_name] = inst_ver
+        exp_ver = pin_map.get(dist_name)
+        if exp_ver and inst_ver != exp_ver:
+            raise RuntimeError(
+                f"CUDA_PREFLIGHT_FAILED: {dist_name} version mismatch: expected {exp_ver}, got {inst_ver}"
+            )
+    # Verify core training classes import cleanly
+    from peft import LoraConfig, get_peft_model  # noqa: F401
+    from transformers import AutoModelForMultimodalLM, AutoProcessor  # noqa: F401
+    from trl import SFTConfig, SFTTrainer  # noqa: F401
+
+    # 4. Conditional bitsandbytes CUDA op check (required ONLY for L4 / 4-bit tiers, vram < 36 GiB)
+    needs_4bit = (vram_gib < 36.0) if require_4bit_override is None else bool(require_4bit_override)
+    bnb_info: dict[str, Any] = {"required": needs_4bit, "checked": False}
+    if needs_4bit:
+        import bitsandbytes as bnb
+
+        bnb_ver = importlib_metadata.version("bitsandbytes")
+        checked_versions["bitsandbytes"] = bnb_ver
+        exp_bnb = pin_map.get("bitsandbytes")
+        if exp_bnb and bnb_ver != exp_bnb:
+            raise RuntimeError(
+                f"CUDA_PREFLIGHT_FAILED: bitsandbytes version mismatch: expected {exp_bnb}, got {bnb_ver}"
+            )
+        lin4 = bnb.nn.Linear4bit(
+            64,
+            64,
+            bias=False,
+            compute_dtype=torch.bfloat16,
+            quant_type="nf4",
+            compress_statistics=True,
+        ).to("cuda")
+        x4 = torch.randn((2, 64), device="cuda", dtype=torch.bfloat16)
+        y4 = lin4(x4)
+        torch.cuda.synchronize()
+        if not bool(torch.isfinite(y4).all().item()):
+            raise RuntimeError("CUDA_PREFLIGHT_FAILED: bitsandbytes Linear4bit CUDA op produced non-finite output")
+        bnb_info["checked"] = True
+        bnb_info["version"] = bnb_ver
+    else:
+        bnb_info["skipped_reason"] = "bf16_tier_no_4bit"
+
+    return {
+        "passed": True,
+        "gpu_name": gpu_name,
+        "vram_gib": vram_gib,
+        "cuda_version": str(cuda_ver),
+        "bf16_matmul_ok": True,
+        "sdpa_forward_ok": True,
+        "bitsandbytes": bnb_info,
+        "versions": checked_versions,
+    }
+
+
 def write_stage_c_status(
     status_path: Path,
     *,
     status: str,
     exit_code: int,
     gcs_status_uri: str | None = None,
+    canonical_gcs_status_uri: str | None = None,
     details: dict[str, Any] | None = None,
     log_fh: Any = None,
 ) -> dict[str, Any]:
@@ -187,8 +332,11 @@ def write_stage_c_status(
     if log_fh is not None:
         log_fh.write(marker)
         log_fh.flush()
-    if gcs_status_uri:
-        subprocess.run(["gcloud", "storage", "cp", str(status_path), gcs_status_uri], check=False)
+    uploaded: set[str] = set()
+    for uri in (gcs_status_uri, canonical_gcs_status_uri):
+        if uri and uri not in uploaded:
+            subprocess.run(["gcloud", "storage", "cp", str(status_path), uri], check=False)
+            uploaded.add(uri)
     return payload
 
 
@@ -305,19 +453,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-file", default="/content/STAGE_C_STOP_FOR_EXPORT")
     p.add_argument("--status-gcs-uri", default=None)
     p.add_argument("--skip-export", action="store_true")
+    p.add_argument("--run-preflight-only", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.run_preflight_only:
+        res = run_cuda_preflight()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
     gcs_root = args.gcs_root.rstrip("/")
     train_uri = args.train_uri or f"{gcs_root}/data/stage_B/final/train.jsonl"
     val_uri = args.val_uri or f"{gcs_root}/data/stage_B/final/val.jsonl"
     sft_gcs_uri = f"{gcs_root}/runs/{args.run_name}"
     export_gcs_uri = f"{gcs_root}/exports/{args.run_name}"
     gcs_log_uri = f"{gcs_root}/logs/{args.run_name}.log"
-    gcs_status_uri = args.status_gcs_uri or f"{sft_gcs_uri}/stage_c_status.json"
+    canonical_status_uri = f"{sft_gcs_uri}/stage_c_status.json"
+    gcs_status_uri = args.status_gcs_uri or canonical_status_uri
 
     plan = {
         "stage": "stage_C",
@@ -386,18 +541,69 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_fh.write(f"[STAGE_B_SHA256_OK] {json.dumps(hash_check, ensure_ascii=False)}\n")
             log_fh.flush()
 
-            # 2. Install exact tested package pins matching local .venv (NEVER unpinned --upgrade!)
-            need_torch = True
+            # 2. Install exact tested package pins matching local .venv (NEVER unpinned --upgrade, NEVER accept +cpu!)
+            inst_torch_ver: str | None = None
+            inst_cuda_ok = False
+            inst_cuda_ver: str | None = None
             try:
                 import torch as _t
 
-                if str(getattr(_t, "__version__", "")).split("+")[0] == PINNED_TORCH_VERSION:
-                    need_torch = False
+                inst_torch_ver = str(getattr(_t, "__version__", ""))
+                inst_cuda_ok = bool(_t.cuda.is_available())
+                inst_cuda_ver = getattr(getattr(_t, "version", None), "cuda", None)
             except ImportError:
-                need_torch = True
+                pass
+            need_torch = should_install_torch(
+                installed_version=inst_torch_ver,
+                cuda_available=inst_cuda_ok,
+                cuda_version=inst_cuda_ver,
+            )
             deps_cmd = build_pip_install_cmd(sys.executable, include_torch=need_torch)
             if _stream_cmd(deps_cmd, "PIP_INSTALL_PINNED", log_fh) != 0:
                 raise RuntimeError("Pinned pip install failed")
+
+            # 2b. Mandatory CUDA preflight BEFORE SFT (rejects +cpu torch, verifies GPU BF16 matmul,
+            # SDPA forward, exact pinned imports, and bitsandbytes CUDA op on 4-bit/L4 tiers)
+            preflight_out_path = Path("/content/cuda_preflight.json")
+            preflight_cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--run-preflight-only",
+            ]
+            pf_proc = subprocess.run(preflight_cmd, capture_output=True, text=True)
+            log_fh.write(f"\n===== [CUDA_PREFLIGHT] rc={pf_proc.returncode} =====\n")
+            if pf_proc.stdout:
+                log_fh.write(pf_proc.stdout)
+            if pf_proc.stderr:
+                log_fh.write(pf_proc.stderr)
+            log_fh.flush()
+            if pf_proc.returncode != 0:
+                reason = (pf_proc.stderr or pf_proc.stdout or "unknown preflight failure").strip().splitlines()[-1]
+                raise RuntimeError(f"CUDA preflight failed: {reason}")
+            preflight_info = json.loads(pf_proc.stdout)
+            preflight_out_path.write_text(
+                json.dumps(preflight_info, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["gcloud", "storage", "cp", str(preflight_out_path), f"{sft_gcs_uri}/cuda_preflight.json"],
+                check=False,
+            )
+            # Publish live RUNNING status right after preflight succeeds (for external monitoring)
+            write_stage_c_status(
+                STATUS_PATH,
+                status="RUNNING",
+                exit_code=0,
+                gcs_status_uri=None,
+                canonical_gcs_status_uri=canonical_status_uri,
+                details={
+                    "run_name": args.run_name,
+                    "phase": "training",
+                    "preflight": preflight_info,
+                    "stage_b_verified_sha256": hash_check["verified_sha256"],
+                },
+                log_fh=log_fh,
+            )
 
             # 3. Run Stage C SFT training
             sft_out_dir = Path("/content/outputs") / args.run_name
@@ -435,6 +641,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     status="FALLBACK_CHEAPER_GPU",
                     exit_code=43,
                     gcs_status_uri=gcs_status_uri,
+                    canonical_gcs_status_uri=canonical_status_uri,
                     details={"run_name": args.run_name, "reason": "5_step_forecast_exceeded_budget"},
                     log_fh=log_fh,
                 )
@@ -491,6 +698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             status="FALLBACK_CHEAPER_GPU",
                             exit_code=43,
                             gcs_status_uri=gcs_status_uri,
+                            canonical_gcs_status_uri=canonical_status_uri,
                             details={"run_name": args.run_name, "reason": "5_step_forecast_exceeded_budget_oom_safe"},
                             log_fh=log_fh,
                         )
@@ -547,6 +755,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 status="DONE",
                 exit_code=0,
                 gcs_status_uri=gcs_status_uri,
+                canonical_gcs_status_uri=canonical_status_uri,
                 details={
                     "run_name": args.run_name,
                     "adapter_gcs_uri": adapter_gcs_uri,
@@ -554,6 +763,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "best_model_checkpoint": manifest.get("best_model_checkpoint"),
                     "best_eval_loss": manifest.get("best_eval_loss"),
                     "stage_b_verified_sha256": hash_check["verified_sha256"],
+                    "preflight": preflight_info,
                     "export_bundle": export_info,
                 },
                 log_fh=log_fh,
@@ -571,6 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     status="FAILED",
                     exit_code=rc_final if rc_final != 0 else 1,
                     gcs_status_uri=gcs_status_uri,
+                    canonical_gcs_status_uri=canonical_status_uri,
                     details={"run_name": args.run_name, "error": status_error or "aborted"},
                     log_fh=log_fh,
                 )
