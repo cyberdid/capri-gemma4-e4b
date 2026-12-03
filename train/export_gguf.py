@@ -402,7 +402,9 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
     checksums[modelfile_path.name] = compute_sha256(modelfile_path)
 
     sha_lines = [f"{digest}  {rel_path}" for rel_path, digest in sorted(checksums.items())]
-    (bundle_dir / "SHA256SUMS.txt").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+    sha_text = "\n".join(sha_lines) + "\n"
+    (bundle_dir / "SHA256SUMS.txt").write_text(sha_text, encoding="utf-8")
+    (bundle_dir / "SHA256SUMS").write_text(sha_text, encoding="utf-8")
 
     elapsed = round(time.monotonic() - t0, 2)
     manifest = {

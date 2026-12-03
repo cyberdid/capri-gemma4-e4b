@@ -28,7 +28,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
-DEFAULT_MULTIMODAL_EXCLUDE_REGEX = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
+DEFAULT_MULTIMODAL_EXCLUDE_REGEX = (
+    r".*(vision_tower|audio_tower|embed_vision|embed_audio|"
+    r"multi_modal_projector|vision_model|audio_model|"
+    r"relative_k_proj|input_proj|output_proj|embedding_projection).*"
+)
 DEFAULT_LOCAL_TEMPLATE = Path(
     str(Path.home() / ".local/share/b12/tokenizers/gemma4-12b") + "/"
     "43c9d014b231474fa7212dbb48a762566c2b255d/chat_template.jinja"
@@ -83,6 +87,11 @@ def parse_target_modules(raw: str | None) -> list[str] | str | None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Headless DPO trainer on top of SFT adapter for Capri Gemma 4 E4B."
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional JSON config file providing default DPO hyperparameters (CLI flags override).",
     )
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     parser.add_argument(
@@ -142,7 +151,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> DPOTrainConfig:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    pre_args, _ = parser.parse_known_args(argv)
+    if pre_args.config:
+        cfg_data = json.loads(Path(pre_args.config).read_text(encoding="utf-8"))
+        if not isinstance(cfg_data, dict):
+            raise ValueError(f"--config must be a JSON object: {pre_args.config}")
+        valid_dests = {a.dest for a in parser._actions}
+        defaults_to_set = {k: v for k, v in cfg_data.items() if k in valid_dests}
+        parser.set_defaults(**defaults_to_set)
+    args = parser.parse_args(argv)
     if args.beta <= 0:
         raise ValueError(f"--beta must be > 0, got {args.beta}")
     if args.lr <= 0:

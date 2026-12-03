@@ -35,14 +35,15 @@ def test_sft_config_defaults_and_nemotron_override() -> None:
     assert cfg.base_model == "google/gemma-4-E4B-it"
     assert cfg.max_seq_len == 6144
     assert cfg.epochs == pytest.approx(2.0)
-    assert cfg.save_steps == 200
-    assert cfg.eval_steps == 200
+    assert cfg.save_steps == 25
+    assert cfg.eval_steps == 25
+    assert cfg.load_best_model_at_end is True
     assert cfg.enable_thinking is False
     assert cfg.assistant_only_loss is True
     assert cfg.attn_implementation == "sdpa"
     assert cfg.target_modules == "all-linear"  # v1 default: all LM linear layers
 
-    expected_exclude = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
+    expected_exclude = train_sft_qlora.DEFAULT_MULTIMODAL_EXCLUDE_REGEX
     lora_dict = train_sft_qlora.build_lora_config_dict(cfg)
     assert lora_dict["target_modules"] == "all-linear"
     assert lora_dict["exclude_modules"] == expected_exclude
@@ -52,6 +53,8 @@ def test_sft_config_defaults_and_nemotron_override() -> None:
     import re
 
     assert re.match(expected_exclude, "model.audio_tower.layers.0.self_attn.relative_k_proj")
+    assert re.match(expected_exclude, "model.audio_tower.layers.0.feed_forward.input_proj_linear")
+    assert re.match(expected_exclude, "model.audio_tower.layers.0.output_proj")
     assert re.match(expected_exclude, "model.vision_tower.layers.0.mlp.linear")
     assert re.match(expected_exclude, "model.embed_vision.embedding_projection")
     assert re.match(expected_exclude, "model.embed_audio.embedding_projection")

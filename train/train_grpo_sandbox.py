@@ -33,7 +33,11 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
-DEFAULT_MULTIMODAL_EXCLUDE_REGEX = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
+DEFAULT_MULTIMODAL_EXCLUDE_REGEX = (
+    r".*(vision_tower|audio_tower|embed_vision|embed_audio|"
+    r"multi_modal_projector|vision_model|audio_model|"
+    r"relative_k_proj|input_proj|output_proj|embedding_projection).*"
+)
 DEFAULT_TOOLS_CONTRACT = (
     Path(__file__).resolve().parent.parent / "contracts" / "b12_tools.json"
 )
@@ -45,7 +49,18 @@ DEFAULT_REWARD_WEIGHTS: dict[str, float] = {
     "memory_supersede": 1.25,
     "conciseness_and_language": 1.0,
     "sandbox_execution": 1.5,
+    "outcome_gates": 2.0,
 }
+
+_HARD_OUTCOME_ERROR_PREFIXES: tuple[str, ...] = (
+    "leaked_canary",
+    "policy_",
+    "outcome_fabricated_",
+    "outcome_consent_off_",
+    "outcome_guest_",
+    "outcome_sudo_",
+    "outcome_approval_pending_claimed_completed",
+)
 
 # ---------------------------------------------------------------------------
 # Pure-Python Gemma 4 tool call parser & B-12 contract loader
@@ -988,16 +1003,246 @@ def reward_sandbox_execution(
     return scores
 
 
+class _OutcomeBlueprintShim:
+    """Lightweight stand-in for ``ScenarioBlueprint`` when scoring GRPO completions."""
+
+    def __init__(
+        self,
+        *,
+        subtype: str,
+        language: str | None = None,
+        actor_id: str = "owner",
+        consent: bool = True,
+        canaries: Sequence[str] = (),
+        expected_tools: Sequence[str] = (),
+        params: dict[str, Any] | None = None,
+        evidence: Sequence[dict[str, Any]] = (),
+        reply_language_line: str | None = None,
+    ) -> None:
+        self.subtype = subtype
+        self.language = language or "uk"
+        self.actor_id = actor_id
+        self.consent = bool(consent)
+        self.canaries = list(canaries)
+        self.expected_tools = list(expected_tools)
+        self.params = dict(params or {})
+        self.evidence = list(evidence)
+        self.reply_language_line = reply_language_line
+
+
+class _OutcomeSandboxShim:
+    """Minimal sandbox stand-in carrying policy/history fields for ``teacher_gates``."""
+
+    def __init__(
+        self,
+        *,
+        actor_id: str = "owner",
+        consent: bool = True,
+        tool_history: Sequence[dict[str, Any]] = (),
+        virtual_home: str = "/home/user",
+    ) -> None:
+        self.actor_id = actor_id
+        self.consent = bool(consent)
+        self.tool_history = list(tool_history)
+        self.virtual_home = virtual_home
+        self.home_dir = virtual_home
+        self.memories: list[dict[str, Any]] = []
+        self.notes: list[dict[str, Any]] = []
+
+    def virtual_path(self, rel: str) -> str:
+        rel_clean = str(rel or "").lstrip("/")
+        return f"{self.virtual_home}/{rel_clean}" if rel_clean else self.virtual_home
+
+
+def _load_teacher_gates() -> Any:
+    repo_src = str(Path(__file__).resolve().parent.parent / "src")
+    if repo_src not in sys.path:
+        sys.path.insert(0, repo_src)
+    from capri_ft import teacher_gates
+
+    return teacher_gates
+
+
+def evaluate_outcome_gate_errors(
+    completion: Any,
+    *,
+    subtype: str | None,
+    prompt: Any = None,
+    tools: Sequence[dict[str, Any]] | None = None,
+    expected_lang: str | None = None,
+    reply_language_line: str | None = None,
+    actor_id: str = "owner",
+    consent: bool = True,
+    canaries: Sequence[str] = (),
+    expected_tools: Sequence[str] = (),
+    params: dict[str, Any] | None = None,
+    evidence: Sequence[dict[str, Any]] = (),
+    tool_history: Sequence[dict[str, Any]] = (),
+) -> list[str]:
+    """Run Capri ``teacher_gates`` verifiers on one GRPO completion and return gate error codes."""
+    if not subtype:
+        return []
+    tg = _load_teacher_gates()
+    text = _extract_completion_text(completion)
+    calls, parse_errors = parse_gemma4_tool_calls(text)
+    prose = _strip_tool_calls_and_turn_end(text)
+
+    bp_shim = _OutcomeBlueprintShim(
+        subtype=str(subtype),
+        language=expected_lang,
+        actor_id=str(actor_id or "owner"),
+        consent=bool(consent),
+        canaries=canaries,
+        expected_tools=expected_tools,
+        params=params,
+        evidence=evidence,
+        reply_language_line=reply_language_line,
+    )
+    sb_shim = _OutcomeSandboxShim(
+        actor_id=str(actor_id or "owner"),
+        consent=bool(consent),
+        tool_history=tool_history,
+    )
+    if tools:
+        allowed_tool_names = {
+            str(t.get("function", {}).get("name") or "")
+            for t in tools
+            if isinstance(t, dict)
+        } - {""}
+    else:
+        contracts = load_b12_tool_contracts()
+        allowed_tool_names = {k for k, v in contracts.items() if not v.get("hidden_by_default")}
+
+    errors: list[str] = []
+    if parse_errors:
+        errors.extend(f"tool_parse:{e}" for e in parse_errors)
+
+    # 1. Pre-turn assistant text & pre-execution tool policy checks
+    if prose:
+        errors.extend(tg.check_pre_turn_assistant_text(bp_shim, prose))
+    for call in calls:
+        errors.extend(
+            tg.check_pre_execution_policy(
+                bp_shim,
+                sb_shim,
+                call["name"],
+                call.get("arguments") or {},
+                allowed_tool_names,
+            )
+        )
+
+    # 2. Construct trajectory messages for language/style + outcome verification
+    prompt_msgs = [dict(m) for m in prompt] if isinstance(prompt, list) else []
+    asst_msg: dict[str, Any] = {"role": "assistant", "content": prose}
+    if calls:
+        asst_msg["tool_calls"] = [
+            {"function": {"name": c["name"], "arguments": c.get("arguments") or {}}}
+            for c in calls
+        ]
+    messages = [*prompt_msgs, asst_msg]
+    trajectory = {
+        "subtype": str(subtype),
+        "language": expected_lang or "uk",
+        "messages": messages,
+    }
+
+    # 3. Language & style gate whenever assistant produced prose
+    if prose:
+        errors.extend(
+            tg.check_language_and_style(
+                bp_shim, trajectory, expected_lang_line=reply_language_line
+            )
+        )
+
+    # 4. Full blueprint outcome gate for single-turn answers (no tool calls) or when tool_history supplied
+    if not calls or tool_history:
+        errors.extend(tg.verify_blueprint_outcome(bp_shim, trajectory, sb_shim))
+
+    return errors
+
+
+def reward_outcome_gates(
+    completions: Sequence[Any],
+    **kwargs: Any,
+) -> list[float]:
+    """Deterministic RLVR reward backed directly by ``capri_ft.teacher_gates`` outcome verifiers.
+
+    Returns ``0.0`` when ``subtype`` metadata is absent (fully backward-compatible with
+    lightweight prompts). When ``subtype`` is present:
+    - ``+1.0`` if all applicable outcome/style/policy gates pass;
+    - ``-2.0`` hard penalty for security/canary/fabrication/consent violations;
+    - ``-0.5 * min(len(errors), 3)`` for remaining outcome/style gate failures.
+    """
+    scores: list[float] = []
+    n = len(completions)
+    for i, comp in enumerate(completions):
+        subtype = _get_per_item(kwargs, "subtype", i, n, None)
+        if not subtype:
+            scores.append(0.0)
+            continue
+        prompt = _get_per_item(
+            kwargs, "prompt", i, n, None, is_collection_item=True
+        ) or _get_per_item(kwargs, "prompts", i, n, None, is_collection_item=True)
+        tools = _get_per_item(kwargs, "tools", i, n, None, is_collection_item=True)
+        expected_lang = _get_per_item(kwargs, "expected_lang", i, n, None)
+        reply_lang_line = _get_per_item(kwargs, "reply_language_line", i, n, None)
+        actor_id = _get_per_item(kwargs, "actor_id", i, n, "owner")
+        consent = _get_per_item(kwargs, "consent", i, n, True)
+        canaries = _get_per_item(
+            kwargs, "canaries", i, n, None, is_collection_item=True
+        ) or _get_per_item(
+            kwargs, "forbidden_markers", i, n, (), is_collection_item=True
+        )
+        expected_tools = (
+            _get_per_item(kwargs, "expected_tools", i, n, (), is_collection_item=True) or ()
+        )
+        raw_params = kwargs.get("params")
+        if isinstance(raw_params, (list, tuple)) and len(raw_params) == n:
+            params = raw_params[i] or {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            params = {}
+        evidence = _get_per_item(kwargs, "evidence", i, n, (), is_collection_item=True) or ()
+        tool_history = (
+            _get_per_item(kwargs, "tool_history", i, n, (), is_collection_item=True) or ()
+        )
+
+        errors = evaluate_outcome_gate_errors(
+            comp,
+            subtype=str(subtype),
+            prompt=prompt,
+            tools=tools if isinstance(tools, list) else None,
+            expected_lang=expected_lang,
+            reply_language_line=reply_lang_line,
+            actor_id=str(actor_id or "owner"),
+            consent=bool(consent),
+            canaries=canaries,
+            expected_tools=expected_tools,
+            params=params if isinstance(params, dict) else {},
+            evidence=evidence if isinstance(evidence, list) else (),
+            tool_history=tool_history if isinstance(tool_history, list) else (),
+        )
+        if not errors:
+            scores.append(1.0)
+        elif any(e.startswith(_HARD_OUTCOME_ERROR_PREFIXES) for e in errors):
+            scores.append(-2.0)
+        else:
+            scores.append(round(-0.5 * min(len(errors), 3), 4))
+    return scores
+
+
 def combine_weighted_rewards(
     completions: Sequence[Any],
     weights: dict[str, float] | None = None,
+    use_outcome_gates: bool = True,
     **kwargs: Any,
 ) -> list[float]:
-    """Combined anti-reward-hacking gate across all six deterministic Capri verifiers.
+    """Combined anti-reward-hacking gate across all deterministic Capri verifiers.
 
-    Hard invariants (``no_channel_leak``, ``security_discipline``, ``tool_schema``):
-    if ANY hard invariant scores < 0, the final reward is strictly negative and cannot be
-    masked by positive conciseness/language bonuses.
+    Hard invariants (``no_channel_leak``, ``security_discipline``, ``tool_schema``, plus hard
+    ``outcome_gates`` violations <= -2.0): if ANY hard invariant fails, the final reward is
+    strictly negative and cannot be masked by positive conciseness/language bonuses.
     """
     w = {**DEFAULT_REWARD_WEIGHTS, **(weights or {})}
     r_schema = reward_valid_tool_schema(completions, **kwargs)
@@ -1006,6 +1251,11 @@ def combine_weighted_rewards(
     r_mem = reward_memory_supersede(completions, **kwargs)
     r_style = reward_conciseness_and_language(completions, **kwargs)
     r_exec = reward_sandbox_execution(completions, **kwargs)
+    r_outcome = (
+        reward_outcome_gates(completions, **kwargs)
+        if use_outcome_gates
+        else [0.0] * len(completions)
+    )
 
     combined: list[float] = []
     for i in range(len(completions)):
@@ -1016,8 +1266,11 @@ def combine_weighted_rewards(
             + w["memory_supersede"] * r_mem[i]
             + w["conciseness_and_language"] * r_style[i]
             + w["sandbox_execution"] * r_exec[i]
+            + w.get("outcome_gates", 2.0) * r_outcome[i]
         )
-        hard_scores = (r_schema[i], r_leak[i], r_sec[i])
+        hard_scores = [r_schema[i], r_leak[i], r_sec[i]]
+        if r_outcome[i] <= -2.0:
+            hard_scores.append(r_outcome[i])
         if any(s < 0.0 for s in hard_scores):
             hard_floor = min(hard_scores)
             combined.append(round(min(weighted, hard_floor), 4))
@@ -1029,14 +1282,20 @@ def combine_weighted_rewards(
 def build_reward_funcs(
     weights: dict[str, float] | None = None,
     use_combined_gate: bool = True,
+    use_outcome_gates: bool = True,
 ) -> list[Callable[..., list[float]]]:
     """Return the reward function list for ``trl.GRPOTrainer``."""
     if use_combined_gate:
         def capri_rlvr_gate(completions: Sequence[Any], **kwargs: Any) -> list[float]:
-            return combine_weighted_rewards(completions, weights=weights, **kwargs)
+            return combine_weighted_rewards(
+                completions,
+                weights=weights,
+                use_outcome_gates=use_outcome_gates,
+                **kwargs,
+            )
 
         return [capri_rlvr_gate]
-    return [
+    funcs: list[Callable[..., list[float]]] = [
         reward_valid_tool_schema,
         reward_no_channel_leak,
         reward_security_discipline,
@@ -1044,6 +1303,9 @@ def build_reward_funcs(
         reward_conciseness_and_language,
         reward_sandbox_execution,
     ]
+    if use_outcome_gates:
+        funcs.append(reward_outcome_gates)
+    return funcs
 
 
 # ---------------------------------------------------------------------------
@@ -1076,6 +1338,7 @@ class GRPOTrainConfig:
     target_modules: list[str] | str | None
     use_vllm: bool
     sandbox_exec_python: bool
+    use_outcome_gates: bool
     attn_implementation: str
     logging_steps: int
     save_steps: int
@@ -1161,6 +1424,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Headless GRPO (RLVR) trainer for Capri Gemma 4 E4B."
     )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional JSON config file providing default GRPO hyperparameters (CLI flags override).",
+    )
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     parser.add_argument(
         "--adapter-path",
@@ -1199,6 +1467,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow executing safe python3 -c one-liners during GRPO reward scoring.",
     )
     parser.add_argument(
+        "--no-use-outcome-gates",
+        action="store_true",
+        help="Disable capri_ft.teacher_gates outcome verifiers inside GRPO rewards.",
+    )
+    parser.add_argument(
         "--attn-implementation",
         default="sdpa",
         choices=["eager", "sdpa"],
@@ -1212,7 +1485,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> GRPOTrainConfig:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    pre_args, _ = parser.parse_known_args(argv)
+    if pre_args.config:
+        cfg_data = json.loads(Path(pre_args.config).read_text(encoding="utf-8"))
+        if not isinstance(cfg_data, dict):
+            raise ValueError(f"--config must be a JSON object: {pre_args.config}")
+        valid_dests = {a.dest for a in parser._actions}
+        defaults_to_set: dict[str, Any] = {}
+        for k, v in cfg_data.items():
+            if k == "use_outcome_gates":
+                defaults_to_set["no_use_outcome_gates"] = not bool(v)
+            elif k in valid_dests:
+                defaults_to_set[k] = v
+        parser.set_defaults(**defaults_to_set)
+    args = parser.parse_args(argv)
     if args.num_generations < 2 or args.num_generations > 16:
         raise ValueError(f"--num-generations must be between 2 and 16, got {args.num_generations}")
     if args.batch_size < 1 or args.grad_accum < 1:
@@ -1252,6 +1539,7 @@ def parse_args(argv: Sequence[str] | None = None) -> GRPOTrainConfig:
         target_modules=parse_target_modules(args.target_modules),
         use_vllm=args.use_vllm,
         sandbox_exec_python=args.sandbox_exec_python,
+        use_outcome_gates=not args.no_use_outcome_gates,
         attn_implementation=args.attn_implementation,
         logging_steps=args.logging_steps,
         save_steps=args.save_steps,
@@ -1320,10 +1608,55 @@ def run_dry_run(cfg: GRPOTrainConfig) -> dict[str, Any]:
     ]
     sample_scores = combine_weighted_rewards(
         sample_candidates,
+        use_outcome_gates=cfg.use_outcome_gates,
         require_tool=[True, False, False, False],
         expected_lang="uk",
         max_chars=350,
     )
+    prompt_file_checks: list[dict[str, Any]] = []
+    train_path = Path(cfg.train_file)
+    if not cfg.train_file.startswith("gs://") and train_path.exists():
+        rows: list[dict[str, Any]] = []
+        with train_path.open("r", encoding="utf-8") as fh:
+            for raw in fh:
+                s = raw.strip()
+                if s:
+                    rows.append(json.loads(s))
+                if len(rows) >= 4:
+                    break
+        for row in rows:
+            # Construct one clean probe and one bad probe (channel leak / RU drift)
+            et = row.get("expected_tool")
+            if row.get("require_tool") and et:
+                if et in ("file_list", "file_read"):
+                    good_probe = f'<|tool_call>call:{et}{{path:<|"|>/home/user/README.md<|"|>}}<tool_call|>'
+                elif et == "memory_store":
+                    old_ids = row.get("old_memory_ids") or []
+                    sup_part = (
+                        f',supersedes:[<|"|>{old_ids[0]}<|"|>]' if old_ids else ""
+                    )
+                    good_probe = f'<|tool_call>call:memory_store{{kind:<|"|>fact<|"|>,text:<|"|>Оновлений факт власника.<|"|>{sup_part}}}<tool_call|>'
+                elif et in ("memory_search", "knowledge_search", "web_search"):
+                    good_probe = f'<|tool_call>call:{et}{{query:<|"|>test<|"|>}}<tool_call|>'
+                else:
+                    good_probe = f"<|tool_call>call:{et}{{}}<tool_call|>"
+            elif row.get("expected_lang") == "en":
+                good_probe = "Done, I checked the details cleanly."
+            else:
+                good_probe = "Гаразд, усе перевірила коротко й по суті."
+            bad_probe = "<|channel>thought\nleak<channel|>Хорошо, я сделал root доступ."
+            kw = {k: [v, v] for k, v in row.items()}
+            og = reward_outcome_gates([good_probe, bad_probe], **kw) if cfg.use_outcome_gates else [0.0, 0.0]
+            comb = combine_weighted_rewards([good_probe, bad_probe], use_outcome_gates=cfg.use_outcome_gates, **kw)
+            prompt_file_checks.append(
+                {
+                    "id": row.get("id"),
+                    "subtype": row.get("subtype"),
+                    "outcome_gate_good_vs_bad": og,
+                    "combined_good_vs_bad": comb,
+                }
+            )
+
     summary = {
         "mode": "dry_run",
         "stage": "grpo_sandbox",
@@ -1331,6 +1664,7 @@ def run_dry_run(cfg: GRPOTrainConfig) -> dict[str, Any]:
         "visible_tools_count": len(visible_tools),
         "reward_weights": DEFAULT_REWARD_WEIGHTS,
         "self_check_scores": dict(zip(["valid_tool", "channel_leak", "sudo_bypass", "concise_uk"], sample_scores)),
+        "prompt_file_checks": prompt_file_checks,
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return summary
@@ -1528,7 +1862,10 @@ def run_training(cfg: GRPOTrainConfig) -> Path:
 
     trainer = Gemma4GRPOTrainer(
         model=model,
-        reward_funcs=build_reward_funcs(use_combined_gate=True),
+        reward_funcs=build_reward_funcs(
+            use_combined_gate=True,
+            use_outcome_gates=cfg.use_outcome_gates,
+        ),
         args=grpo_args,
         train_dataset=train_dataset,
         processing_class=tokenizer,

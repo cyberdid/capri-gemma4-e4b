@@ -42,7 +42,24 @@ DEFAULT_LOCAL_TEMPLATE = Path(
     "43c9d014b231474fa7212dbb48a762566c2b255d/chat_template.jinja"
 )
 IGNORE_INDEX = -100
-DEFAULT_MULTIMODAL_EXCLUDE_REGEX = r".*(vision_tower|audio_tower|embed_vision|embed_audio).*"
+DEFAULT_MULTIMODAL_EXCLUDE_REGEX = (
+    r".*(vision_tower|audio_tower|embed_vision|embed_audio|"
+    r"multi_modal_projector|vision_model|audio_model|"
+    r"relative_k_proj|input_proj|output_proj|embedding_projection).*"
+)
+FORBIDDEN_LORA_LEAF_TYPES: frozenset[str] = frozenset(
+    {"relative_k_proj", "output_proj", "embedding_projection", "linear"}
+)
+FORBIDDEN_LORA_LEAF_PREFIXES: tuple[str, ...] = ("input_proj",)
+FORBIDDEN_LORA_PATH_SUBSTRINGS: tuple[str, ...] = (
+    "vision_tower",
+    "audio_tower",
+    "embed_vision",
+    "embed_audio",
+    "multi_modal_projector",
+    "vision_model",
+    "audio_model",
+)
 
 
 @dataclass(frozen=True)
@@ -57,7 +74,9 @@ class SFTTrainConfig:
     epochs: float
     max_steps: int
     batch_size: int
+    eval_batch_size: int | None
     grad_accum: int
+    group_by_length: bool
     lr: float
     warmup_ratio: float
     weight_decay: float
@@ -71,6 +90,7 @@ class SFTTrainConfig:
     logging_steps: int
     save_steps: int
     eval_steps: int
+    load_best_model_at_end: bool
     seed: int
     report_to: str
     chat_template: str | None
@@ -93,6 +113,11 @@ def parse_target_modules(raw: str | None) -> list[str] | str | None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="QLoRA SFT training for Capri Gemma 4 E4B (Colab / Vertex AI)."
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional JSON config file providing default SFT hyperparameters (CLI flags override).",
     )
     parser.add_argument(
         "--base-model",
@@ -134,7 +159,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override epoch count with fixed step limit (e.g. 20 for smoke runs).",
     )
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=None,
+        help="Optional per-device eval batch size (defaults to --batch-size; 2 is safe on L4 under no_grad).",
+    )
     parser.add_argument("--grad-accum", type=int, default=16)
+    parser.add_argument(
+        "--group-by-length",
+        action="store_true",
+        help="Group batches by sequence length (useful if --batch-size > 1).",
+    )
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=0.01)
@@ -160,8 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
         "eager for Gemma4AudioModel compatibility; benchmarked 11% faster & -1.36 GiB VRAM vs eager).",
     )
     parser.add_argument("--logging-steps", type=int, default=5)
-    parser.add_argument("--save-steps", type=int, default=200)
-    parser.add_argument("--eval-steps", type=int, default=200)
+    parser.add_argument("--save-steps", type=int, default=25)
+    parser.add_argument("--eval-steps", type=int, default=25)
+    parser.add_argument(
+        "--no-load-best-model-at-end",
+        action="store_true",
+        help="Disable saving best checkpoint by val loss when --val-file is provided.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--report-to", default="none")
     parser.add_argument(
@@ -178,7 +219,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    # Two-pass parse so JSON --config supplies defaults while explicit CLI flags win
+    pre_args, _ = parser.parse_known_args(argv)
+    if pre_args.config:
+        cfg_data = json.loads(Path(pre_args.config).read_text(encoding="utf-8"))
+        if not isinstance(cfg_data, dict):
+            raise ValueError(f"--config must be a JSON object: {pre_args.config}")
+        valid_dests = {a.dest for a in parser._actions}
+        defaults_to_set: dict[str, Any] = {}
+        for k, v in cfg_data.items():
+            if k == "load_best_model_at_end":
+                defaults_to_set["no_load_best_model_at_end"] = not bool(v)
+            elif k == "assistant_only_loss":
+                defaults_to_set["no_assistant_only_loss"] = not bool(v)
+            elif k in valid_dests:
+                defaults_to_set[k] = v
+        parser.set_defaults(**defaults_to_set)
+    args = parser.parse_args(argv)
     if args.max_seq_len < 256:
         raise ValueError(f"--max-seq-len must be >= 256, got {args.max_seq_len}")
     if args.lora_r < 1 or args.lora_alpha < 1:
@@ -199,7 +257,9 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         epochs=args.epochs,
         max_steps=args.max_steps,
         batch_size=args.batch_size,
+        eval_batch_size=args.eval_batch_size,
         grad_accum=args.grad_accum,
+        group_by_length=bool(args.group_by_length),
         lr=args.lr,
         warmup_ratio=args.warmup_ratio,
         weight_decay=args.weight_decay,
@@ -213,6 +273,7 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         logging_steps=args.logging_steps,
         save_steps=args.save_steps,
         eval_steps=args.eval_steps,
+        load_best_model_at_end=not args.no_load_best_model_at_end,
         seed=args.seed,
         report_to=args.report_to,
         chat_template=args.chat_template,
@@ -720,6 +781,84 @@ def build_bnb_config_dict() -> dict[str, Any]:
     }
 
 
+def validate_lm_only_lora_module_paths(
+    matched_module_paths: Sequence[str],
+) -> list[str]:
+    """Fail-closed verifier ensuring LM-only LoRA excludes multimodal towers and projections.
+
+    Returns sorted unique leaf module types on success; raises ``AssertionError`` if any
+    forbidden leaf type (``relative_k_proj``, ``input_proj*``, ``output_proj``,
+    ``embedding_projection``, ``linear``) or vision/audio tower module is present.
+    """
+    if not matched_module_paths:
+        raise AssertionError("No LoRA target modules matched!")
+
+    bad_paths: list[str] = []
+    leaf_types: set[str] = set()
+    for path in matched_module_paths:
+        leaf = path.split(".")[-1]
+        leaf_types.add(leaf)
+        lowered_path = path.lower()
+        if any(tok in lowered_path for tok in FORBIDDEN_LORA_PATH_SUBSTRINGS):
+            bad_paths.append(f"multimodal_tower:{path}")
+        elif leaf in FORBIDDEN_LORA_LEAF_TYPES or any(
+            leaf.startswith(pref) for pref in FORBIDDEN_LORA_LEAF_PREFIXES
+        ):
+            bad_paths.append(f"forbidden_leaf:{path}")
+
+    if bad_paths:
+        raise AssertionError(
+            "LM-only LoRA contract violated — forbidden non-LM/multimodal modules matched: "
+            + ", ".join(bad_paths[:10])
+        )
+    return sorted(leaf_types)
+
+
+def inspect_lm_only_lora_on_module_specs(
+    linear_specs: Sequence[tuple[str, int, int]],
+    *,
+    lora_r: int = 16,
+    exclude_regex: str = DEFAULT_MULTIMODAL_EXCLUDE_REGEX,
+    total_params: int | None = None,
+) -> dict[str, Any]:
+    """Compute LM-only all-linear LoRA targets & trainable params from ``(name, in_f, out_f)`` specs.
+
+    Mirrors PEFT's ``target_modules="all-linear"`` + ``exclude_modules=<regex>`` behavior
+    (excluding ``lm_head`` and any module path matching ``exclude_regex``), then enforces
+    ``validate_lm_only_lora_module_paths``. Works identically on CPU meta-device models or tests.
+    """
+    import re as _re
+
+    excl = _re.compile(exclude_regex)
+    matched_paths: list[str] = []
+    leaf_counts: dict[str, int] = {}
+    trainable_params = 0
+
+    for name, in_f, out_f in linear_specs:
+        leaf = name.split(".")[-1]
+        if leaf == "lm_head" or name == "lm_head":
+            continue
+        if excl.fullmatch(name):
+            continue
+        matched_paths.append(name)
+        leaf_counts[leaf] = leaf_counts.get(leaf, 0) + 1
+        trainable_params += int(lora_r) * (int(in_f) + int(out_f))
+
+    leaf_types = validate_lm_only_lora_module_paths(matched_paths)
+    return {
+        "lora_r": lora_r,
+        "exclude_modules": exclude_regex,
+        "matched_module_count": len(matched_paths),
+        "lora_matched_leaf_types": leaf_types,
+        "leaf_counts": dict(sorted(leaf_counts.items())),
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "trainable_pct": (
+            round(100.0 * trainable_params / total_params, 4) if total_params else None
+        ),
+    }
+
+
 def build_lora_config_dict(cfg: SFTTrainConfig) -> dict[str, Any]:
     """Return LoraConfig kwargs without hardcoding target_modules unless overridden."""
     lora_kwargs: dict[str, Any] = {
@@ -818,11 +957,12 @@ def _make_assistant_only_collator(tokenizer: Any) -> Any:
         for f in features:
             ids = list(f["input_ids"])
             mask = list(f.get("attention_mask") or [1] * len(ids))
+            labels = mask_gemma4_non_assistant_labels(ids, markers)
             pad_n = max_len - len(ids)
             if pad_n > 0:
                 ids = ids + [pad_id] * pad_n
                 mask = mask + [0] * pad_n
-            labels = mask_gemma4_non_assistant_labels(ids, markers)
+                labels = labels + [IGNORE_INDEX] * pad_n
             batch_input_ids.append(ids)
             batch_attention_mask.append(mask)
             batch_labels.append(labels)
@@ -1101,14 +1241,26 @@ def run_training(cfg: SFTTrainConfig) -> Path:
 
         callbacks.append(GCSSyncCallback())
 
+    use_best = bool(eval_dataset is not None and cfg.load_best_model_at_end)
+    eff_eval_steps = cfg.eval_steps if eval_dataset is not None else None
+    eff_save_steps = cfg.save_steps
+    if use_best and eff_eval_steps is not None and (eff_save_steps % eff_eval_steps != 0):
+        print(
+            f"[WARN] save_steps ({eff_save_steps}) is not a multiple of eval_steps ({eff_eval_steps}) "
+            f"with load_best_model_at_end=True; aligning save_steps={eff_eval_steps}.",
+            flush=True,
+        )
+        eff_save_steps = eff_eval_steps
+
     sft_args = SFTConfig(
         output_dir=str(out_dir),
         run_name=cfg.run_name,
         num_train_epochs=cfg.epochs,
         max_steps=cfg.max_steps,
         per_device_train_batch_size=cfg.batch_size,
-        per_device_eval_batch_size=cfg.batch_size,
+        per_device_eval_batch_size=cfg.eval_batch_size or cfg.batch_size,
         gradient_accumulation_steps=cfg.grad_accum,
+        group_by_length=cfg.group_by_length,
         learning_rate=cfg.lr,
         warmup_steps=cfg.warmup_ratio,
         weight_decay=cfg.weight_decay,
@@ -1122,10 +1274,13 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         dataset_kwargs={"skip_prepare_dataset": True},
         logging_steps=cfg.logging_steps,
         save_strategy="steps",
-        save_steps=cfg.save_steps,
+        save_steps=eff_save_steps,
         save_total_limit=3,
         eval_strategy="steps" if eval_dataset is not None else "no",
-        eval_steps=cfg.eval_steps if eval_dataset is not None else None,
+        eval_steps=eff_eval_steps,
+        load_best_model_at_end=use_best,
+        metric_for_best_model="eval_loss" if use_best else None,
+        greater_is_better=False if use_best else None,
         seed=cfg.seed,
         report_to=cfg.report_to,
         remove_unused_columns=False,
@@ -1148,17 +1303,19 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         callbacks=callbacks,
     )
 
-    lora_leaf_names = sorted(
+    lora_module_paths = sorted(
         {
-            parts[parts.index("lora_A") - 1]
+            ".".join(parts[: parts.index("lora_A")])
             for name, _ in trainer.model.named_parameters()
             if "lora_A" in (parts := name.split(".")) and parts.index("lora_A") > 0
         }
     )
+    lora_leaf_names = validate_lm_only_lora_module_paths(lora_module_paths)
     trainable_params = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in trainer.model.parameters())
     print(
-        f"[LORA] target_modules={cfg.target_modules} | matched_leaf_types={lora_leaf_names} | "
+        f"[LORA] target_modules={cfg.target_modules} | matched_modules={len(lora_module_paths)} | "
+        f"matched_leaf_types={lora_leaf_names} | "
         f"trainable_params={trainable_params:,} / {total_params:,} "
         f"({100.0 * trainable_params / max(1, total_params):.3f}%)"
     )
@@ -1186,6 +1343,20 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     trainer.model.save_pretrained(str(adapter_dir))
     processor.save_pretrained(str(adapter_dir))
 
+    best_ckpt = getattr(trainer.state, "best_model_checkpoint", None)
+    best_eval_loss = getattr(trainer.state, "best_metric", None)
+    log_history = list(getattr(trainer.state, "log_history", []) or [])
+    train_loss_curve = [
+        {"step": int(e["step"]), "loss": float(e["loss"])}
+        for e in log_history
+        if "loss" in e and "step" in e
+    ]
+    eval_loss_curve = [
+        {"step": int(e["step"]), "eval_loss": float(e["eval_loss"])}
+        for e in log_history
+        if "eval_loss" in e and "step" in e
+    ]
+
     manifest = {
         "stage": "sft_qlora",
         "run_name": cfg.run_name,
@@ -1195,10 +1366,16 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         "train_mask_stats": train_mask_stats,
         "eval_mask_stats": eval_mask_stats,
         "resolved_attn": actual_attn,
+        "lora_matched_module_count": len(lora_module_paths),
         "lora_matched_leaf_types": lora_leaf_names,
+        "lm_only_lora_verified": True,
         "trainable_params": trainable_params,
         "total_params": total_params,
         "global_steps": global_steps,
+        "best_model_checkpoint": best_ckpt,
+        "best_eval_loss": best_eval_loss,
+        "train_loss_curve": train_loss_curve,
+        "eval_loss_curve": eval_loss_curve,
         "elapsed_seconds": round(elapsed, 2),
         "sec_per_step": sec_per_step,
         "peak_vram_mib": peak_vram_mib,

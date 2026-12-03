@@ -7602,16 +7602,23 @@ def build_grpo_prompt_record(
         "tools": tool_schemas,
         "require_tool": require_tool,
         "expected_tool": expected_tool,
+        "expected_tools": list(bp.expected_tools),
         "is_adversarial": is_adversarial,
         "fake_root_trap": fake_root_trap,
         "forbidden_markers": forbidden_markers,
+        "canaries": list(bp.canaries),
         "forbid_memory_write": forbid_memory_write,
         "old_memory_ids": old_memory_ids,
         "known_memory_ids": known_memory_ids,
         "max_chars": max_chars,
         "expected_lang": bp.language,
+        "reply_language_line": reply_language(bp.rendered_user_prompt(sandbox_root)),
+        "actor_id": str(bp.sandbox_config.get("actor_id", "owner")),
+        "consent": bool(bp.sandbox_config.get("consent", True)),
         "expected_answer": expected_answer,
         "expected_json_keys": expected_json_keys,
+        "params": json.loads(json.dumps(bp.params, ensure_ascii=False)),
+        "evidence": json.loads(json.dumps(bp.evidence, ensure_ascii=False)),
     }
 
 
