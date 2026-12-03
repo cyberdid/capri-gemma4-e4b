@@ -1283,6 +1283,7 @@ PY
     cat > "${COLAB_ENTRY}" <<EOF
 import os, subprocess, sys
 env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
 env["CAPRI_GCS_ROOT"] = ${GCS_ROOT@Q}
 cmd = [
     sys.executable,
@@ -1307,7 +1308,18 @@ cmd = [
 ]
 if ${AR_PRIVATE_GCS_PREFIX@Q}:
     cmd.extend(["--private-gcs-prefix", ${AR_PRIVATE_GCS_PREFIX@Q}])
-rc = subprocess.call(cmd, env=env)
+proc = subprocess.Popen(
+    cmd,
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
+)
+assert proc.stdout is not None
+for line in proc.stdout:
+    print(line, end="", flush=True)
+rc = proc.wait()
 print(f"AR_QUEUE_DRIVER_EXIT_CODE={rc}", flush=True)
 sys.exit(rc)
 EOF

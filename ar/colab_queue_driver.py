@@ -545,7 +545,7 @@ def verify_full_pinned_snapshot_local(
 
     Proves the pinned local HF snapshot contains:
     1. All 3 exact Stage B tokenizer/template SHA-256 hashes;
-    2. ``config.json`` AND ``preprocessor_config.json``;
+    2. ``config.json`` AND at least one of ``processor_config.json`` / ``preprocessor_config.json``;
     3. Complete safetensors weights (``model.safetensors`` or every shard in
        ``model.safetensors.index.json``);
     4. Real ``AutoProcessor.from_pretrained(snapshot_dir, local_files_only=True)`` load;
@@ -560,10 +560,22 @@ def verify_full_pinned_snapshot_local(
 
     tok_hashes = verify_pinned_snapshot_tokenizer(snap)
 
-    for req_file in ("config.json", "preprocessor_config.json"):
-        fp = snap / req_file
-        if not fp.is_file() or fp.stat().st_size == 0:
-            raise RuntimeError(f"Pinned HF snapshot missing required {req_file}: {fp}")
+    cfg_file = snap / "config.json"
+    if not cfg_file.is_file() or cfg_file.stat().st_size == 0:
+        raise RuntimeError(f"Pinned HF snapshot missing required config.json: {cfg_file}")
+
+    proc_cfg_file = next(
+        (
+            name
+            for name in ("processor_config.json", "preprocessor_config.json")
+            if (snap / name).is_file() and (snap / name).stat().st_size > 0
+        ),
+        None,
+    )
+    if proc_cfg_file is None:
+        raise RuntimeError(
+            f"Pinned HF snapshot missing required processor_config.json / preprocessor_config.json: {snap}"
+        )
 
     # Verify weight files completeness on disk
     idx_file = snap / "model.safetensors.index.json"
@@ -646,6 +658,7 @@ def verify_full_pinned_snapshot_local(
         "snapshot_dir": str(snap),
         "model_type": getattr(cfg, "model_type", None),
         "safetensors_shards": shard_count,
+        "processor_config_file": proc_cfg_file,
         "tokenizer_sha256": tok_hashes,
         "processor_loaded": True,
         "model_loaded": model_loaded,
@@ -2256,6 +2269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.work_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.work_dir / "driver.log"
     exit_code = 1
+    driver_log_session_id = f"driver_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     try:
         with log_path.open("a", encoding="utf-8") as log_fh:
             if args.dry_run:
@@ -2318,15 +2332,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_fh=log_fh,
             )
             exit_code = int(summary.get("exit_code", 1))
-            session_id = str(summary.get("session_attempt_id") or "driver")
-            _gcloud_cp(str(log_path), f"{private_gcs}/logs/{session_id}.log")
+            driver_log_session_id = str(summary.get("session_attempt_id") or driver_log_session_id)
     except Exception as exc:
+        err_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            with log_path.open("a", encoding="utf-8") as err_fh:
+                err_fh.write(f"[{err_ts}] ERROR: {exc}\n")
+        except OSError:
+            pass
         err_payload = {
             "status": "FAILED",
             "exit_code": 1,
             "round_id": args.round_id,
             "error": str(exc),
-            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "timestamp_utc": err_ts,
         }
         try:
             publish_driver_status(
@@ -2340,6 +2359,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("STAGE_C_STATUS=FAILED STAGE_C_EXIT_CODE=1", flush=True)
         exit_code = 1
     finally:
+        if log_path.is_file() and log_path.stat().st_size > 0:
+            try:
+                _gcloud_cp(
+                    str(log_path),
+                    f"{private_gcs}/logs/{driver_log_session_id}.log",
+                    timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC,
+                )
+            except Exception as log_exc:
+                print(
+                    f"WARN: Failed to upload driver.log to GCS: {log_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         if not args.dry_run and args.sa_key.is_file():
             try:
                 args.sa_key.unlink()
