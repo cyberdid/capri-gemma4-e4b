@@ -722,10 +722,7 @@ def _build_round_summary(
         (
             e
             for e in reversed(scoped)
-            if (
-                str(e.get("recipe_id") or "") == baseline_replica_recipe_id
-                or str(e.get("replica_of") or "") == baseline_recipe_id
-            )
+            if str(e.get("recipe_id") or "") == baseline_replica_recipe_id
             and str(e.get("status") or "") == "OK"
             and not bool(e.get("disqualified", False))
         ),
@@ -765,10 +762,12 @@ def _build_round_summary(
         winner_score = eff_base_score
         winner_reason = "no_candidate_exceeded_baseline_plus_noise_floor"
 
+    expected_set = set(expected_tuple)
     for e in scoped:
         rid = str(e.get("recipe_id") or "")
         if (
             not rid
+            or (expected_set and rid not in expected_set)
             or rid == baseline_recipe_id
             or rid == baseline_replica_recipe_id
             or e.get("replica_of") == baseline_recipe_id
@@ -1388,6 +1387,40 @@ def run_queue_loop(
 
         attempt_id = f"{recipe.recipe_id}__{attempt_ts}_a{attempt_seq:03d}"
 
+        # Item 2 (AR2): Round is strictly limited to expected_recipe_ids — reject any 7th/unexpected recipe!
+        if expected_tuple and recipe.recipe_id not in expected_tuple:
+            trials_invalid += 1
+            completed_queue_files.add(queue_file)
+            unexp_err = (
+                f"rejected_unexpected_recipe: {recipe.recipe_id!r} not in expected_recipe_ids "
+                f"for round {round_id}"
+            )
+            _log(f"REJECTED unexpected recipe {queue_file} (attempt={attempt_id}): {unexp_err}", log_fh)
+            unexp_entry = {
+                "trial_index": len(entries) + 1,
+                "round_id": round_id,
+                "attempt_id": attempt_id,
+                "session_attempt_id": session_attempt_id,
+                "queue_file": queue_file,
+                "recipe_id": recipe.recipe_id,
+                "recipe_hash": recipe.recipe_hash,
+                "replica_of": recipe.replica_of,
+                "status": "REJECTED_UNEXPECTED_RECIPE",
+                "decision": "rejected_unexpected_recipe",
+                "disqualified": True,
+                "score": None,
+                "effective_score": None,
+                "best_score_so_far": best_score,
+                "reason": unexp_err,
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            ledger_generation = append_and_sync_ledger(
+                unexp_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
+            )
+            entries.append(unexp_entry)
+            session_entries.append(unexp_entry)
+            continue
+
         # Reject duplicate recipe_id OR duplicate recipe_hash without valid explicit replica_of
         dup_err: str | None = None
         if recipe.recipe_id in completed_recipe_ids:
@@ -1512,14 +1545,17 @@ def run_queue_loop(
             tr_info = res["training"]
             metrics = res.get("metrics")
 
-            # Item 4: Finalize authoritative trial status BEFORE computing SHA-256 and BEFORE
-            # uploading trial_result.json so trial_result.json and ledger.jsonl NEVER contradict!
+            # Item 3 (AR2): ONE shared whole-trial deadline (t_trial_0 + trial_deadline_sec)
+            # covering subprocess + ALL sequential uploads; remaining timeout strictly shrinks
+            # before each upload, and trial_result.json is finalized & uploaded LAST so
+            # trial_result.json and ledger.jsonl NEVER contradict and >3000s is NEVER OK!
+            t_deadline = t_trial_0 + float(trial_deadline_sec)
             trial_status = str(res.get("status") or "INCOMPLETE")
             incomplete_reason = res.get("incomplete_reason")
             if trial_status == "OK" and (
                 metrics is None
                 or not tr_info.get("scheduler_horizon_matched")
-                or elapsed_after_subproc > (trial_deadline_sec - min(5.0, upload_reserve_sec * 0.5))
+                or elapsed_after_subproc >= trial_deadline_sec
             ):
                 trial_status = "INCOMPLETE"
                 if incomplete_reason is None:
@@ -1530,8 +1566,86 @@ def run_queue_loop(
                     else:
                         incomplete_reason = (
                             f"whole_trial_deadline_exceeded_before_upload("
-                            f"{elapsed_after_subproc:.1f}s>{trial_deadline_sec:.1f}s)"
+                            f"{elapsed_after_subproc:.1f}s>={trial_deadline_sec:.1f}s)"
                         )
+
+            def _upload_with_shared_budget(
+                local_p: Path,
+                remote_uri: str,
+                *,
+                label: str,
+            ) -> dict[str, Any]:
+                nonlocal trial_status, incomplete_reason, metrics
+                now_t = time.monotonic()
+                rem_t = t_deadline - now_t
+                if trial_status == "OK" and rem_t <= 0.0:
+                    trial_status = "INCOMPLETE"
+                    incomplete_reason = (
+                        f"whole_trial_deadline_exceeded_before_{label}_upload("
+                        f"{now_t - t_trial_0:.1f}s>={trial_deadline_sec:.1f}s)"
+                    )
+                    metrics = None
+                eff_timeout = (
+                    max(0.5, min(DEFAULT_GCLOUD_CP_TIMEOUT_SEC, rem_t))
+                    if trial_status == "OK"
+                    else DEFAULT_GCLOUD_CP_TIMEOUT_SEC
+                )
+                try:
+                    info = _upload_immutable_artifact(local_p, remote_uri, timeout=eff_timeout)
+                except GCSRPCError:
+                    if trial_status == "OK" and time.monotonic() >= t_deadline:
+                        trial_status = "INCOMPLETE"
+                        incomplete_reason = (
+                            f"whole_trial_deadline_exceeded_on_{label}_upload_timeout("
+                            f"{time.monotonic() - t_trial_0:.1f}s>={trial_deadline_sec:.1f}s)"
+                        )
+                        metrics = None
+                        info = _upload_immutable_artifact(
+                            local_p, remote_uri, timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC
+                        )
+                    else:
+                        raise
+                after_t = time.monotonic()
+                if trial_status == "OK" and after_t > t_deadline:
+                    trial_status = "INCOMPLETE"
+                    incomplete_reason = (
+                        f"whole_trial_deadline_exceeded_during_{label}_upload("
+                        f"{after_t - t_trial_0:.1f}s>{trial_deadline_sec:.1f}s)"
+                    )
+                    metrics = None
+                return info
+
+            # 1. Upload supporting artifacts FIRST under the single shared shrinking deadline!
+            artifact_hashes: dict[str, dict[str, Any]] = {
+                "recipe.yaml": _upload_with_shared_budget(
+                    local_recipe,
+                    f"{shared_dest}/recipe.yaml",
+                    label="recipe",
+                ),
+            }
+            private_artifact_hashes: dict[str, dict[str, Any]] = {}
+            if dev_preds_path.is_file():
+                private_artifact_hashes["dev_predictions.json"] = _upload_with_shared_budget(
+                    dev_preds_path,
+                    f"{private_dest}/dev_predictions.json",
+                    label="dev_predictions",
+                )
+            if trial_log_path.is_file():
+                private_artifact_hashes["trial.log"] = _upload_with_shared_budget(
+                    trial_log_path,
+                    f"{private_dest}/trial.log",
+                    label="trial_log",
+                )
+
+            # 2. Finalize trial_result.json LAST after checking remaining shared budget!
+            rem_final = t_deadline - time.monotonic()
+            if trial_status == "OK" and rem_final <= 0.0:
+                trial_status = "INCOMPLETE"
+                incomplete_reason = (
+                    f"whole_trial_deadline_exceeded_before_result_upload("
+                    f"{time.monotonic() - t_trial_0:.1f}s>={trial_deadline_sec:.1f}s)"
+                )
+                metrics = None
 
             res["round_id"] = round_id
             res["attempt_id"] = attempt_id
@@ -1544,37 +1658,28 @@ def run_queue_loop(
                 json.dumps(res, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
-
-            # Upload immutable artifacts with finalized status and verified SHA-256 BEFORE ledger!
-            upload_timeout = (
-                max(5.0, min(DEFAULT_GCLOUD_CP_TIMEOUT_SEC, trial_deadline_sec - elapsed_after_subproc))
-                if trial_status == "OK"
-                else DEFAULT_GCLOUD_CP_TIMEOUT_SEC
+            result_gcs_uri = f"{shared_dest}/trial_result.json"
+            artifact_hashes["trial_result.json"] = _upload_with_shared_budget(
+                result_json_path,
+                result_gcs_uri,
+                label="trial_result",
             )
-            artifact_hashes: dict[str, dict[str, Any]] = {
-                "trial_result.json": _upload_immutable_artifact(
-                    result_json_path,
-                    f"{shared_dest}/trial_result.json",
-                    timeout=upload_timeout,
-                ),
-                "recipe.yaml": _upload_immutable_artifact(
-                    local_recipe,
-                    f"{shared_dest}/recipe.yaml",
-                    timeout=upload_timeout,
-                ),
-            }
-            private_artifact_hashes: dict[str, dict[str, Any]] = {}
-            if dev_preds_path.is_file():
-                private_artifact_hashes["dev_predictions.json"] = _upload_immutable_artifact(
-                    dev_preds_path,
-                    f"{private_dest}/dev_predictions.json",
-                    timeout=upload_timeout,
+            # If the final trial_result.json upload itself pushed past t_deadline while OK,
+            # publish an immutable finalized INCOMPLETE result object so result & ledger match 100%!
+            if res["status"] == "OK" and trial_status == "INCOMPLETE":
+                res["status"] = "INCOMPLETE"
+                res["incomplete_reason"] = incomplete_reason
+                res["metrics"] = None
+                inc_result_path = trial_out_dir / "trial_result_incomplete.json"
+                inc_result_path.write_text(
+                    json.dumps(res, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
                 )
-            if trial_log_path.is_file():
-                private_artifact_hashes["trial.log"] = _upload_immutable_artifact(
-                    trial_log_path,
-                    f"{private_dest}/trial.log",
-                    timeout=upload_timeout,
+                result_gcs_uri = f"{shared_dest}/trial_result_incomplete.json"
+                artifact_hashes["trial_result.json"] = _upload_immutable_artifact(
+                    inc_result_path,
+                    result_gcs_uri,
+                    timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC,
                 )
 
             trial_wall = time.monotonic() - t_trial_0
@@ -1613,7 +1718,7 @@ def run_queue_loop(
                     "est_cu": round(trial_est_cu, 4),
                     "best_score_so_far": best_score,
                     "best_recipe_id": best_recipe_id,
-                    "result_gcs_uri": f"{shared_dest}/trial_result.json",
+                    "result_gcs_uri": result_gcs_uri,
                     "artifact_hashes": artifact_hashes,
                     "private_artifact_hashes": private_artifact_hashes,
                     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1650,7 +1755,7 @@ def run_queue_loop(
                 if best_score is None or score_val > best_score:
                     best_score = score_val
                     best_recipe_id = recipe.recipe_id
-            elif recipe.recipe_id == baseline_replica_recipe_id or recipe.replica_of == baseline_recipe_id:
+            elif recipe.recipe_id == baseline_replica_recipe_id:
                 decision = "baseline_replica"
                 replica_score = score_val
                 replica_attempt_id = attempt_id

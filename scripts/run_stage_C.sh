@@ -363,7 +363,11 @@ spawn_orphan_monitor_watchdog() {
   local sess="${3:-}"
   local wlog="${JOB_DIR}/${LOG_PREFIX}_orphan_watchdog_${RUN_ATTEMPT_ID}.log"
   local wpid_file="${JOB_DIR}/.orphan_watchdog_${RUN_ATTEMPT_ID}.pid"
-  nohup bash -c '
+  local -a detach_cmd=(nohup)
+  if command -v setsid >/dev/null 2>&1; then
+    detach_cmd=(setsid)
+  fi
+  "${detach_cmd[@]}" bash -c '
     COLAB="$1"
     TIMEOUT_S="$2"
     POLL_S="$3"
@@ -700,6 +704,11 @@ WATCHDOG_LOG=""
 STOP_CONFIRM_FAILED_MARKER=""
 EXEC_PID=""
 EXEC_PID_FILE=""
+ALLOC_PID=""
+ALLOC_ATTEMPTED=0
+ALLOC_IN_PROGRESS_SESSION=""
+SIGNAL_RECEIVED=""
+CLEANUP_RUNNING=0
 STOP_CONFIRM_FAILED=0
 RUN_ATTEMPT_ID="$(date -u +%Y%m%dT%H%M%SZ)_$$"
 
@@ -814,11 +823,52 @@ run_tracked_colab_upload() {
   return "${rc}"
 }
 
+on_signal() {
+  local sig="$1"
+  SIGNAL_RECEIVED="${sig}"
+  echo "=== RECEIVED SIGNAL ${sig} — TERMINATING IN-FLIGHT COMMANDS AND RECONCILING ===" >&2
+  if [[ -n "${ALLOC_PID}" ]]; then
+    pkill -P "${ALLOC_PID}" 2>/dev/null || true
+    kill -TERM "${ALLOC_PID}" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "${ALLOC_PID}" 2>/dev/null || true
+    wait "${ALLOC_PID}" 2>/dev/null || true
+    ALLOC_PID=""
+  fi
+  kill_running_exec
+  exit 143
+}
+
 cleanup() {
   local rc=$?
-  echo "=== CLEANUP (rc=${rc}) ==="
-  if ! stop_current_session "${LAST_GPU_TYPE:-unknown}"; then
-    rc=1
+  if [[ "${CLEANUP_RUNNING}" -eq 1 ]]; then
+    return
+  fi
+  CLEANUP_RUNNING=1
+  trap '' INT TERM HUP
+  echo "=== CLEANUP (rc=${rc}, signal=${SIGNAL_RECEIVED:-none}) ==="
+  if [[ -n "${CURRENT_SESSION}" ]]; then
+    if ! stop_current_session "${LAST_GPU_TYPE:-unknown}"; then
+      rc=1
+    fi
+  elif [[ "${ALLOC_ATTEMPTED}" -eq 1 ]]; then
+    local rec_sess="${ALLOC_IN_PROGRESS_SESSION:-${SESSION:-}}"
+    echo "=== RECONCILING COLAB ASSIGNMENTS AFTER ALLOCATION REQUEST (sess=${rec_sess}) ===" >&2
+    if ! reconcile_uncertain_colab_new "${rec_sess}" "${rc}" "${LAST_GPU_TYPE:-unknown}"; then
+      rc=1
+    fi
+    ALLOC_ATTEMPTED=0
+    ALLOC_IN_PROGRESS_SESSION=""
+  else
+    if ! stop_current_session "${LAST_GPU_TYPE:-unknown}"; then
+      rc=1
+    fi
+  fi
+  if [[ -n "${SIGNAL_RECEIVED}" ]]; then
+    if [[ "${rc}" -eq 0 ]]; then
+      rc=143
+    fi
+    publish_failed_status "signal_interrupted_${SIGNAL_RECEIVED}" "${LAST_GPU_TYPE:-unknown}" "${TIER_STATUS_GCS_URI:-}"
   fi
   if [[ "${STOP_CONFIRM_FAILED}" -ne 0 && "${rc}" -eq 0 ]]; then
     rc=1
@@ -835,7 +885,10 @@ cleanup() {
   fi
   exit "${rc}"
 }
-trap cleanup EXIT INT TERM
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+trap cleanup EXIT
 
 read -r -a GPU_TIERS <<< "${GPU_ORDER_STR}"
 NUM_TIERS="${#GPU_TIERS[@]}"
@@ -896,24 +949,36 @@ PY
   fi
   echo "=== [TIER $((idx+1))/${NUM_TIERS}] TRYING GPU=${GPU_TYPE} (spent=${SPENT_SO_FAR} CU, remaining_budget=${REMAINING_BUDGET} CU, min_required=${MIN_REQUIRED_CU} CU, reserve=${EXPORT_RESERVE} CU, is_last=${IS_LAST}) ==="
 
-  SESSION_ALLOC_REQ_TS="$(date +%s)"
+  SESSION_ALLOC_TS=""
   ALLOC_OK=0
   if [[ "${IS_LAST}" -eq 0 ]]; then
     for attempt in 1 2 3; do
       echo "[ALLOC:${GPU_TYPE}] Attempt ${attempt}/3..."
+      ATTEMPT_ALLOC_TS="$(date +%s)"
+      ALLOC_ATTEMPTED=1
+      ALLOC_IN_PROGRESS_SESSION="${SESSION}"
       set +e
-      COLAB_CLI_ASSIGN_RETRIES=0 timeout -k 5 "${COLAB_NEW_TIMEOUT_SEC}" "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}"
+      COLAB_CLI_ASSIGN_RETRIES=0 timeout -k 5 "${COLAB_NEW_TIMEOUT_SEC}" "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}" &
+      ALLOC_PID=$!
+      wait "${ALLOC_PID}"
       new_rc=$?
+      ALLOC_PID=""
       set -e
       if [[ "${new_rc}" -eq 0 ]]; then
         CURRENT_SESSION="${SESSION}"
+        ALLOC_IN_PROGRESS_SESSION=""
+        SESSION_ALLOC_TS="${ATTEMPT_ALLOC_TS}"
         ALLOC_OK=1
         break
       fi
       if ! reconcile_uncertain_colab_new "${SESSION}" "${new_rc}" "${GPU_TYPE}"; then
+        ALLOC_ATTEMPTED=0
+        ALLOC_IN_PROGRESS_SESSION=""
         FINAL_RC=1
         exit 1
       fi
+      ALLOC_ATTEMPTED=0
+      ALLOC_IN_PROGRESS_SESSION=""
       sleep "${ALLOC_RETRY_SLEEP_SEC}"
     done
   else
@@ -927,19 +992,31 @@ PY
         exit 42
       fi
       echo "[ALLOC:${GPU_TYPE}] Attempt ${attempt} (elapsed=${elapsed}s)..."
+      ATTEMPT_ALLOC_TS="$(date +%s)"
+      ALLOC_ATTEMPTED=1
+      ALLOC_IN_PROGRESS_SESSION="${SESSION}"
       set +e
-      COLAB_CLI_ASSIGN_RETRIES=0 timeout -k 5 "${COLAB_NEW_TIMEOUT_SEC}" "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}"
+      COLAB_CLI_ASSIGN_RETRIES=0 timeout -k 5 "${COLAB_NEW_TIMEOUT_SEC}" "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}" &
+      ALLOC_PID=$!
+      wait "${ALLOC_PID}"
       new_rc=$?
+      ALLOC_PID=""
       set -e
       if [[ "${new_rc}" -eq 0 ]]; then
         CURRENT_SESSION="${SESSION}"
+        ALLOC_IN_PROGRESS_SESSION=""
+        SESSION_ALLOC_TS="${ATTEMPT_ALLOC_TS}"
         ALLOC_OK=1
         break
       fi
       if ! reconcile_uncertain_colab_new "${SESSION}" "${new_rc}" "${GPU_TYPE}"; then
+        ALLOC_ATTEMPTED=0
+        ALLOC_IN_PROGRESS_SESSION=""
         FINAL_RC=1
         exit 1
       fi
+      ALLOC_ATTEMPTED=0
+      ALLOC_IN_PROGRESS_SESSION=""
       sleep "${ALLOC_RETRY_SLEEP_SEC}"
     done
   fi
@@ -950,10 +1027,12 @@ PY
   fi
 
   # Start background CU budget + independent alloc-to-stop deadline watchdog IMMEDIATELY
-  # after GPU allocation (BEFORE uploads!). Redirected to WATCHDOG_LOG (never holds parent pipes!)
-  # and stays ALIVE if stop confirmation fails until Active assignments: 0 is confirmed!
+  # after SUCCESSFUL GPU allocation (BEFORE uploads!). Redirected to WATCHDOG_LOG (never holds
+  # parent pipes!) and stays ALIVE if stop confirmation fails until Active assignments: 0!
   SESSION_START_BALANCE="${CUR_BAL}"
-  SESSION_ALLOC_TS="$(date +%s)"
+  if [[ -z "${SESSION_ALLOC_TS}" ]]; then
+    SESSION_ALLOC_TS="$(date +%s)"
+  fi
   STOP_SENT_MARKER="${JOB_DIR}/.stop_sent_${SESSION}"
   rm -f "${STOP_SENT_MARKER}" "${STOP_SENT_MARKER}.tmp"
   (
@@ -980,9 +1059,9 @@ PY
 
       sleep "${WATCHDOG_POLL_SEC}"
 
-      # Independent allocation-to-confirmed-stop wall-clock deadline!
+      # Independent allocation-to-confirmed-stop wall-clock deadline (from SUCCESSFUL allocation)!
       if [[ "${ALLOC_TO_STOP_DEADLINE_SEC}" -gt 0 ]]; then
-        alloc_elapsed=$(( $(date +%s) - SESSION_ALLOC_REQ_TS ))
+        alloc_elapsed=$(( $(date +%s) - SESSION_ALLOC_TS ))
         if [[ "${alloc_elapsed}" -ge "${ALLOC_TO_STOP_DEADLINE_SEC}" ]]; then
           echo "[CU_WATCHDOG:${GPU_TYPE}] Independent alloc-to-stop deadline reached (${alloc_elapsed}s >= ${ALLOC_TO_STOP_DEADLINE_SEC}s) — HARD_STOP!"
           printf "hard_stop_reason=alloc_to_stop_deadline_exceeded\nalloc_elapsed_sec=%s\n" "${alloc_elapsed}" > "${HARD_STOP_MARKER}"
@@ -1219,7 +1298,7 @@ cmd = [
     "--graceful-stop-cu", "${REMAINING_GRACEFUL}",
     "--est-trial-cu", "${AR_EST_TRIAL_CU}",
     "--stop-reserve-cu", "${AR_STOP_RESERVE_CU}",
-    "--alloc-epoch-sec", "${SESSION_ALLOC_REQ_TS}",
+    "--alloc-epoch-sec", "${SESSION_ALLOC_TS}",
     "--fixed-steps", "${AR_FIXED_STEPS}",
     "--trial-deadline-sec", "${AR_TRIAL_DEADLINE_SEC}",
     "--idle-timeout-sec", "${AR_IDLE_TIMEOUT_SEC}",

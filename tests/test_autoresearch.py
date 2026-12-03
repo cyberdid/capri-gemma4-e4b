@@ -704,8 +704,8 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     assert ledger_lines[2]["decision"] == "pending_replica_calibration"
     assert ledger_lines[3]["decision"] == "invalid_recipe"
     assert "duplicate_recipe_id" in ledger_lines[3]["reason"]
-    assert ledger_lines[4]["decision"] == "invalid_recipe"
-    assert "duplicate_recipe_hash_without_replica_of" in ledger_lines[4]["reason"]
+    assert ledger_lines[4]["decision"] == "rejected_unexpected_recipe"
+    assert "rejected_unexpected_recipe" in ledger_lines[4]["reason"]
     assert ledger_lines[5]["decision"] == "baseline_replica"
 
     # Immutable attempt_id artifact separation: shared vs private prefix!
