@@ -306,6 +306,18 @@ def extract_record_texts(record: dict[str, Any]) -> list[str]:
             elif isinstance(item, dict) and isinstance(item.get("text"), str):
                 segments.append(item["text"])
 
+    # Also scan explicit canary tokens (top-level or metadata.canaries) so sentinel leakage
+    # inside canary metadata is never missed by preflight or post-filter checks.
+    canary_lists: list[Any] = [record.get("canaries")]
+    meta = record.get("metadata")
+    if isinstance(meta, dict):
+        canary_lists.append(meta.get("canaries"))
+    for clist in canary_lists:
+        if isinstance(clist, list):
+            for tok in clist:
+                if isinstance(tok, str) and tok.strip():
+                    segments.append(tok)
+
     return segments
 
 

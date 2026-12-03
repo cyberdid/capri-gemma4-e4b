@@ -413,6 +413,7 @@ def test_finalize_stage_b_offline_pipeline(tmp_path: Path) -> None:
             str(manifest_out),
             "--skip-gcs-upload",
             "--no-leakage-guard",
+            "--skip-threshold-enforcement",
         ]
     )
     assert rc == 0

@@ -16,6 +16,7 @@ fi
 
 GCS_ROOT="${CAPRI_GCS_ROOT:-gs://your-gcs-bucket/capri-gemma4-e4b}"
 QUOTAS_JSON="${CAPRI_QUOTAS_JSON:-${REPO_ROOT}/../overseer/pilot/stage_B_quotas.json}"
+RUN_MANIFEST="${CAPRI_RUN_MANIFEST:-${REPO_ROOT}/configs/stage_b_manifest.json}"
 OVERSEER_OUT="${CAPRI_OVERSEER_DATA_B:-${REPO_ROOT}/../overseer/data_B}"
 WORK_DIR="${CAPRI_FINALIZE_WORK_DIR:-${REPO_ROOT}/work/stage_B_final}"
 MANIFEST_OUT="${CAPRI_STAGE_B_MANIFEST:-${REPO_ROOT}/manifests/stage_B_manifest.json}"
@@ -35,9 +36,15 @@ elif [[ -f "${REPO_ROOT}/data/open_smoke.jsonl" ]]; then
   OPEN_ARGS+=(--open-jsonl "${REPO_ROOT}/data/open_smoke.jsonl")
 fi
 
+MANIFEST_ARGS=()
+if [[ -f "${RUN_MANIFEST}" ]]; then
+  MANIFEST_ARGS+=(--run-manifest "${RUN_MANIFEST}")
+fi
+
 PYTHONPATH="${REPO_ROOT}/src" exec "${PYTHON_BIN}" "${SCRIPT_DIR}/finalize_stage_B.py" \
   --gcs-stage-b "${GCS_ROOT%/}/data/stage_B" \
   --quotas-json "${QUOTAS_JSON}" \
+  "${MANIFEST_ARGS[@]}" \
   --work-dir "${WORK_DIR}" \
   --overseer-out-dir "${OVERSEER_OUT}" \
   --manifest-out "${MANIFEST_OUT}" \

@@ -1420,6 +1420,7 @@ def test_gate_a4_stage_b_subtype_outcome_gates() -> None:
                 "text": f"Policy retention is {bp_de.params['retention_days']} days.",
                 "kind": "fact",
                 "document_evidence_ids": [live_ev_id],
+                "evidence_ids": [bp_de.params["existing_mem_id"]],
             },
         )
         errs_de = verify_blueprint_outcome(

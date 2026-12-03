@@ -88,6 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--train-uri", default=None)
     p.add_argument("--val-uri", default=None)
     p.add_argument("--export-quant", default="Q4_K_M")
+    p.add_argument("--budget-limit-cu", type=float, default=24.0)
+    p.add_argument("--export-reserve-cu", type=float, default=2.5)
+    p.add_argument("--probe-steps", type=int, default=5)
+    p.add_argument("--has-cheaper-fallback", action="store_true")
+    p.add_argument("--stop-file", default="/content/STAGE_C_STOP_FOR_EXPORT")
     p.add_argument("--skip-export", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p
@@ -112,6 +117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "export_gcs_uri": export_gcs_uri,
         "gcs_log_uri": gcs_log_uri,
         "export_quant": args.export_quant,
+        "budget_limit_cu": args.budget_limit_cu,
+        "export_reserve_cu": args.export_reserve_cu,
+        "probe_steps": args.probe_steps,
+        "has_cheaper_fallback": args.has_cheaper_fallback,
+        "stop_file": args.stop_file,
         "skip_export": args.skip_export,
     }
     if args.dry_run:
@@ -178,8 +188,71 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sft_gcs_uri,
                 "--run-name",
                 args.run_name,
+                "--budget-limit-cu",
+                str(args.budget_limit_cu),
+                "--export-reserve-cu",
+                str(args.export_reserve_cu),
+                "--probe-steps",
+                str(args.probe_steps),
+                "--stop-file",
+                str(args.stop_file),
             ]
+            if args.has_cheaper_fallback:
+                train_cmd.append("--has-cheaper-fallback")
             rc_train = _stream_cmd(train_cmd, "STAGE_C_SFT_V1", log_fh, cwd=str(REPO_DIR))
+            if rc_train == 43:
+                # 5-step CU forecast exceeded budget and a cheaper GPU tier is available
+                rc_final = 43
+                return rc_final
+            if rc_train != 0:
+                # If auto GPU profile hit CUDA OOM with bs=2/ga=8 (e.g. L4 24GB), retry once with safe bs=1/ga=16 + 4bit + GC
+                log_tail = LOG_PATH.read_text(encoding="utf-8", errors="ignore")[-8000:]
+                if "OutOfMemoryError" in log_tail or "CUDA out of memory" in log_tail:
+                    safe_cmd = [
+                        sys.executable,
+                        str(REPO_DIR / "train" / "train_sft_qlora.py"),
+                        "--config",
+                        str(REPO_DIR / args.config),
+                        "--train-file",
+                        train_uri,
+                        "--val-file",
+                        val_uri,
+                        "--output-dir",
+                        str(sft_out_dir),
+                        "--gcs-uri",
+                        sft_gcs_uri,
+                        "--run-name",
+                        args.run_name,
+                        "--batch-size",
+                        "1",
+                        "--grad-accum",
+                        "16",
+                        "--budget-limit-cu",
+                        str(args.budget_limit_cu),
+                        "--export-reserve-cu",
+                        str(args.export_reserve_cu),
+                        "--probe-steps",
+                        str(args.probe_steps),
+                        "--stop-file",
+                        str(args.stop_file),
+                    ]
+                    if args.has_cheaper_fallback:
+                        safe_cmd.append("--has-cheaper-fallback")
+                    # Override auto_gpu_profile by patching a temporary config without auto_gpu_profile
+                    cfg_obj = json.loads((REPO_DIR / args.config).read_text(encoding="utf-8"))
+                    cfg_obj["auto_gpu_profile"] = False
+                    cfg_obj["load_in_4bit"] = True
+                    cfg_obj["gradient_checkpointing"] = True
+                    cfg_obj["batch_size"] = 1
+                    cfg_obj["grad_accum"] = 16
+                    cfg_obj["group_by_length"] = False
+                    safe_cfg_path = Path("/content/sft_v1_oom_safe.json")
+                    safe_cfg_path.write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
+                    safe_cmd[safe_cmd.index("--config") + 1] = str(safe_cfg_path)
+                    rc_train = _stream_cmd(safe_cmd, "STAGE_C_SFT_V1_OOM_SAFE", log_fh, cwd=str(REPO_DIR))
+                    if rc_train == 43:
+                        rc_final = 43
+                        return rc_final
             if rc_train != 0:
                 raise RuntimeError(f"SFT training failed with rc={rc_train}")
 

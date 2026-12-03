@@ -91,6 +91,14 @@ class SFTTrainConfig:
     save_steps: int
     eval_steps: int
     load_best_model_at_end: bool
+    auto_gpu_profile: bool
+    load_in_4bit: bool
+    gradient_checkpointing: bool
+    budget_limit_cu: float
+    export_reserve_cu: float
+    probe_steps: int
+    has_cheaper_fallback: bool
+    stop_file: str | None
     seed: int
     report_to: str
     chat_template: str | None
@@ -203,6 +211,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable saving best checkpoint by val loss when --val-file is provided.",
     )
+    parser.add_argument(
+        "--auto-gpu-profile",
+        action="store_true",
+        help="Auto-select BF16 vs 4-bit, gradient checkpointing, bs/ga (batch_eff=16), and optimizer from detected GPU VRAM.",
+    )
+    parser.add_argument(
+        "--no-4bit",
+        action="store_true",
+        help="Train LoRA on pure BF16 base weights instead of 4-bit NF4 QLoRA (faster on A100/H100).",
+    )
+    parser.add_argument(
+        "--no-gradient-checkpointing",
+        action="store_true",
+        help="Disable gradient checkpointing when GPU VRAM allows (80GB H100/A100: ~25-30% faster).",
+    )
+    parser.add_argument("--budget-limit-cu", type=float, default=24.0)
+    parser.add_argument("--export-reserve-cu", type=float, default=2.5)
+    parser.add_argument("--probe-steps", type=int, default=5)
+    parser.add_argument(
+        "--has-cheaper-fallback",
+        action="store_true",
+        help="Exit with code 43 after --probe-steps if projected CU > --budget-limit-cu so launcher switches to cheaper GPU.",
+    )
+    parser.add_argument(
+        "--stop-file",
+        default=None,
+        help="Path polled at step end; when created by CU watchdog, triggers graceful stop + best-checkpoint restore for export.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--report-to", default="none")
     parser.add_argument(
@@ -233,6 +269,10 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
                 defaults_to_set["no_load_best_model_at_end"] = not bool(v)
             elif k == "assistant_only_loss":
                 defaults_to_set["no_assistant_only_loss"] = not bool(v)
+            elif k == "load_in_4bit":
+                defaults_to_set["no_4bit"] = not bool(v)
+            elif k == "gradient_checkpointing":
+                defaults_to_set["no_gradient_checkpointing"] = not bool(v)
             elif k in valid_dests:
                 defaults_to_set[k] = v
         parser.set_defaults(**defaults_to_set)
@@ -274,6 +314,14 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         save_steps=args.save_steps,
         eval_steps=args.eval_steps,
         load_best_model_at_end=not args.no_load_best_model_at_end,
+        auto_gpu_profile=bool(args.auto_gpu_profile),
+        load_in_4bit=not args.no_4bit,
+        gradient_checkpointing=not args.no_gradient_checkpointing,
+        budget_limit_cu=float(args.budget_limit_cu),
+        export_reserve_cu=float(args.export_reserve_cu),
+        probe_steps=int(args.probe_steps),
+        has_cheaper_fallback=bool(args.has_cheaper_fallback),
+        stop_file=args.stop_file,
         seed=args.seed,
         report_to=args.report_to,
         chat_template=args.chat_template,
@@ -770,6 +818,205 @@ def _describe_model_attn(model: Any) -> dict[str, Any]:
     return out
 
 
+OVER_BUDGET_EXIT_CODE = 43
+
+
+def resolve_gpu_training_profile(
+    gpu_name: str,
+    vram_gib: float,
+    *,
+    batch_eff: int = 16,
+) -> dict[str, Any]:
+    """Select quality-preserving speed profile (BF16 vs 4-bit, GC, bs/ga) for the detected GPU.
+
+    Preserves ``batch_size * grad_accum == batch_eff`` across all GPU tiers and NEVER drops data.
+    """
+    upper = (gpu_name or "").upper()
+    if "H100" in upper and vram_gib >= 70.0:
+        bs = min(4, batch_eff) if batch_eff % 4 == 0 else min(2, batch_eff)
+        # 80 GB comfortably fits BF16 Gemma 4 E4B (15.9 GiB) + bs=2 without GC (~49 GiB peak);
+        # keep bs=2, ga=8 so 4,625..6,144-tok batches have >= 25 GiB headroom with GC disabled!
+        bs = 2 if batch_eff % 2 == 0 else 1
+        return {
+            "tier": "H100_80GB",
+            "load_in_4bit": False,
+            "gradient_checkpointing": False,
+            "batch_size": bs,
+            "grad_accum": max(1, batch_eff // bs),
+            "eval_batch_size": 4,
+            "group_by_length": True,
+            "optim": "adamw_torch_fused",
+            "est_cu_per_hour": 15.5,
+            "export_reserve_cu": 2.5,
+            "est_export_hours": 0.12,
+        }
+    if vram_gib >= 70.0:
+        bs = 2 if batch_eff % 2 == 0 else 1
+        return {
+            "tier": "A100_80GB",
+            "load_in_4bit": False,
+            "gradient_checkpointing": False,
+            "batch_size": bs,
+            "grad_accum": max(1, batch_eff // bs),
+            "eval_batch_size": 4,
+            "group_by_length": True,
+            "optim": "adamw_torch_fused",
+            "est_cu_per_hour": 13.0,
+            "export_reserve_cu": 2.5,
+            "est_export_hours": 0.15,
+        }
+    if vram_gib >= 36.0:
+        bs = 2 if batch_eff % 2 == 0 else 1
+        return {
+            "tier": "A100_40GB",
+            "load_in_4bit": False,
+            "gradient_checkpointing": True,
+            "batch_size": bs,
+            "grad_accum": max(1, batch_eff // bs),
+            "eval_batch_size": 2,
+            "group_by_length": True,
+            "optim": "paged_adamw_8bit",
+            "est_cu_per_hour": 12.0,
+            "export_reserve_cu": 2.5,
+            "est_export_hours": 0.15,
+        }
+    # L4 24GB (or T4 16GB fallback): 4-bit NF4 QLoRA + GC, bs=2/ga=8 with group_by_length (OOM-safe fallback bs=1/ga=16)
+    bs = 2 if (vram_gib >= 20.0 and batch_eff % 2 == 0) else 1
+    return {
+        "tier": "L4_24GB" if vram_gib >= 20.0 else "SMALL_GPU",
+        "load_in_4bit": True,
+        "gradient_checkpointing": True,
+        "batch_size": bs,
+        "grad_accum": max(1, batch_eff // bs),
+        "eval_batch_size": 2 if vram_gib >= 20.0 else 1,
+        "group_by_length": bs > 1,
+        "optim": "paged_adamw_8bit",
+        "est_cu_per_hour": 2.0,
+        "export_reserve_cu": 1.0,
+        "est_export_hours": 0.21,
+    }
+
+
+def compute_speed_budget_forecast(
+    *,
+    measured_sec_per_step: float,
+    planned_steps: int,
+    val_examples: int,
+    eval_steps: int | None,
+    batch_eff: int,
+    gpu_cu_per_hour: float,
+    budget_limit_cu: float,
+    export_reserve_cu: float,
+    est_export_hours: float,
+    setup_hours: float = 0.14,
+    has_cheaper_fallback: bool = False,
+) -> dict[str, Any]:
+    """Forecast total wall-clock hours & CU from measured early-step latency.
+
+    Never truncates dataset rows: if over budget and no cheaper GPU tier remains, recommends
+    fewer optimizer steps (fewer epochs over the FULL shuffled dataset) aligned to ``eval_steps``.
+    """
+    sps = max(0.1, float(measured_sec_per_step))
+    planned_steps = max(1, int(planned_steps))
+    n_evals = (planned_steps // eval_steps) if (eval_steps and eval_steps > 0 and val_examples > 0) else 0
+    # Forward-only eval is ~0.33x of fwd+bwd time per example
+    sec_per_val_pass = (val_examples / max(1, batch_eff)) * sps * 0.35 if val_examples > 0 else 0.0
+    est_train_hours = (planned_steps * sps) / 3600.0
+    est_eval_hours = (n_evals * sec_per_val_pass) / 3600.0
+    est_total_hours = est_train_hours + est_eval_hours + est_export_hours + setup_hours
+    est_total_cu = est_total_hours * gpu_cu_per_hour
+    within_budget = est_total_cu <= budget_limit_cu
+
+    decision = "continue"
+    recommended_max_steps = planned_steps
+    if not within_budget:
+        if has_cheaper_fallback:
+            decision = "fallback_cheaper_gpu"
+        else:
+            decision = "reduce_max_steps"
+            usable_cu = max(1.0, budget_limit_cu - export_reserve_cu - setup_hours * gpu_cu_per_hour)
+            usable_sec = (usable_cu / max(0.1, gpu_cu_per_hour)) * 3600.0
+            eval_overhead_per_step = (sec_per_val_pass / eval_steps) if (eval_steps and eval_steps > 0) else 0.0
+            raw_steps = int(usable_sec / max(0.1, sps + eval_overhead_per_step))
+            if eval_steps and eval_steps > 0 and raw_steps >= eval_steps:
+                aligned = (raw_steps // eval_steps) * eval_steps
+            else:
+                aligned = raw_steps
+            recommended_max_steps = max(min(planned_steps, eval_steps or 25), min(planned_steps, aligned))
+
+    return {
+        "measured_sec_per_step": round(sps, 2),
+        "planned_steps": planned_steps,
+        "planned_evals": n_evals,
+        "est_train_hours": round(est_train_hours, 3),
+        "est_eval_hours": round(est_eval_hours, 3),
+        "est_export_hours": round(est_export_hours, 3),
+        "est_setup_hours": round(setup_hours, 3),
+        "est_total_hours": round(est_total_hours, 3),
+        "gpu_cu_per_hour": round(gpu_cu_per_hour, 2),
+        "est_total_cu": round(est_total_cu, 2),
+        "budget_limit_cu": round(budget_limit_cu, 2),
+        "export_reserve_cu": round(export_reserve_cu, 2),
+        "within_budget": within_budget,
+        "has_cheaper_fallback": has_cheaper_fallback,
+        "decision": decision,
+        "recommended_max_steps": recommended_max_steps,
+    }
+
+
+def probe_gemma4_sdpa_kernels() -> dict[str, Any]:
+    """Probe which PyTorch SDPA CUDA kernels actually accept Gemma 4 E4B's attention geometries:
+    - 35 sliding-window layers: head_dim=256 with 4D float sliding-window attention_mask
+    - 7 global-attention layers: head_dim=512 with causal masking
+    """
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        return {"device": "no_torch"}
+    if not torch.cuda.is_available():
+        return {"device": "cpu"}
+
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    backends = [
+        ("flash", SDPBackend.FLASH_ATTENTION),
+        ("cudnn", SDPBackend.CUDNN_ATTENTION),
+        ("mem_efficient", SDPBackend.EFFICIENT_ATTENTION),
+        ("math", SDPBackend.MATH),
+    ]
+    results: dict[str, dict[str, bool]] = {}
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+
+    for label, head_dim, use_4d_mask in (
+        ("sliding_hd256_4d_mask", 256, True),
+        ("global_hd512_causal", 512, False),
+        ("global_hd512_4d_mask", 512, True),
+    ):
+        q = torch.randn(1, 8, 128, head_dim, device=device, dtype=dtype)
+        k = torch.randn(1, 8, 128, head_dim, device=device, dtype=dtype)
+        v = torch.randn(1, 8, 128, head_dim, device=device, dtype=dtype)
+        mask = torch.zeros(1, 1, 128, 128, device=device, dtype=dtype) if use_4d_mask else None
+        per_be: dict[str, bool] = {}
+        for be_name, be_enum in backends:
+            try:
+                with sdpa_kernel([be_enum]):
+                    _ = F.scaled_dot_product_attention(
+                        q, k, v, attn_mask=mask, is_causal=(not use_4d_mask)
+                    )
+                per_be[be_name] = True
+            except Exception:
+                per_be[be_name] = False
+        results[label] = per_be
+
+    return {
+        "device": torch.cuda.get_device_name(0),
+        "vram_gib": round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1),
+        "kernels": results,
+    }
+
+
 def build_bnb_config_dict() -> dict[str, Any]:
     """Return canonical Gemma 4 QLoRA BitsAndBytes parameters (serializable for dry-run)."""
     return {
@@ -1113,22 +1360,77 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        bnb_4bit_quant_storage=torch.bfloat16,
+    import math
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    else:
+        gpu_name = "CPU"
+        vram_gib = 0.0
+
+    batch_eff = max(1, cfg.batch_size * cfg.grad_accum)
+    if cfg.auto_gpu_profile and torch.cuda.is_available():
+        gpu_profile = resolve_gpu_training_profile(gpu_name, vram_gib, batch_eff=batch_eff)
+        eff_load_in_4bit = bool(gpu_profile["load_in_4bit"])
+        eff_gc = bool(gpu_profile["gradient_checkpointing"])
+        eff_bs = int(gpu_profile["batch_size"])
+        eff_ga = int(gpu_profile["grad_accum"])
+        eff_eval_bs = int(gpu_profile["eval_batch_size"])
+        eff_group_by_len = bool(gpu_profile["group_by_length"])
+        eff_optim = str(gpu_profile["optim"])
+        gpu_cu_per_hour = float(gpu_profile["est_cu_per_hour"])
+        eff_export_reserve = float(gpu_profile["export_reserve_cu"])
+        eff_export_hours = float(gpu_profile["est_export_hours"])
+    else:
+        gpu_profile = resolve_gpu_training_profile(gpu_name, vram_gib, batch_eff=batch_eff)
+        eff_load_in_4bit = bool(cfg.load_in_4bit)
+        eff_gc = bool(cfg.gradient_checkpointing)
+        eff_bs = int(cfg.batch_size)
+        eff_ga = int(cfg.grad_accum)
+        eff_eval_bs = int(cfg.eval_batch_size or cfg.batch_size)
+        eff_group_by_len = bool(cfg.group_by_length)
+        eff_optim = "paged_adamw_8bit" if eff_load_in_4bit else "adamw_torch_fused"
+        gpu_cu_per_hour = float(gpu_profile["est_cu_per_hour"])
+        eff_export_reserve = float(cfg.export_reserve_cu)
+        eff_export_hours = float(gpu_profile["est_export_hours"])
+
+    print(
+        f"[GPU_PROFILE] gpu={gpu_name} ({vram_gib:.1f} GiB) | tier={gpu_profile['tier']} | "
+        f"4bit={eff_load_in_4bit} gc={eff_gc} bs={eff_bs} ga={eff_ga} (batch_eff={eff_bs * eff_ga}) "
+        f"eval_bs={eff_eval_bs} group_by_length={eff_group_by_len} optim={eff_optim}",
+        flush=True,
+    )
+
+    sdpa_probe = probe_gemma4_sdpa_kernels()
+    print(f"[SDPA_PROBE] {json.dumps(sdpa_probe)}", flush=True)
+
+    bnb_config = (
+        BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_quant_storage=torch.bfloat16,
+        )
+        if eff_load_in_4bit
+        else None
     )
 
     resolved_attn = resolve_attn_implementation(cfg.attn_implementation, cfg.base_model)
+    load_kwargs: dict[str, Any] = {
+        "device_map": "auto",
+        "dtype": torch.bfloat16,
+    }
+    if bnb_config is not None:
+        load_kwargs["quantization_config"] = bnb_config
     try:
         model = AutoModelForMultimodalLM.from_pretrained(
             cfg.base_model,
-            quantization_config=bnb_config,
-            device_map="auto",
-            dtype=torch.bfloat16,
             attn_implementation=resolved_attn,
+            **load_kwargs,
         )
     except (TypeError, ValueError) as exc:
         if not isinstance(resolved_attn, dict):
@@ -1145,15 +1447,14 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         model = AutoModelForMultimodalLM.from_pretrained(
             cfg.base_model,
             config=model_cfg,
-            quantization_config=bnb_config,
-            device_map="auto",
-            dtype=torch.bfloat16,
+            **load_kwargs,
         )
 
     actual_attn = _describe_model_attn(model)
     print(f"[ATTN] Requested={cfg.attn_implementation} | Resolved={json.dumps(actual_attn)}")
     model.config.use_cache = False
-    model.enable_input_require_grads()
+    if eff_gc:
+        model.enable_input_require_grads()
 
     lora_config = LoraConfig(**build_lora_config_dict(cfg))
 
@@ -1252,23 +1553,130 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         )
         eff_save_steps = eff_eval_steps
 
+    steps_per_epoch = max(1, math.ceil(len(train_dataset) / max(1, eff_bs * eff_ga)))
+    planned_total_steps = (
+        cfg.max_steps if cfg.max_steps > 0 else max(1, int(round(steps_per_epoch * cfg.epochs)))
+    )
+    forecast_holder: dict[str, Any] = {}
+    fallback_triggered = {"flag": False}
+    stop_file_triggered = {"flag": False}
+
+    class SpeedForecastAndBudgetCallback(TrainerCallback):
+        """Measure early-step throughput (~5 steps), upload CU/time forecast to GCS, and handle
+        graceful CU-watchdog stop-file (saving & loading best val_loss checkpoint before GGUF export).
+        """
+
+        def __init__(self) -> None:
+            self.step_times: list[tuple[int, float]] = []
+            self.probed = False
+            self.adjusted_max_steps: int | None = None
+
+        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            now = time.monotonic()
+            gstep = int(state.global_step)
+            self.step_times.append((gstep, now))
+
+            # 1. Early-step (~5 steps) speed & CU forecast
+            if not self.probed and cfg.probe_steps > 0 and gstep >= cfg.probe_steps:
+                self.probed = True
+                # Skip step 1 warmup if >= 3 timestamps available
+                if len(self.step_times) >= 3:
+                    t_start = self.step_times[1][1]
+                    s_start = self.step_times[1][0]
+                    sps = (now - t_start) / max(1, gstep - s_start)
+                else:
+                    sps = (now - self.step_times[0][1]) / max(1, gstep)
+                fc = compute_speed_budget_forecast(
+                    measured_sec_per_step=sps,
+                    planned_steps=planned_total_steps,
+                    val_examples=len(eval_dataset) if eval_dataset is not None else 0,
+                    eval_steps=eff_eval_steps,
+                    batch_eff=eff_bs * eff_ga,
+                    gpu_cu_per_hour=gpu_cu_per_hour,
+                    budget_limit_cu=cfg.budget_limit_cu,
+                    export_reserve_cu=eff_export_reserve,
+                    est_export_hours=eff_export_hours,
+                    has_cheaper_fallback=cfg.has_cheaper_fallback,
+                )
+                fc["gpu_name"] = gpu_name
+                fc["gpu_tier"] = gpu_profile["tier"]
+                fc["probe_step"] = gstep
+                fc["peak_vram_mib"] = (
+                    round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+                    if torch.cuda.is_available()
+                    else 0.0
+                )
+                forecast_holder.update(fc)
+                fc_path = out_dir / "speed_forecast.json"
+                fc_path.write_text(json.dumps(fc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                print(f"[FORECAST] {json.dumps(fc, ensure_ascii=False)}", flush=True)
+                if cfg.gcs_uri:
+                    try:
+                        gcs_cp(str(fc_path), f"{cfg.gcs_uri}/speed_forecast.json", recursive=False)
+                    except Exception as exc:
+                        print(f"[WARN] Failed to upload speed_forecast.json to GCS: {exc}", flush=True)
+
+                if fc["decision"] == "fallback_cheaper_gpu":
+                    print(
+                        f"[BUDGET] Projected {fc['est_total_cu']:.2f} CU > {cfg.budget_limit_cu:.2f} CU "
+                        f"on {gpu_profile['tier']}; exiting with code {OVER_BUDGET_EXIT_CODE} to fall back to cheaper GPU.",
+                        flush=True,
+                    )
+                    fallback_triggered["flag"] = True
+                    control.should_training_stop = True
+                    return control
+                if fc["decision"] == "reduce_max_steps" and fc["recommended_max_steps"] < planned_total_steps:
+                    self.adjusted_max_steps = int(fc["recommended_max_steps"])
+                    print(
+                        f"[BUDGET] Projected {fc['est_total_cu']:.2f} CU > {cfg.budget_limit_cu:.2f} CU "
+                        f"on final tier {gpu_profile['tier']}; reducing max_steps {planned_total_steps} -> "
+                        f"{self.adjusted_max_steps} (fewer epochs over FULL dataset; best val checkpoint preserved).",
+                        flush=True,
+                    )
+
+            # 2. Enforce dynamically reduced max_steps (fewer epochs on same dataset)
+            if self.adjusted_max_steps is not None and gstep >= self.adjusted_max_steps:
+                control.should_evaluate = bool(eval_dataset is not None)
+                control.should_save = True
+                control.should_training_stop = True
+                return control
+
+            # 3. Graceful CU-watchdog stop-file (preserves export reserve & best checkpoint!)
+            if cfg.stop_file and Path(cfg.stop_file).exists():
+                print(
+                    f"[CU_WATCHDOG_GRACEFUL] Stop file {cfg.stop_file} detected at step {gstep}; "
+                    "evaluating, saving checkpoint, restoring best val_loss checkpoint, and proceeding to GGUF export.",
+                    flush=True,
+                )
+                stop_file_triggered["flag"] = True
+                control.should_evaluate = bool(eval_dataset is not None)
+                control.should_save = True
+                control.should_training_stop = True
+                return control
+            return control
+
+    callbacks.append(SpeedForecastAndBudgetCallback())
+
     sft_args = SFTConfig(
         output_dir=str(out_dir),
         run_name=cfg.run_name,
         num_train_epochs=cfg.epochs,
         max_steps=cfg.max_steps,
-        per_device_train_batch_size=cfg.batch_size,
-        per_device_eval_batch_size=cfg.eval_batch_size or cfg.batch_size,
-        gradient_accumulation_steps=cfg.grad_accum,
-        group_by_length=cfg.group_by_length,
+        per_device_train_batch_size=eff_bs,
+        per_device_eval_batch_size=eff_eval_bs,
+        gradient_accumulation_steps=eff_ga,
+        group_by_length=eff_group_by_len,
         learning_rate=cfg.lr,
         warmup_steps=cfg.warmup_ratio,
         weight_decay=cfg.weight_decay,
         lr_scheduler_type="cosine",
-        optim="paged_adamw_8bit",
+        optim=eff_optim,
         bf16=True,
-        gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
+        tf32=torch.cuda.is_available(),
+        dataloader_num_workers=2 if torch.cuda.is_available() else 0,
+        dataloader_pin_memory=torch.cuda.is_available(),
+        gradient_checkpointing=eff_gc,
+        gradient_checkpointing_kwargs={"use_reentrant": False} if eff_gc else None,
         max_length=cfg.max_seq_len,
         packing=False,
         dataset_kwargs={"skip_prepare_dataset": True},
@@ -1326,6 +1734,8 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     t0 = time.monotonic()
     trainer.train()
     elapsed = time.monotonic() - t0
+    if fallback_triggered["flag"]:
+        raise SystemExit(OVER_BUDGET_EXIT_CODE)
     peak_vram_mib = (
         round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
         if torch.cuda.is_available()
@@ -1366,6 +1776,21 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         "train_mask_stats": train_mask_stats,
         "eval_mask_stats": eval_mask_stats,
         "resolved_attn": actual_attn,
+        "gpu_profile": {
+            "gpu_name": gpu_name,
+            "vram_gib": round(vram_gib, 1),
+            "tier": gpu_profile["tier"],
+            "load_in_4bit": eff_load_in_4bit,
+            "gradient_checkpointing": eff_gc,
+            "batch_size": eff_bs,
+            "grad_accum": eff_ga,
+            "eval_batch_size": eff_eval_bs,
+            "group_by_length": eff_group_by_len,
+            "optim": eff_optim,
+        },
+        "sdpa_kernel_probe": sdpa_probe,
+        "speed_forecast": forecast_holder,
+        "graceful_budget_stop_triggered": stop_file_triggered["flag"],
         "lora_matched_module_count": len(lora_module_paths),
         "lora_matched_leaf_types": lora_leaf_names,
         "lm_only_lora_verified": True,

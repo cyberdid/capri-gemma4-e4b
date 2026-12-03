@@ -4830,10 +4830,14 @@ def generate_blueprints(
                 candidate_slot += step
                 continue
             if leakage_guard is not None:
-                # Preflight ALL user turns + evidence + canaries against B-12 evals
+                # Preflight ALL user turns + formatted Evidence + raw evidence + canaries against B-12 evals
+                probe_msgs: list[dict[str, Any]] = [{"role": "user", "content": ut} for ut in user_turns]
+                if bp.evidence:
+                    probe_msgs.append(format_evidence_message(bp.evidence))
                 probe_rec = {
-                    "messages": [{"role": "user", "content": ut} for ut in user_turns]
-                    + [{"role": "system", "content": str(ev.get("text", ""))} for ev in bp.evidence],
+                    "messages": probe_msgs,
+                    "evidence": list(bp.evidence),
+                    "canaries": list(bp.canaries),
                     "metadata": {"canaries": list(bp.canaries)},
                 }
                 if leakage_guard.check_record(probe_rec):
