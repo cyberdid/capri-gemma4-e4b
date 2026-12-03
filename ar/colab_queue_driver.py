@@ -92,6 +92,7 @@ DEFAULT_STOP_RESERVE_CU = 0.5  # 10-min reserve at 3.0 CU/hr = 0.50 CU
 
 DEFAULT_GCLOUD_TIMEOUT_SEC = 30.0
 DEFAULT_GCLOUD_CP_TIMEOUT_SEC = 60.0
+DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC = 90.0  # Fixed independent timeout for final trial_result.json & ledger uploads
 MAX_GCLOUD_RETRIES = 3
 GCLOUD_RETRY_BACKOFF_SEC = 0.25
 MAX_DOWNLOAD_FAILS_PER_FILE = 3
@@ -111,6 +112,10 @@ _TERMINAL_TRIAL_STATUSES = frozenset({"OK", "INCOMPLETE", "DISQUALIFIED", "FAILE
 
 class GCSRPCError(RuntimeError):
     """Raised when a GCS RPC fails due to network/auth/5xx/timeout/precondition (NOT 404)."""
+
+
+class ArtifactConflictError(RuntimeError):
+    """Raised when a write-once artifact gets 412 Precondition Failed and remote SHA-256 differs."""
 
 
 def estimate_cu_rate_for_gpu(gpu_name: str) -> float:
@@ -173,6 +178,11 @@ def _is_gcs_not_found(stderr: str) -> bool:
     return any(pat in low for pat in _NOT_FOUND_PATTERNS)
 
 
+def _is_gcs_precondition_failed(msg: str) -> bool:
+    low = (msg or "").lower()
+    return "412" in low or "precondition" in low
+
+
 def _run_gcloud(
     args: Sequence[str],
     *,
@@ -231,6 +241,42 @@ def _gcloud_cat(uri: str, *, timeout: float = DEFAULT_GCLOUD_TIMEOUT_SEC) -> str
     if res.returncode == 0:
         return res.stdout
     return None
+
+
+def _gcloud_cat_bytes(uri: str, *, timeout: float = DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC) -> bytes | None:
+    """Read raw object bytes from GCS for exact SHA-256 verification on 412 reconciliation."""
+    cmd = ["gcloud", "storage", "cat", uri]
+    last_err = ""
+    for attempt in range(1, MAX_GCLOUD_RETRIES + 1):
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            last_err = f"timeout after {timeout:.1f}s: {exc}"
+            if attempt < MAX_GCLOUD_RETRIES:
+                time.sleep(GCLOUD_RETRY_BACKOFF_SEC * attempt)
+                continue
+            raise GCSRPCError(f"GCS RPC timed out ({' '.join(cmd)}): {last_err}") from exc
+
+        stderr_str = (
+            res.stderr.decode("utf-8", errors="replace")
+            if isinstance(res.stderr, bytes)
+            else str(res.stderr or "")
+        )
+        if res.returncode == 0:
+            if isinstance(res.stdout, bytes):
+                return res.stdout
+            return str(res.stdout).encode("utf-8")
+        if _is_gcs_not_found(stderr_str):
+            return None
+        last_err = f"rc={res.returncode} stderr={stderr_str.strip()[:300]}"
+        if attempt < MAX_GCLOUD_RETRIES:
+            time.sleep(GCLOUD_RETRY_BACKOFF_SEC * attempt)
+    raise GCSRPCError(f"GCS RPC failed ({' '.join(cmd)}): {last_err}")
 
 
 def get_gcs_object_generation(uri: str, *, timeout: float = DEFAULT_GCLOUD_TIMEOUT_SEC) -> str:
@@ -327,8 +373,22 @@ def append_and_sync_ledger(
     next_text = existing_text + json.dumps(entry, ensure_ascii=False) + "\n"
     tmp_ledger = local_ledger.with_suffix(".jsonl.tmp")
     tmp_ledger.write_text(next_text, encoding="utf-8")
+    expected_sha = _sha256_file(tmp_ledger)
     try:
-        _gcloud_cp(str(tmp_ledger), ledger_gcs_uri, if_generation_match=gen)
+        try:
+            _gcloud_cp(
+                str(tmp_ledger),
+                ledger_gcs_uri,
+                if_generation_match=gen,
+                timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC,
+            )
+        except GCSRPCError as exc:
+            if not _is_gcs_precondition_failed(str(exc)):
+                raise
+            # Reconcile 412 after a client timeout on a write that actually committed on GCS
+            remote_bytes = _gcloud_cat_bytes(ledger_gcs_uri, timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC)
+            if remote_bytes is None or hashlib.sha256(remote_bytes).hexdigest() != expected_sha:
+                raise
         tmp_ledger.replace(local_ledger)
     finally:
         if tmp_ledger.exists():
@@ -345,12 +405,31 @@ def _upload_immutable_artifact(
     *,
     timeout: float = DEFAULT_GCLOUD_CP_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """Upload an immutable write-once artifact (``--if-generation-match=0``) and record SHA-256."""
+    """Upload an immutable write-once artifact (``--if-generation-match=0``) and record SHA-256.
+
+    On ``412 Precondition Failed``, reads the existing GCS object and compares SHA-256:
+    - exact SHA-256 match (prior timed-out attempt succeeded on server) -> treat as success;
+    - SHA-256 mismatch or unreadable -> raise ``ArtifactConflictError``.
+    """
     if not local_path.is_file():
         raise FileNotFoundError(f"Expected local artifact missing before upload: {local_path}")
     sha = _sha256_file(local_path)
     size_bytes = local_path.stat().st_size
-    _gcloud_cp(str(local_path), remote_uri, if_generation_match="0", timeout=timeout)
+    try:
+        _gcloud_cp(str(local_path), remote_uri, if_generation_match="0", timeout=timeout)
+    except GCSRPCError as exc:
+        if not _is_gcs_precondition_failed(str(exc)):
+            raise
+        remote_bytes = _gcloud_cat_bytes(remote_uri, timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC)
+        if remote_bytes is None:
+            raise ArtifactConflictError(
+                f"artifact_conflict: 412 on {remote_uri} but existing object is unreadable"
+            ) from exc
+        remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+        if remote_sha != sha:
+            raise ArtifactConflictError(
+                f"artifact_conflict: {remote_uri} sha256 mismatch (local={sha[:12]}, remote={remote_sha[:12]})"
+            ) from exc
     return {
         "uri": remote_uri,
         "sha256": sha,
@@ -1615,72 +1694,95 @@ def run_queue_loop(
                     metrics = None
                 return info
 
-            # 1. Upload supporting artifacts FIRST under the single shared shrinking deadline!
-            artifact_hashes: dict[str, dict[str, Any]] = {
-                "recipe.yaml": _upload_with_shared_budget(
-                    local_recipe,
-                    f"{shared_dest}/recipe.yaml",
-                    label="recipe",
-                ),
-            }
-            private_artifact_hashes: dict[str, dict[str, Any]] = {}
-            if dev_preds_path.is_file():
-                private_artifact_hashes["dev_predictions.json"] = _upload_with_shared_budget(
-                    dev_preds_path,
-                    f"{private_dest}/dev_predictions.json",
-                    label="dev_predictions",
-                )
-            if trial_log_path.is_file():
-                private_artifact_hashes["trial.log"] = _upload_with_shared_budget(
-                    trial_log_path,
-                    f"{private_dest}/trial.log",
-                    label="trial_log",
-                )
+            # 1. Upload supporting artifacts FIRST under the shared 3000s deadline;
+            # 2. Finalize status ONCE BEFORE uploading trial_result.json (status is NEVER mutated afterwards);
+            # 3. Upload trial_result.json with its own fixed independent timeout (90s, <=3 retries);
+            # 4. On ArtifactConflictError (412 with different SHA-256), record FAILED `artifact_conflict`
+            #    in ledger and continue to the next queued trial without crashing the driver!
+            try:
+                artifact_hashes: dict[str, dict[str, Any]] = {
+                    "recipe.yaml": _upload_with_shared_budget(
+                        local_recipe,
+                        f"{shared_dest}/recipe.yaml",
+                        label="recipe",
+                    ),
+                }
+                private_artifact_hashes: dict[str, dict[str, Any]] = {}
+                if dev_preds_path.is_file():
+                    private_artifact_hashes["dev_predictions.json"] = _upload_with_shared_budget(
+                        dev_preds_path,
+                        f"{private_dest}/dev_predictions.json",
+                        label="dev_predictions",
+                    )
+                if trial_log_path.is_file():
+                    private_artifact_hashes["trial.log"] = _upload_with_shared_budget(
+                        trial_log_path,
+                        f"{private_dest}/trial.log",
+                        label="trial_log",
+                    )
 
-            # 2. Finalize trial_result.json LAST after checking remaining shared budget!
-            rem_final = t_deadline - time.monotonic()
-            if trial_status == "OK" and rem_final <= 0.0:
-                trial_status = "INCOMPLETE"
-                incomplete_reason = (
-                    f"whole_trial_deadline_exceeded_before_result_upload("
-                    f"{time.monotonic() - t_trial_0:.1f}s>={trial_deadline_sec:.1f}s)"
-                )
-                metrics = None
+                # Single final deadline check BEFORE writing & uploading trial_result.json.
+                # Once finalized here, status NEVER changes (even if final upload is slow)!
+                if trial_status == "OK" and time.monotonic() >= t_deadline:
+                    trial_status = "INCOMPLETE"
+                    incomplete_reason = (
+                        f"whole_trial_deadline_exceeded_before_result_upload("
+                        f"{time.monotonic() - t_trial_0:.1f}s>={trial_deadline_sec:.1f}s)"
+                    )
+                    metrics = None
 
-            res["round_id"] = round_id
-            res["attempt_id"] = attempt_id
-            res["session_attempt_id"] = session_attempt_id
-            res["status"] = trial_status
-            res["incomplete_reason"] = incomplete_reason
-            if trial_status != "OK":
-                res["metrics"] = None
-            result_json_path.write_text(
-                json.dumps(res, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            result_gcs_uri = f"{shared_dest}/trial_result.json"
-            artifact_hashes["trial_result.json"] = _upload_with_shared_budget(
-                result_json_path,
-                result_gcs_uri,
-                label="trial_result",
-            )
-            # If the final trial_result.json upload itself pushed past t_deadline while OK,
-            # publish an immutable finalized INCOMPLETE result object so result & ledger match 100%!
-            if res["status"] == "OK" and trial_status == "INCOMPLETE":
-                res["status"] = "INCOMPLETE"
+                res["round_id"] = round_id
+                res["attempt_id"] = attempt_id
+                res["session_attempt_id"] = session_attempt_id
+                res["status"] = trial_status
                 res["incomplete_reason"] = incomplete_reason
-                res["metrics"] = None
-                inc_result_path = trial_out_dir / "trial_result_incomplete.json"
-                inc_result_path.write_text(
+                if trial_status != "OK":
+                    res["metrics"] = None
+                result_json_path.write_text(
                     json.dumps(res, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
-                result_gcs_uri = f"{shared_dest}/trial_result_incomplete.json"
+                result_gcs_uri = f"{shared_dest}/trial_result.json"
                 artifact_hashes["trial_result.json"] = _upload_immutable_artifact(
-                    inc_result_path,
+                    result_json_path,
                     result_gcs_uri,
-                    timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC,
+                    timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC,
                 )
+            except ArtifactConflictError as conflict_exc:
+                trials_failed += 1
+                trial_wall = time.monotonic() - t_trial_0
+                trial_est_cu = (trial_wall / 3600.0) * cu_rate
+                conflict_reason = str(conflict_exc)
+                if not conflict_reason.startswith("artifact_conflict"):
+                    conflict_reason = f"artifact_conflict:{conflict_reason}"
+                _log(f"FAILED attempt_id={attempt_id} reason={conflict_reason}", log_fh)
+                conflict_entry = {
+                    "trial_index": len(entries) + 1,
+                    "round_id": round_id,
+                    "attempt_id": attempt_id,
+                    "session_attempt_id": session_attempt_id,
+                    "queue_file": queue_file,
+                    "recipe_id": recipe.recipe_id,
+                    "recipe_hash": recipe.recipe_hash,
+                    "replica_of": recipe.replica_of,
+                    "status": "FAILED",
+                    "decision": "failed",
+                    "disqualified": True,
+                    "reason": conflict_reason,
+                    "score": None,
+                    "effective_score": None,
+                    "duration_sec": round(trial_wall, 2),
+                    "est_cu": round(trial_est_cu, 4),
+                    "best_score_so_far": best_score,
+                    "best_recipe_id": best_recipe_id,
+                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                ledger_generation = append_and_sync_ledger(
+                    conflict_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
+                )
+                entries.append(conflict_entry)
+                session_entries.append(conflict_entry)
+                continue
 
             trial_wall = time.monotonic() - t_trial_0
             trial_est_cu = (trial_wall / 3600.0) * cu_rate
@@ -1891,19 +1993,34 @@ def run_queue_loop(
                 json.dumps(fail_result_payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
-            artifact_hashes = {
-                "trial_result.json": _upload_immutable_artifact(
-                    result_json_path, f"{shared_dest}/trial_result.json"
-                ),
-                "recipe.yaml": _upload_immutable_artifact(
-                    local_recipe, f"{shared_dest}/recipe.yaml"
-                ),
-            }
-            private_artifact_hashes = {}
-            if trial_log_path.is_file():
-                private_artifact_hashes["trial.log"] = _upload_immutable_artifact(
-                    trial_log_path, f"{private_dest}/trial.log"
-                )
+            try:
+                artifact_hashes = {
+                    "trial_result.json": _upload_immutable_artifact(
+                        result_json_path,
+                        f"{shared_dest}/trial_result.json",
+                        timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC,
+                    ),
+                    "recipe.yaml": _upload_immutable_artifact(
+                        local_recipe,
+                        f"{shared_dest}/recipe.yaml",
+                        timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC,
+                    ),
+                }
+                private_artifact_hashes = {}
+                if trial_log_path.is_file():
+                    private_artifact_hashes["trial.log"] = _upload_immutable_artifact(
+                        trial_log_path,
+                        f"{private_dest}/trial.log",
+                        timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC,
+                    )
+            except ArtifactConflictError as conflict_exc:
+                status_label = "FAILED"
+                decision_label = "failed"
+                err_reason = str(conflict_exc)
+                if not err_reason.startswith("artifact_conflict"):
+                    err_reason = f"artifact_conflict:{err_reason}"
+                artifact_hashes = {}
+                private_artifact_hashes = {}
 
             fail_entry = {
                 "trial_index": len(entries) + 1,
