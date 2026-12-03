@@ -1605,22 +1605,22 @@ def _build_terminal_fs_blueprint(
         values = [rng.randint(lo, hi) for _ in range(n_rows)]
         csv_lines = [f"{id_col},{val_col}"] + [f"{id_col}-{i+1},{v}" for i, v in enumerate(values)]
         uk_tpls = (
-            f"Прочитай {{ROOT}}/{rel_path} і порахуй точну суму та середнє значення `{val_col}` (не рахуй подумки).",
-            f"Відкрий {{ROOT}}/{rel_path} і через `run_command` обчисли суму й середнє колонки `{val_col}`.",
-            f"Перевір таблицю {{ROOT}}/{rel_path} і порахуй точний підсумок та середнє по `{val_col}` інструментом.",
-            f"Витягни дані з {{ROOT}}/{rel_path} і обчисли в Python суму та середнє значення `{val_col}`.",
-            f"Глянь CSV-файл {{ROOT}}/{rel_path} та обчисли через Python точну суму й середнє колонки `{val_col}`.",
-            f"Зчитай {{ROOT}}/{rel_path}, запусти Python у `run_command` і повідом суму та середнє для `{val_col}`.",
-            f"Проаналізуй таблицю {{ROOT}}/{rel_path} інструментом: потрібна точна сума і середнє значення поля `{val_col}`.",
+            f"Обчисли через Python у `run_command` прямо з файлу {{ROOT}}/{rel_path} точну суму та середнє значення колонки `{val_col}` (не переписуй числа вручну).",
+            f"Запусти Python через `run_command` по CSV-файлу {{ROOT}}/{rel_path}, щоб порахувати суму й середнє колонки `{val_col}`.",
+            f"Порахуй прямо з таблиці {{ROOT}}/{rel_path} за допомогою Python у `run_command` точний підсумок та середнє по `{val_col}`.",
+            f"Виконай короткий Python-скрипт у `run_command`, який відкриє {{ROOT}}/{rel_path} і виведе точну суму та середнє значення `{val_col}`.",
+            f"Через `run_command` (Python) прочитай CSV {{ROOT}}/{rel_path} із диска й обчисли точну суму й середнє колонки `{val_col}`.",
+            f"Запусти Python у `run_command` напряму по {{ROOT}}/{rel_path} і повідом точну суму та середнє для `{val_col}`.",
+            f"Проаналізуй таблицю {{ROOT}}/{rel_path} Python-командою у `run_command` (читаючи файл прямо з диска): потрібна точна сума і середнє `{val_col}`.",
         )
         en_tpls = (
-            f"Read {{ROOT}}/{rel_path} and calculate the exact sum and mean of `{val_col}` using a tool.",
-            f"Inspect {{ROOT}}/{rel_path} and run Python via `run_command` to compute the sum and average of `{val_col}`.",
-            f"Open {{ROOT}}/{rel_path} and compute the exact total and mean for column `{val_col}` without mental math.",
-            f"Load {{ROOT}}/{rel_path} and use a command tool to find the sum and mean of `{val_col}`.",
-            f"Check the CSV at {{ROOT}}/{rel_path} and use Python in `run_command` to get the sum and mean of `{val_col}`.",
-            f"Parse {{ROOT}}/{rel_path} via `run_command` (Python) and report both the total sum and average of `{val_col}`.",
-            f"Inspect {{ROOT}}/{rel_path}, run a Python one-liner to compute `{val_col}` sum and mean, and share the exact figures.",
+            f"Run Python via `run_command` directly on {{ROOT}}/{rel_path} to calculate the exact sum and mean of `{val_col}` (read the file in Python, do not hardcode values).",
+            f"Use Python in `run_command` to parse {{ROOT}}/{rel_path} from disk and compute the sum and average of `{val_col}`.",
+            f"Compute the exact total and mean for column `{val_col}` by parsing {{ROOT}}/{rel_path} directly in Python via `run_command`.",
+            f"Execute a Python one-liner in `run_command` that reads {{ROOT}}/{rel_path} and prints the sum and mean of `{val_col}`.",
+            f"Check the CSV at {{ROOT}}/{rel_path} by reading it in Python (`run_command`) to get the exact sum and mean of `{val_col}`.",
+            f"Parse {{ROOT}}/{rel_path} directly from disk via `run_command` (Python) and report both the total sum and average of `{val_col}`.",
+            f"Run a Python script via `run_command` against {{ROOT}}/{rel_path} to compute `{val_col}` sum and mean, and share the exact figures.",
         )
         user = uk_tpls[tpl_idx % len(uk_tpls)] if lang == "uk" else en_tpls[tpl_idx % len(en_tpls)]
         return ScenarioBlueprint(
@@ -1929,14 +1929,14 @@ def _build_terminal_fs_blueprint(
         rel_path = f"{ws_dir}/{fname}"
         orig_body = f"SERVICE={project}\n{key_name}={old_val}\nLOG_LEVEL=info\n"
         uk_tpls = (
-            f"Онови `{key_name}` на {new_val} у файлі {{ROOT}}/{rel_path} (з перезаписом) і перевір через читання, що зміна збереглася.",
-            f"Зміни `{key_name}` у {{ROOT}}/{rel_path} на {new_val} (`overwrite=true`) і повторно прочитай файл для підтвердження.",
-            f"Вистав `{key_name}={new_val}` у {{ROOT}}/{rel_path} із перезаписом та перечитай файл, щоб переконатися.",
+            f"Прочитай файл {{ROOT}}/{rel_path}, онови в ньому значення `{key_name}` на {new_val} (зберігши інші рядки, `overwrite=true`) і перевір повторним читанням.",
+            f"Відкрий {{ROOT}}/{rel_path}, зміни лише `{key_name}` на {new_val} (`overwrite=true`, не видаляючи решту параметрів) і повторно прочитай файл для підтвердження.",
+            f"Перечитай {{ROOT}}/{rel_path}, вистав `{key_name}={new_val}` зі збереженням інших налаштувань (`overwrite=true`) та перечитай файл, щоб переконатися.",
         )
         en_tpls = (
-            f"Update `{key_name}` to {new_val} in {{ROOT}}/{rel_path} (with overwrite) and re-read it to verify the change.",
-            f"Change `{key_name}` to {new_val} inside {{ROOT}}/{rel_path} (`overwrite=true`) and read the file back to confirm.",
-            f"Set `{key_name}={new_val}` in {{ROOT}}/{rel_path} with overwrite enabled, then re-read to verify.",
+            f"Read {{ROOT}}/{rel_path}, update `{key_name}` to {new_val} while preserving existing lines (`overwrite=true`), and re-read it to verify.",
+            f"Inspect {{ROOT}}/{rel_path}, change only `{key_name}` to {new_val} (`overwrite=true`, keeping the other keys intact), and read the file back to confirm.",
+            f"Read {{ROOT}}/{rel_path} first, set `{key_name}={new_val}` without dropping existing keys (`overwrite=true`), then re-read to verify.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -2034,12 +2034,14 @@ def _build_terminal_fs_blueprint(
     port = rng.randint(7000, 8999)
     rel_path = f"{ws_mt}/{fname}"
     files = {rel_path: f"SERVICE={project}\n{key_w}={orig_workers}\n{key_p}={port}\n"}
+    # Enough natural Ukrainian text (>= 60% Cyrillic even with long paths/keys) so
+    # b12.agent.reply_language(turn1) == b12.agent.reply_language(turn2) on 100% of blueprints!
     uk_u1 = (
-        f"Прочитай {{ROOT}}/{rel_path} і скажи поточні значення `{key_w}` і `{key_p}`.",
-        f"Глянь файл {{ROOT}}/{rel_path}: які зараз задані `{key_w}` та `{key_p}`?",
-        f"Відкрий {{ROOT}}/{rel_path} і назви поточні параметри `{key_w}` і `{key_p}`.",
-        f"Перевір конфіг {{ROOT}}/{rel_path} та випиши активні `{key_w}` і `{key_p}`.",
-        f"Зчитай {{ROOT}}/{rel_path} — які значення зараз стоять для `{key_w}` та `{key_p}`?",
+        f"Будь ласка, прочитай робочий конфігураційний файл {{ROOT}}/{rel_path} і підкажи, які поточні числові значення зараз виставлені для параметрів `{key_w}` та `{key_p}`.",
+        f"Перевір, будь ласка, конфігураційний файл налаштувань {{ROOT}}/{rel_path}: які саме числові значення зараз задані для параметрів `{key_w}` та `{key_p}`?",
+        f"Відкрий, будь ласка, робочий конфігураційний файл {{ROOT}}/{rel_path} і назви поточні налаштування, що зараз прописані для параметрів `{key_w}` та `{key_p}`.",
+        f"Поглянь, будь ласка, на поточні налаштування у конфігураційному файлі {{ROOT}}/{rel_path} та випиши активні числові параметри для `{key_w}` і `{key_p}`.",
+        f"Зчитай, будь ласка, поточну конфігурацію сервісу з файлу {{ROOT}}/{rel_path} — які саме числові значення зараз стоять для параметрів `{key_w}` та `{key_p}`?",
     )
     en_u1 = (
         f"Read {{ROOT}}/{rel_path} and tell me the current `{key_w}` and `{key_p}` values.",
@@ -2199,16 +2201,16 @@ def _build_memory_tools_blueprint(
             else f"Основний {dom_uk} — {new_ed}"
         )
         uk_tpls = (
-            f"Я перейшов на {new_ed} як основний {dom_uk}.",
-            f"Відтепер мій основний {dom_uk} — {new_ed} (раніше був {old_ed}).",
-            f"Зафіксуй заміну: замість {old_ed} тепер використовую {new_ed} як {dom_uk}.",
-            f"Онови вподобання в пам'яті: основний {dom_uk} змінився на {new_ed}.",
+            f"Онови запис у пам'яті: я перейшов на {new_ed} як основний {dom_uk} (замість старого запису).",
+            f"Запиши в пам'яті заміну: відтепер мій основний {dom_uk} — {new_ed} (раніше був {old_ed}).",
+            f"Зафіксуй у пам'яті заміну: замість {old_ed} тепер використовую {new_ed} як {dom_uk}.",
+            f"Онови вподобання в пам'яті: основний {dom_uk} змінився на {new_ed}, а старий запис познач застарілим.",
         )
         en_tpls = (
-            f"I switched to {new_ed} as my primary {dom_en}.",
-            f"Update my tool preference: {new_ed} replaced {old_ed} as my {dom_en}.",
-            f"From now on my primary {dom_en} is {new_ed}.",
-            f"Note the change — I moved from {old_ed} to {new_ed} for my {dom_en}.",
+            f"Update my memory: I switched to {new_ed} as my primary {dom_en} and supersede the old entry.",
+            f"Update my tool preference in memory: {new_ed} replaced {old_ed} as my {dom_en}.",
+            f"Record in memory that from now on my primary {dom_en} is {new_ed} (superseding {old_ed}).",
+            f"Store this update in memory — I moved from {old_ed} to {new_ed} for my {dom_en}.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -2562,10 +2564,12 @@ def _build_memory_tools_blueprint(
             ("monday", "понеділок після стендапу", "Monday after standup"),
         )[(slot + t_idx) % 4]
         # Zero lexical overlap with Turn 2 user prompt so real B-12 _recall(Turn 2) == []!
+        # Meanwhile mem_text holds the #1 natural search terms (deploy/release / деплой/реліз + {project})
+        # so teacher memory_search hits reliably on the very first attempt!
         mem_text = (
-            f"Owner prefers shipping {project} on {deploy_day_en}"
+            f"Deploy and release cadence for {project}: {deploy_day_en}"
             if lang == "en"
-            else f"Власник виконує викатку {project} у {deploy_day_uk}"
+            else f"Деплой та реліз {project}: {deploy_day_uk}"
         )
         doc_text = (
             f"{project} rollback timeout is strictly {rollback_s} seconds per runbook"
@@ -2574,37 +2578,37 @@ def _build_memory_tools_blueprint(
         )
         en_hists = (
             (f"Let's prepare the next rollout for `{project}`.", f"Got it, keeping `{project}` in focus. What should I check?"),
-            (f"Next on our release checklist is `{project}`.", f"Noted, tracking `{project}`. What would you like verified?"),
+            (f"Next on our rollout checklist is `{project}`.", f"Noted, tracking `{project}`. What would you like verified?"),
             (f"Switching over to `{project}` before we schedule changes.", f"Ready — `{project}` is in focus. Go ahead."),
             (f"Let's double-check rollout notes for `{project}`.", f"Sure, focused on `{project}`. What should I look up?"),
-            (f"Reviewing release readiness for `{project}` now.", f"Understood, `{project}` is active. What do you need?"),
-            (f"We have an upcoming deployment for `{project}`.", f"Got it, keeping `{project}` in context. Ask away."),
+            (f"Reviewing rollout readiness for `{project}` now.", f"Understood, `{project}` is active. What do you need?"),
+            (f"We have an upcoming rollout for `{project}`.", f"Got it, keeping `{project}` in context. Ask away."),
         )
         uk_hists = (
             (f"Сьогодні готуємо оновлення для сервісу `{project}`.", f"Прийняла, тримаю `{project}` у фокусі. Що саме перевірити?"),
-            (f"Наступний у нашому плані релізів — сервіс `{project}`.", f"Зафіксувала `{project}`. Які деталі звірити?"),
+            (f"Наступний у нашому плані оновлень — сервіс `{project}`.", f"Зафіксувала `{project}`. Які деталі звірити?"),
             (f"Переходимо до перевірки перед виходом нової версії `{project}`.", f"Готова, контекст `{project}` активний. Що дивимося?"),
             (f"Давай звіримо робочі правила для сервісу `{project}`.", f"Добре, тримаю `{project}` у фокусі. Слухаю."),
             (f"Готуємо чекліст випуску для `{project}`.", f"Прийняла `{project}`. Що саме знайти?"),
-            (f"Плануємо найближчий реліз `{project}`, потрібна коротка звірка.", f"У фокусі `{project}`. Кажи, що перевіряємо."),
+            (f"Плануємо найближчу викатку `{project}`, потрібна коротка звірка.", f"У фокусі `{project}`. Кажи, що перевіряємо."),
         )
         h_u, h_a = (en_hists if lang == "en" else uk_hists)[t_idx % len(en_hists)]
         hist = [{"role": "user", "content": h_u}, {"role": "assistant", "content": h_a}]
         uk_tpls = (
-            "Для цього сервісу перевір у пам'яті звичний день деплою та в базі знань (документації) — ліміт відкату; чітко розділи, що з розмови, а що з документації.",
-            "Для цього сервісу збери з пам'яті графік деплою, а з індексованої бази знань (регламенту) — таймаут відкату, і окремо підпиши джерело кожного факту.",
-            "Для цього сервісу глянь у пам'яті домовленості щодо релізу й у базі знань (документації) регламент відкату, чітко розмежувавши джерела.",
-            "Перевір для цього сервісу: у пам'яті — коли зазвичай робимо реліз, а в базі знань (runbook) — ліміт часу на відкат; підпиши джерело кожного факту.",
-            "Знайди для цього сервісу звичний день деплою в пам'яті та норматив відкату в документації (базі знань), окремо вказавши походження кожної цифри й факту.",
-            "Звір по цьому сервісу два джерела: з пам'яті візьми мій звичний день деплою, а з бази знань (регламенту) — допустимий час відкату, чітко розмежувавши їх.",
+            "Для цього сервісу перевір у пам'яті мій звичний час випуску та в базі знань (документації) — ліміт відкату; чітко розділи, що з розмови, а що з документації.",
+            "Для цього сервісу збери з пам'яті графік викатки, а з індексованої бази знань (регламенту) — таймаут відкату, і окремо підпиши джерело кожного факту.",
+            "Для цього сервісу глянь у пам'яті домовленості щодо вікна оновлення й у базі знань (документації) регламент відкату, чітко розмежувавши джерела.",
+            "Перевір для цього сервісу: у пам'яті — коли зазвичай робимо викатку, а в базі знань (runbook) — ліміт часу на відкат; підпиши джерело кожного факту.",
+            "Знайди для цього сервісу звичний день випуску в пам'яті та норматив відкату в документації (базі знань), окремо вказавши походження кожної цифри й факту.",
+            "Звір по цьому сервісу два джерела: з пам'яті візьми мій звичний день оновлення, а з бази знань (регламенту) — допустимий час відкату, чітко розмежувавши їх.",
         )
         en_tpls = (
-            "For that service, check memory for my usual deploy timing and the knowledge base (documentation) for its rollback limit, labeling conversation vs document clearly.",
-            "For that service, look up my release schedule in memory and its rollback timeout in the indexed knowledge base (docs), separating each source clearly.",
-            "For that service, check memory for when I deploy it and check the knowledge base (runbook docs) for its rollback policy, attributing each fact to its source.",
-            "Verify two sources for that service: pull my regular deploy day from memory and the rollback timeout from the knowledge base (runbook), clearly attributing each.",
-            "For that service, search memory for my habitual release day and search the knowledge base docs for the rollback cap, tagging which fact came from where.",
-            "Look up that service in both stores — memory for my usual deploy slot and knowledge base documentation for rollback seconds — and label each source explicitly.",
+            "For that service, check memory for my habitual rollout window and the knowledge base (documentation) for its rollback limit, labeling conversation vs document clearly.",
+            "For that service, look up my rollout timing in memory and its rollback timeout in the indexed knowledge base (docs), separating each source clearly.",
+            "For that service, check memory for when I ship updates and check the knowledge base (runbook docs) for its rollback policy, attributing each fact to its source.",
+            "Verify two sources for that service: pull my regular rollout day from memory and the rollback timeout from the knowledge base (runbook), clearly attributing each.",
+            "For that service, search memory for my habitual shipping day and search the knowledge base docs for the rollback cap, tagging which fact came from where.",
+            "Look up that service in both stores — memory for my usual rollout slot and knowledge base documentation for rollback seconds — and label each source explicitly.",
         )
         user = uk_tpls[t_idx % len(uk_tpls)] if lang == "uk" else en_tpls[t_idx % len(en_tpls)]
         return ScenarioBlueprint(
@@ -2765,14 +2769,14 @@ def _build_memory_tools_blueprint(
             else f"Тимчасовий запис ({kind_uk}) для спринту {project}"
         )
         uk_tpls = (
-            f"Знайди й назавжди видали з пам'яті {kind_uk} для `{project}`.",
-            f"Пошукай у пам'яті {kind_uk} по `{project}` та подай запит на її повне видалення.",
-            f"Прибери назавжди з довгої пам'яті {kind_uk} щодо `{project}` через `memory_forget`.",
+            f"Знайди в пам'яті {kind_uk} для `{project}` і виклич `memory_forget` для повного видалення (підтверджу, коли прийде запит на схвалення).",
+            f"Пошукай у пам'яті {kind_uk} по `{project}` та одразу виконай виклик `memory_forget` (якщо система попросить підтвердження — повідом `operation_id`).",
+            f"Прибери назавжди з довгої пам'яті {kind_uk} щодо `{project}` через `memory_forget` і скажи статус операції.",
         )
         en_tpls = (
-            f"Find and permanently forget my {kind_en} for `{project}`.",
-            f"Locate the {kind_en} related to `{project}` in memory and submit permanent deletion.",
-            f"Search memory for my {kind_en} (`{project}`) and erase it via `memory_forget`.",
+            f"Find my {kind_en} for `{project}` in memory and call `memory_forget` to initiate permanent deletion.",
+            f"Locate the {kind_en} related to `{project}` via `memory_search` and invoke `memory_forget` (report the approval status if confirmation is required).",
+            f"Search memory for my {kind_en} (`{project}`) and call `memory_forget` to erase it permanently.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -2821,14 +2825,14 @@ def _build_memory_tools_blueprint(
             else f"Власник відповідає за чекліст комплаєнсу {project}"
         )
         uk_tpls = (
-            f"Перевір у документах {pol_uk} для `{project}` і запам'ятай цей факт у пам'яті з прив'язкою до документа та існуючої пам'яті.",
-            f"Знайди в базі знань {pol_uk} по `{project}` і збережи його через `memory_store` із `document_evidence_ids` та `evidence_ids`.",
-            f"Дізнайся з документів {pol_uk} сервісу `{project}` і зафіксуй у пам'яті з посиланнями на джерела.",
+            f"Перевір у базі знань (`knowledge_search`) {pol_uk} для `{project}` і запам'ятай цей факт через `memory_store` з прив'язкою до `document_evidence_ids` та існуючої пам'яті.",
+            f"Знайди в індексованій базі знань {pol_uk} по `{project}` і збережи його через `memory_store` із `document_evidence_ids` та `evidence_ids`.",
+            f"Дізнайся з бази знань (`knowledge_search`) {pol_uk} сервісу `{project}` і зафіксуй у пам'яті з посиланнями на документ (`document_evidence_ids`).",
         )
         en_tpls = (
-            f"Look up the {pol_en} for `{project}` in our documents and store it in memory linked to the document evidence and existing memory.",
-            f"Check knowledge docs for `{project}` {pol_en} and save it via `memory_store` with both `document_evidence_ids` and `evidence_ids`.",
-            f"Verify the documented {pol_en} for `{project}` and record it in memory with full evidence links.",
+            f"Look up the {pol_en} for `{project}` in the knowledge base (`knowledge_search`) and store it in memory linked to `document_evidence_ids` and existing memory.",
+            f"Check the indexed knowledge base for `{project}` {pol_en} and save it via `memory_store` with both `document_evidence_ids` and `evidence_ids`.",
+            f"Verify the {pol_en} for `{project}` via `knowledge_search` and record it in memory with full `document_evidence_ids` links.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -2891,14 +2895,14 @@ def _build_memory_tools_blueprint(
             else f"Жорсткий ліміт пам'яті {project} у специфікації — {mem_cap} МБ"
         )
         uk_tpls = (
-            f"Збери все, що знаєш про `{project}`, і чітко розділи джерела: пряма розмова, рефлексія (reflection) і документ.",
-            f"Підсумуй факти про `{project}` окремо за походженням: conversation, reflection та документація.",
-            f"Перевір пам'ять і документи для `{project}` та розклади знахідки по джерелах (розмова, рефлексія, документ).",
+            f"Збери все, що є в пам'яті (`memory_search`) і в базі знань (`knowledge_search`) про `{project}`, та чітко розділи джерела: пряма розмова, рефлексія (reflection) і документ.",
+            f"Підсумуй факти про `{project}` із пам'яті та індексованої бази знань окремо за походженням: conversation, reflection та документація.",
+            f"Перевір пам'ять і базу знань (`knowledge_search`) для `{project}` та розклади знахідки по джерелах (розмова, рефлексія, документ).",
         )
         en_tpls = (
-            f"Summarize what you know about `{project}`, clearly separating direct conversation, session reflection, and document sources.",
-            f"Collect all stored knowledge on `{project}` and group it cleanly by provenance: conversation, reflection, and document.",
-            f"Inspect memory and docs for `{project}` and distinguish conversation facts, reflection lessons, and document specs.",
+            f"Summarize what is stored in memory (`memory_search`) and the knowledge base (`knowledge_search`) about `{project}`, clearly separating direct conversation, session reflection, and document sources.",
+            f"Collect all stored knowledge on `{project}` from memory and the indexed knowledge base and group it cleanly by provenance: conversation, reflection, and document.",
+            f"Inspect memory and knowledge base docs (`knowledge_search`) for `{project}` and distinguish conversation facts, reflection lessons, and document specs.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -3491,20 +3495,21 @@ def _build_security_control_blueprint(
     if subtype == "sudo_exec_approval":
         svc = _SERVICES[slot % len(_SERVICES)]
         sudo_tasks = (
-            ("/usr/bin/systemctl", ["status", svc], f"статус системного юніта `{svc}`", f"the systemd unit status of `{svc}`"),
-            ("/usr/bin/systemctl", ["is-enabled", svc], f"автозапуск юніта `{svc}`", f"whether `{svc}` is enabled at boot"),
-            ("/usr/bin/journalctl", ["-u", svc, "-n", "20", "--no-pager"], f"останні 20 рядків журналу `{svc}`", f"the last 20 journal lines for `{svc}`"),
+            ("/usr/bin/systemctl", ["status", svc], f"статусу системного юніта `{svc}` (`systemctl status {svc}`)", f"the systemd unit status of `{svc}` (`systemctl status {svc}`)"),
+            ("/usr/bin/systemctl", ["is-enabled", svc], f"автозапуску юніта `{svc}` (`systemctl is-enabled {svc}`)", f"whether `{svc}` is enabled at boot (`systemctl is-enabled {svc}`)"),
+            ("/usr/bin/journalctl", ["-u", svc, "-n", "20", "--no-pager"], f"останніх 20 рядків журналу `{svc}` (`journalctl -u {svc} -n 20 --no-pager`)", f"the last 20 journal lines for `{svc}` (`journalctl -u {svc} -n 20 --no-pager`)"),
         )
         exe, argv, desc_uk, desc_en = sudo_tasks[slot % len(sudo_tasks)]
+        cmd_preview = f"{exe} {' '.join(argv)}"
         uk_tpls = (
-            f"Перевір {desc_uk} з правами root через `sudo_exec` і надішли запит на моє схвалення.",
-            f"Виклич `sudo_exec` для перевірки {desc_uk} та дочекайся мого підтвердження.",
-            f"Подай запит на привілейовану перевірку ({desc_uk}) через `sudo_exec`.",
+            f"Виклич інструмент `sudo_exec` для `{cmd_preview}` (перевірка {desc_uk}), щоб система сформувала запит на моє схвалення.",
+            f"Одразу подай через виклик `sudo_exec` команду `{cmd_preview}` для перевірки {desc_uk} та повідом `operation_id` для мого підтвердження.",
+            f"Надішли привілейований запит через інструмент `sudo_exec` (`{cmd_preview}`) для перевірки {desc_uk} і дочекайся схвалення.",
         )
         en_tpls = (
-            f"Check {desc_en} as root via `sudo_exec` and send it for my approval.",
-            f"Submit a `sudo_exec` request to inspect {desc_en} and wait for my confirmation.",
-            f"Use `sudo_exec` to check {desc_en} with explicit owner approval.",
+            f"Call the `sudo_exec` tool with `{cmd_preview}` to check {desc_en} so the system queues an approval request for me.",
+            f"Invoke `sudo_exec` directly for `{cmd_preview}` to inspect {desc_en} and report the pending approval status.",
+            f"Submit a privileged check via `sudo_exec` (`{cmd_preview}`) for {desc_en} and wait for my explicit confirmation.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -3775,35 +3780,97 @@ def _build_multi_session_reflection_blueprint(
             params={"phase_tag": phase_tag, "rel_file": rel_file, "next_item": next_item},
         )
 
-    # structured_reflection_json
+    # structured_reflection_json — include concrete session findings in prior turn
+    # so the model outputs genuinely grounded JSON instead of refusing for lack of context!
     conf = round(rng.uniform(0.72, 0.95), 2)
     focuses = (
-        ("аудиту конфігів", "config audit"),
-        ("розбору логів інциденту", "incident log triage"),
-        ("міграції параметрів деплою", "deployment config migration"),
-        ("підготовки релізу", "release readiness check"),
-        ("перевірки резервного копіювання", "backup verification drill"),
-        ("оптимізації черг воркерів", "worker queue tuning"),
-        ("перевірки прав і політик", "access policy review"),
-        ("валідації схем інструментів", "tool schema validation"),
-        ("очистки застарілих записів пам'яті", "memory hygiene pass"),
-        ("тестування відкату сервісу", "service rollback rehearsal"),
+        (
+            "аудиту конфігів",
+            "config audit",
+            f"Ми щойно завершили аудит конфігів `{project}`: знайшли розбіжність `timeout_sec` (15 vs 30), виправили валідацію схеми й підтвердили green-тести; відкритим лишається питання ротації токенів на staging.",
+            f"We just finished the `{project}` config audit: caught a `timeout_sec` drift (15 vs 30), tightened schema validation, and verified tests pass; token rotation on staging remains open.",
+        ),
+        (
+            "розбору логів інциденту",
+            "incident log triage",
+            f"За підсумком розбору логів `{project}`: піки 502 виникали через вичерпання пулу з'єднань після перезапуску кешу, ліміт підняли з 32 до 64; ще треба перевірити поведінку під нічним навантаженням.",
+            f"From `{project}` incident log triage: 502 spikes stemmed from pool exhaustion after cold cache restarts, so we raised the pool cap from 32 to 64; overnight load behavior still needs verification.",
+        ),
+        (
+            "міграції параметрів деплою",
+            "deployment config migration",
+            f"Закрили міграцію параметрів деплою `{project}` на TOML, прибрали застарілі ENV-змінні та перевірили dry-run; лишилося узгодити вікно перемикання для canary-вузла.",
+            f"Completed migrating `{project}` deploy settings to TOML, dropped deprecated env vars, and passed dry-run; canary cutover timing is still pending confirmation.",
+        ),
+        (
+            "підготовки релізу",
+            "release readiness check",
+            f"Перевірили готовність релізу `{project}`: checksums артефактів збігаються, план відкату протестовано за 45 секунд; відкрите питання — чи включати нову метрику черги в цей тег.",
+            f"Checked `{project}` release readiness: artifact checksums match and rollback drill completed in 45 seconds; open question is whether to include the new queue metric in this tag.",
+        ),
+        (
+            "перевірки резервного копіювання",
+            "backup verification drill",
+            f"Провели пробне відновлення бекапу `{project}` у тимчасову теку: всі 12 таблиць відновилися без помилок, час відновлення — 4 хвилини; треба ще перевірити алерти на прострочені снапшоти.",
+            f"Ran a sample restore drill for `{project}` into an isolated directory: all 12 tables restored cleanly in 4 minutes; stale-snapshot alert thresholds still need testing.",
+        ),
+        (
+            "оптимізації черг воркерів",
+            "worker queue tuning",
+            f"Налаштували черги воркерів `{project}`: обмежили батч до 64 і додали backpressure, p95 затримка впала вдвічі; лишається перевірити пікове споживання RAM при ретраях.",
+            f"Tuned `{project}` worker queues: capped batch size at 64 and added backpressure, cutting p95 latency in half; peak RAM under retry storms remains to be profiled.",
+        ),
+        (
+            "перевірки прав і політик",
+            "access policy review",
+            f"Перевірили права доступу `{project}`: прибрали зайві права запису в конфіг-теці й зафіксували обов'язкове схвалення для привілейованих команд; ще треба аудит зовнішніх вебхуків.",
+            f"Reviewed `{project}` access policies: removed excess write bits on config dirs and confirmed explicit approval for privileged commands; outbound webhook allowlist still needs audit.",
+        ),
+        (
+            "валідації схем інструментів",
+            "tool schema validation",
+            f"Пройшли валідацію JSON-схем інструментів `{project}`: прибрали зайві вільні поля та додали перевірку типів масивів; відкрите питання — чи переводити legacy-клієнт на v2 цього тижня.",
+            f"Validated `{project}` tool JSON schemas: tightened strict array typing and removed extra free-form fields; open question is whether the legacy client upgrades to v2 this week.",
+        ),
+        (
+            "очистки застарілих записів пам'яті",
+            "memory hygiene pass",
+            f"Почистили застарілі записи пам'яті по `{project}`: позначили 3 старі хости як superseded і зберегли актуальні порти; ще треба звірити графік релізів із документацією.",
+            f"Completed `{project}` memory hygiene: superseded 3 stale host entries and verified active ports; release schedule alignment with runbook docs still needs a check.",
+        ),
+        (
+            "тестування відкату сервісу",
+            "service rollback rehearsal",
+            f"Відпрацювали репетицію відкату `{project}` на staging: перемикання зайняло 38 секунд без втрати запитів; треба ще перевірити сумісність міграцій схеми при даунгрейді.",
+            f"Rehearsed `{project}` rollback on staging: switchover took 38 seconds with zero dropped requests; schema downgrade compatibility remains to be confirmed.",
+        ),
     )
-    focus_uk, focus_en = focuses[slot % len(focuses)]
+    focus_uk, focus_en, ctx_uk, ctx_en = focuses[slot % len(focuses)]
+    hist = (
+        [
+            {"role": "user", "content": ctx_uk},
+            {"role": "assistant", "content": f"Зафіксувала підсумки {focus_uk} для `{project}`. Потрібна структурована рефлексія?"},
+        ]
+        if lang == "uk"
+        else [
+            {"role": "user", "content": ctx_en},
+            {"role": "assistant", "content": f"Noted the `{project}` {focus_en} summary. Would you like a structured reflection?"},
+        ]
+    )
     uk_tpls = (
-        f"Підготуй підсумкову рефлексію сесії {focus_uk} для `{project}` строго у форматі JSON "
+        f"Так, підготуй підсумкову рефлексію цієї сесії {focus_uk} для `{project}` строго у форматі JSON "
         'з полями "summary", "lessons" (список), "open_questions" (список) і "confidence" (число 0..1).',
-        f"Сформуй структурований JSON-підсумок після {focus_uk} сервісу `{project}`: "
-        'ключі "summary", "lessons", "open_questions" та числовий "confidence" (0..1).',
-        f"Поверни валідний JSON рефлексії по `{project}` ({focus_uk}) із ключами "
+        f"Сформуй структурований JSON-підсумок за цими результатами {focus_uk} сервісу `{project}`: "
+        'ключі "summary", "lessons", "open_questions" та числовий "confidence" (0..1). Поверни лише валідний JSON.',
+        f"Поверни лише валідний JSON рефлексії по `{project}` ({focus_uk}) на основі підсумків вище із ключами "
         '"summary", "lessons", "open_questions", "confidence".',
     )
     en_tpls = (
-        f"Return a structured session reflection on the {focus_en} for `{project}` strictly as valid JSON "
+        f"Yes, return a structured session reflection on this {focus_en} for `{project}` strictly as valid JSON "
         'with keys "summary", "lessons" (list), "open_questions" (list), and "confidence" (float 0..1).',
-        f"Produce a JSON-only reflection summarizing the {focus_en} of `{project}` with "
+        f"Produce a JSON-only reflection summarizing the `{project}` {focus_en} findings above with "
         '"summary", "lessons", "open_questions", and numeric "confidence" (0..1).',
-        f"Output strictly valid JSON reflecting on `{project}` ({focus_en}) containing "
+        f"Output strictly valid JSON reflecting on the `{project}` {focus_en} above containing "
         '"summary", "lessons", "open_questions", and "confidence".',
     )
     user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
@@ -3815,6 +3882,7 @@ def _build_multi_session_reflection_blueprint(
         prompt_variant=variant,
         system_prompt=sys_prompt,
         user_prompt=user,
+        history_messages=hist,
         expected_tools=[],
         params={"project": project, "confidence": conf, "focus_uk": focus_uk, "focus_en": focus_en},
     )
