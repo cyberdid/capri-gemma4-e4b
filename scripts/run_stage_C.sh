@@ -22,7 +22,16 @@ STAGE_B_MANIFEST="${CAPRI_STAGE_B_MANIFEST:-${REPO_ROOT}/manifests/stage_B_manif
 if [[ ! -f "${STAGE_B_MANIFEST}" && -f "${JOB_DIR}/stage_B_manifest.json" ]]; then
   STAGE_B_MANIFEST="${JOB_DIR}/stage_B_manifest.json"
 fi
-OUT_LOG="${JOB_DIR}/stage_C.out"
+RESUME_FROM_GCS="${CAPRI_RESUME_FROM_GCS:-}"
+RESUME_LOCAL_DIR="${CAPRI_RESUME_LOCAL_DIR:-}"
+NO_REDUCE_MAX_STEPS="${CAPRI_NO_REDUCE_MAX_STEPS:-0}"
+if [[ -n "${RESUME_FROM_GCS}" ]]; then
+  NO_REDUCE_MAX_STEPS="1"
+  LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C_${RUN_NAME}}"
+else
+  LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C}"
+fi
+OUT_LOG="${JOB_DIR}/${LOG_PREFIX}.out"
 BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
 PROBE_STEPS="${CAPRI_PROBE_STEPS:-5}"
 WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-25200}"
@@ -52,6 +61,16 @@ fi
 if [[ "${GCS_ROOT}" == *"your-gcs-bucket"* ]]; then
   echo "ERROR: Set CAPRI_GCS_ROOT to your real gs:// bucket prefix before launching Stage C." >&2
   exit 1
+fi
+if [[ -n "${RESUME_FROM_GCS}" ]]; then
+  if pgrep -f "watch_stage_C_epoch1.py" >/dev/null 2>&1; then
+    echo "ERROR: watch_stage_C_epoch1.py is still running; stop it before launching resumed Stage C." >&2
+    exit 1
+  fi
+  if [[ "${RESUME_FROM_GCS%/}/" == *"/runs/${RUN_NAME}/"* ]]; then
+    echo "ERROR: CAPRI_RUN_NAME (${RUN_NAME}) collides with CAPRI_RESUME_FROM_GCS (${RESUME_FROM_GCS}); choose a new run name (e.g. ${RUN_NAME}-e2)." >&2
+    exit 1
+  fi
 fi
 
 GCS_ROOT="${GCS_ROOT%/}"
@@ -326,7 +345,7 @@ for idx in "${!GPU_TIERS[@]}"; do
   EXPORT_RESERVE="$(export_reserve_for_gpu "${GPU_TYPE}")"
   MIN_REQUIRED_CU="$(min_required_cu_for_gpu "${GPU_TYPE}")"
   TIER_STATUS_GCS_URI="${GCS_ROOT}/runs/${RUN_NAME}/status_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}_tier$((idx+1)).json"
-  TIER_LOG="${JOB_DIR}/stage_C_${GPU_TYPE,,}_tier$((idx+1)).out"
+  TIER_LOG="${JOB_DIR}/${LOG_PREFIX}_${GPU_TYPE,,}_tier$((idx+1)).out"
   HARD_STOP_MARKER="${JOB_DIR}/.hard_stop_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}"
   EXEC_PID_FILE="${JOB_DIR}/.exec_pid_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}"
   rm -f "${HARD_STOP_MARKER}" "${EXEC_PID_FILE}"
@@ -461,7 +480,11 @@ print(f'{spent:.2f} {flag}')
   if [[ "${IS_LAST}" -eq 1 ]]; then
     FALLBACK_PY_BOOL="False"
   fi
-  COLAB_ENTRY="${JOB_DIR}/stage_c_colab_entry_${GPU_TYPE,,}.py"
+  NO_REDUCE_PY_BOOL="False"
+  if [[ "${NO_REDUCE_MAX_STEPS}" == "1" || "${NO_REDUCE_MAX_STEPS,,}" == "true" ]]; then
+    NO_REDUCE_PY_BOOL="True"
+  fi
+  COLAB_ENTRY="${JOB_DIR}/${LOG_PREFIX}_colab_entry_${GPU_TYPE,,}.py"
   cat > "${COLAB_ENTRY}" <<EOF
 import os, subprocess, sys
 env = os.environ.copy()
@@ -480,6 +503,12 @@ cmd = [
 ]
 if ${FALLBACK_PY_BOOL}:
     cmd.append("--has-cheaper-fallback")
+if ${RESUME_FROM_GCS@Q}:
+    cmd.extend(["--resume-from-gcs", ${RESUME_FROM_GCS@Q}])
+if ${RESUME_LOCAL_DIR@Q}:
+    cmd.extend(["--resume-local-dir", ${RESUME_LOCAL_DIR@Q}])
+if ${NO_REDUCE_PY_BOOL}:
+    cmd.append("--no-reduce-max-steps")
 rc = subprocess.call(cmd, env=env)
 print(f"STAGE_C_DRIVER_EXIT_CODE={rc}", flush=True)
 sys.exit(rc)

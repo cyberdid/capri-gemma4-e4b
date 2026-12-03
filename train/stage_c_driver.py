@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -47,6 +48,144 @@ PINNED_COLAB_PACKAGES: tuple[str, ...] = (
     "pyyaml==6.0.4",
     "packaging==26.4",
 )
+REQUIRED_RESUME_CHECKPOINT_FILES: tuple[str, ...] = (
+    "adapter_model.safetensors",
+    "adapter_config.json",
+    "optimizer.pt",
+    "scheduler.pt",
+    "rng_state.pth",
+    "trainer_state.json",
+    "training_args.bin",
+)
+
+
+def extract_source_run_from_resume_gcs_uri(resume_gcs_uri: str) -> tuple[str | None, str]:
+    """Extract ``(source_run_name, checkpoint_name)`` from a GCS checkpoint URI.
+
+    Example: ``gs://bucket/capri-gemma4-e4b/runs/capri-sft-v1/checkpoints/checkpoint-110``
+    -> ``('capri-sft-v1', 'checkpoint-110')``.
+    """
+    cleaned = str(resume_gcs_uri).strip().rstrip("/")
+    if not cleaned.startswith("gs://"):
+        raise ValueError(f"--resume-from-gcs must start with gs://, got {resume_gcs_uri!r}")
+    rest = cleaned[len("gs://") :]
+    segs = [s for s in rest.split("/") if s]
+    if len(segs) < 2:
+        raise ValueError(f"Invalid --resume-from-gcs URI (missing checkpoint path): {resume_gcs_uri!r}")
+    ckpt_name = segs[-1]
+    source_run: str | None = None
+    for idx, seg in enumerate(segs[:-1]):
+        if seg == "runs" and idx + 1 < len(segs):
+            source_run = segs[idx + 1]
+            break
+    return source_run, ckpt_name
+
+
+def resolve_resume_config(
+    resume_from_gcs: str | None,
+    resume_local_dir: str | None,
+    *,
+    run_name: str,
+    gcs_root: str,
+) -> dict[str, Any]:
+    """Resolve and validate Stage C2 resume settings with fail-closed source-run collision guard."""
+    raw_gcs = str(resume_from_gcs).strip().rstrip("/") if resume_from_gcs else ""
+    raw_local_early = str(resume_local_dir).strip().rstrip("/") if resume_local_dir else ""
+    if not raw_gcs:
+        if raw_local_early:
+            raise ValueError(
+                f"--resume-local-dir ({raw_local_early}) requires --resume-from-gcs; "
+                "refusing to start a fresh run silently."
+            )
+        return {
+            "enabled": False,
+            "resume_from_gcs": None,
+            "resume_local_dir": None,
+            "source_run_name": None,
+            "checkpoint_name": None,
+        }
+
+    source_run, ckpt_name = extract_source_run_from_resume_gcs_uri(raw_gcs)
+    root = gcs_root.rstrip("/")
+    target_sft_uri = f"{root}/runs/{run_name}"
+    target_export_uri = f"{root}/exports/{run_name}"
+
+    if source_run is not None and run_name == source_run:
+        raise ValueError(
+            f"Resume collision guard: --run-name {run_name!r} matches source run {source_run!r} "
+            f"from --resume-from-gcs ({raw_gcs}). Use a distinct --run-name (e.g. {run_name}-e2) "
+            f"so runs/{source_run} and exports/{source_run} are never overwritten."
+        )
+    if raw_gcs == target_sft_uri or raw_gcs.startswith(target_sft_uri + "/"):
+        raise ValueError(
+            f"Resume collision guard: target sft_gcs_uri ({target_sft_uri}) overlaps "
+            f"--resume-from-gcs ({raw_gcs})."
+        )
+    if source_run is not None:
+        src_sft_uri = f"{root}/runs/{source_run}"
+        src_export_uri = f"{root}/exports/{source_run}"
+        if target_sft_uri == src_sft_uri or target_export_uri == src_export_uri:
+            raise ValueError(
+                f"Resume collision guard: target URIs ({target_sft_uri}, {target_export_uri}) "
+                f"collide with source run {source_run!r}."
+            )
+
+    raw_local = str(resume_local_dir).strip().rstrip("/") if resume_local_dir else ""
+    if raw_local:
+        resolved_local = raw_local
+    elif source_run:
+        resolved_local = f"/content/outputs/{source_run}/{ckpt_name}"
+    else:
+        raise ValueError(
+            "--resume-local-dir is required when source run cannot be derived from --resume-from-gcs"
+        )
+
+    target_out_prefix = f"/content/outputs/{run_name}"
+    if resolved_local == target_out_prefix or resolved_local.startswith(target_out_prefix + "/"):
+        raise ValueError(
+            f"Resume collision guard: --resume-local-dir ({resolved_local}) must not reside inside "
+            f"target output_dir ({target_out_prefix}) so rotate_checkpoints cannot delete it."
+        )
+
+    return {
+        "enabled": True,
+        "resume_from_gcs": raw_gcs,
+        "resume_local_dir": resolved_local,
+        "source_run_name": source_run,
+        "checkpoint_name": ckpt_name,
+    }
+
+
+def verify_local_resume_checkpoint(ckpt_dir: Path) -> None:
+    """Fail-closed check verifying all 7 required checkpoint files exist directly in ``ckpt_dir``."""
+    if not ckpt_dir.is_dir():
+        raise FileNotFoundError(f"Local resume checkpoint directory missing: {ckpt_dir}")
+    missing = [f for f in REQUIRED_RESUME_CHECKPOINT_FILES if not (ckpt_dir / f).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Downloaded resume checkpoint {ckpt_dir} missing required files: {', '.join(missing)}"
+        )
+
+
+def download_resume_checkpoint_from_gcs(
+    resume_gcs_uri: str,
+    resume_local_dir: Path,
+    log_fh: Any,
+) -> Path:
+    """Download all checkpoint files from GCS directly into ``resume_local_dir`` without double-nesting."""
+    if resume_local_dir.exists():
+        shutil.rmtree(resume_local_dir)
+    resume_local_dir.mkdir(parents=True, exist_ok=True)
+    src_glob = f"{resume_gcs_uri.rstrip('/')}/*"
+    rc = _stream_cmd(
+        ["gcloud", "storage", "cp", "--recursive", src_glob, str(resume_local_dir)],
+        "FETCH_RESUME_CHECKPOINT",
+        log_fh,
+    )
+    if rc != 0:
+        raise RuntimeError(f"Failed to download resume checkpoint from {resume_gcs_uri} (rc={rc})")
+    verify_local_resume_checkpoint(resume_local_dir)
+    return resume_local_dir
 
 
 def compute_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -452,6 +591,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--has-cheaper-fallback", action="store_true")
     p.add_argument("--stop-file", default="/content/STAGE_C_STOP_FOR_EXPORT")
     p.add_argument("--status-gcs-uri", default=None)
+    p.add_argument(
+        "--resume-from-gcs",
+        default=None,
+        help="Optional GCS URI of checkpoint directory to resume from "
+        "(e.g. gs://your-gcs-bucket/capri-gemma4-e4b/runs/capri-sft-v1/checkpoints/checkpoint-110).",
+    )
+    p.add_argument(
+        "--resume-local-dir",
+        default=None,
+        help="Exact local directory to download the resume checkpoint into "
+        "(e.g. /content/outputs/capri-sft-v1/checkpoint-110) so best_model_checkpoint path matches.",
+    )
+    p.add_argument(
+        "--no-reduce-max-steps",
+        action="store_true",
+        help="Never shrink max_steps below planned total steps (automatically enabled when --resume-from-gcs is set).",
+    )
+    p.add_argument(
+        "--require-4bit",
+        action="store_true",
+        help="Force bitsandbytes 4-bit CUDA op verification during --run-preflight-only (even on A100/H100).",
+    )
     p.add_argument("--skip-export", action="store_true")
     p.add_argument("--run-preflight-only", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -461,11 +622,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.run_preflight_only:
-        res = run_cuda_preflight()
+        res = run_cuda_preflight(
+            require_4bit_override=True if args.require_4bit else None,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
     gcs_root = args.gcs_root.rstrip("/")
+    resume_cfg = resolve_resume_config(
+        args.resume_from_gcs,
+        args.resume_local_dir,
+        run_name=args.run_name,
+        gcs_root=gcs_root,
+    )
+    eff_no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_cfg["enabled"])
+    eff_require_4bit = bool(args.require_4bit) or bool(resume_cfg["enabled"])
     train_uri = args.train_uri or f"{gcs_root}/data/stage_B/final/train.jsonl"
     val_uri = args.val_uri or f"{gcs_root}/data/stage_B/final/val.jsonl"
     sft_gcs_uri = f"{gcs_root}/runs/{args.run_name}"
@@ -491,6 +662,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "probe_steps": args.probe_steps,
         "has_cheaper_fallback": args.has_cheaper_fallback,
         "stop_file": args.stop_file,
+        "resume_from_gcs": resume_cfg["resume_from_gcs"],
+        "resume_local_dir": resume_cfg["resume_local_dir"],
+        "resume_source_run": resume_cfg["source_run_name"],
+        "no_reduce_max_steps": eff_no_reduce_max_steps,
+        "require_4bit": eff_require_4bit,
         "skip_export": args.skip_export,
         "pinned_torch_version": PINNED_TORCH_VERSION,
         "pinned_packages": list(PINNED_COLAB_PACKAGES),
@@ -506,6 +682,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     with LOG_PATH.open("w", encoding="utf-8", buffering=1) as log_fh:
         sync_thread = _start_log_sync(stop_sync, gcs_log_uri, interval_s=120)
         try:
+            # Clear any stale stop-file immediately at driver start (before setup/preflight)
+            # so we never race a live CU-watchdog stop signal later during setup.
+            if args.stop_file:
+                Path(args.stop_file).unlink(missing_ok=True)
             if not SA_KEY.exists():
                 raise FileNotFoundError(f"Missing SA key at {SA_KEY}")
             os.chmod(SA_KEY, 0o600)
@@ -570,6 +750,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(Path(__file__).resolve()),
                 "--run-preflight-only",
             ]
+            if eff_require_4bit:
+                preflight_cmd.append("--require-4bit")
             pf_proc = subprocess.run(preflight_cmd, capture_output=True, text=True)
             log_fh.write(f"\n===== [CUDA_PREFLIGHT] rc={pf_proc.returncode} =====\n")
             if pf_proc.stdout:
@@ -606,6 +788,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
             # 3. Run Stage C SFT training
+            resume_local_path: Path | None = None
+            if resume_cfg["enabled"]:
+                resume_local_path = download_resume_checkpoint_from_gcs(
+                    str(resume_cfg["resume_from_gcs"]),
+                    Path(str(resume_cfg["resume_local_dir"])),
+                    log_fh,
+                )
+                log_fh.write(
+                    f"[RESUME_CHECKPOINT_READY] gcs={resume_cfg['resume_from_gcs']} local={resume_local_path}\n"
+                )
+                log_fh.flush()
+
             sft_out_dir = Path("/content/outputs") / args.run_name
             train_cmd = [
                 sys.executable,
@@ -633,6 +827,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             ]
             if args.has_cheaper_fallback:
                 train_cmd.append("--has-cheaper-fallback")
+            if resume_local_path is not None:
+                train_cmd.extend(["--resume-from-checkpoint", str(resume_local_path)])
+            if eff_no_reduce_max_steps:
+                train_cmd.append("--no-reduce-max-steps")
             rc_train = _stream_cmd(train_cmd, "STAGE_C_SFT_V1", log_fh, cwd=str(REPO_DIR))
             if rc_train == 43:
                 rc_final = 43
@@ -651,6 +849,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if rc_train != 0:
                 log_tail = LOG_PATH.read_text(encoding="utf-8", errors="ignore")[-8000:]
                 if "OutOfMemoryError" in log_tail or "CUDA out of memory" in log_tail:
+                    if resume_cfg["enabled"]:
+                        raise RuntimeError(
+                            f"Resumed SFT training hit OOM (rc={rc_train}); refusing OOM fallback "
+                            "to bs=1/ga=16/group_by_length=False because changing batch/sampler "
+                            "profile breaks checkpoint resume integrity."
+                        )
                     cfg_obj = json.loads((REPO_DIR / args.config).read_text(encoding="utf-8"))
                     cfg_obj["auto_gpu_profile"] = False
                     cfg_obj["load_in_4bit"] = True
@@ -690,6 +894,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ]
                     if args.has_cheaper_fallback:
                         safe_cmd.append("--has-cheaper-fallback")
+                    if eff_no_reduce_max_steps:
+                        safe_cmd.append("--no-reduce-max-steps")
                     rc_train = _stream_cmd(safe_cmd, "STAGE_C_SFT_V1_OOM_SAFE", log_fh, cwd=str(REPO_DIR))
                     if rc_train == 43:
                         rc_final = 43

@@ -37,6 +37,22 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+try:
+    from transformers import TrainerCallback as _TrainerCallbackBase
+except ImportError:  # pragma: no cover
+    class _TrainerCallbackBase:  # type: ignore[no-redef]
+        pass
+
+REQUIRED_RESUME_CHECKPOINT_FILES: tuple[str, ...] = (
+    "adapter_model.safetensors",
+    "adapter_config.json",
+    "optimizer.pt",
+    "scheduler.pt",
+    "rng_state.pth",
+    "trainer_state.json",
+    "training_args.bin",
+)
+
 DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
 DEFAULT_GCS_BUCKET = "your-gcs-bucket"
 DEFAULT_LOCAL_TEMPLATE = Path(
@@ -105,6 +121,8 @@ class SFTTrainConfig:
     report_to: str
     chat_template: str | None
     dry_run: bool
+    resume_from_checkpoint: str | None = None
+    no_reduce_max_steps: bool = False
 
 
 def parse_target_modules(raw: str | None) -> list[str] | str | None:
@@ -249,6 +267,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional local Jinja chat template path used for offline --dry-run preview.",
     )
     parser.add_argument(
+        "--resume-from-checkpoint",
+        default=None,
+        help="Local path to checkpoint directory to resume from (e.g. /content/outputs/capri-sft-v1/checkpoint-110).",
+    )
+    parser.add_argument(
+        "--no-reduce-max-steps",
+        action="store_true",
+        help="Never shrink max_steps below planned total steps in SpeedForecastAndBudgetCallback "
+        "(automatically enforced whenever --resume-from-checkpoint is set).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate CLI config and sample formatting offline without GPU or model weights.",
@@ -287,6 +316,13 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         raise ValueError(f"--lr must be > 0, got {args.lr}")
     if args.gcs_uri and not args.gcs_uri.startswith("gs://"):
         raise ValueError(f"--gcs-uri must start with gs://, got {args.gcs_uri}")
+    resume_ckpt_raw = str(args.resume_from_checkpoint).strip() if args.resume_from_checkpoint else None
+    resume_ckpt = resume_ckpt_raw or None
+    if resume_ckpt and resume_ckpt.startswith("gs://"):
+        raise ValueError(
+            f"--resume-from-checkpoint must be a local checkpoint directory path, not a gs:// URI: {resume_ckpt}"
+        )
+    no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_ckpt)
 
     return SFTTrainConfig(
         base_model=args.base_model,
@@ -328,6 +364,8 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         report_to=args.report_to,
         chat_template=args.chat_template,
         dry_run=args.dry_run,
+        resume_from_checkpoint=resume_ckpt,
+        no_reduce_max_steps=no_reduce_max_steps,
     )
 
 
@@ -1221,6 +1259,579 @@ def compute_speed_budget_forecast(
     }
 
 
+def _get_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _unwrap_enum(val: Any) -> Any:
+    return val.value if hasattr(val, "value") else val
+
+
+def load_resume_checkpoint_metadata(ckpt_dir: Path | str) -> dict[str, Any]:
+    """Validate required checkpoint files and extract exact state, scheduler, and training-args metadata."""
+    import torch
+
+    ckpt_path = Path(ckpt_dir)
+    if not ckpt_path.is_dir():
+        raise FileNotFoundError(f"Resume checkpoint directory does not exist: {ckpt_path}")
+
+    missing = [name for name in REQUIRED_RESUME_CHECKPOINT_FILES if not (ckpt_path / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Resume checkpoint {ckpt_path} missing required files: {', '.join(missing)}"
+        )
+
+    trainer_state = json.loads((ckpt_path / "trainer_state.json").read_text(encoding="utf-8"))
+    for req_key in ("global_step", "epoch", "max_steps"):
+        if req_key not in trainer_state or trainer_state[req_key] is None:
+            raise ValueError(f"trainer_state.json missing required field {req_key!r}")
+
+    sched_state = torch.load(ckpt_path / "scheduler.pt", map_location="cpu", weights_only=False)
+    if not isinstance(sched_state, dict):
+        raise ValueError(f"scheduler.pt must be a dict, got {type(sched_state).__name__}")
+    raw_last_lr = sched_state.get("_last_lr")
+    if not isinstance(raw_last_lr, (list, tuple)) or not raw_last_lr:
+        raise ValueError("scheduler.pt missing non-empty '_last_lr'")
+    if "last_epoch" not in sched_state or sched_state["last_epoch"] is None:
+        raise ValueError("scheduler.pt missing 'last_epoch'")
+
+    training_args = torch.load(ckpt_path / "training_args.bin", map_location="cpu", weights_only=False)
+
+    raw_sampling = _get_attr_or_key(training_args, "train_sampling_strategy", None)
+    if raw_sampling is not None:
+        group_by_length = str(_unwrap_enum(raw_sampling)) == "group_by_length"
+    else:
+        group_by_length = bool(_get_attr_or_key(training_args, "group_by_length", False))
+
+    raw_optim = _get_attr_or_key(training_args, "optim", None)
+    if raw_optim is None:
+        raise ValueError("training_args.bin missing 'optim'")
+    optim_name = str(_unwrap_enum(raw_optim))
+
+    raw_warmup = _get_attr_or_key(training_args, "warmup_steps", None)
+    if raw_warmup is None or float(raw_warmup) == 0.0:
+        fallback_warmup = _get_attr_or_key(training_args, "warmup_ratio", 0.0)
+        warmup_steps = float(fallback_warmup if fallback_warmup is not None else 0.0)
+    else:
+        warmup_steps = float(raw_warmup)
+
+    raw_gc = _get_attr_or_key(training_args, "gradient_checkpointing", None)
+    if raw_gc is None:
+        raw_gc = _get_attr_or_key(training_args, "activation_checkpointing", False)
+
+    raw_lr_sched = _get_attr_or_key(training_args, "lr_scheduler_type", "cosine")
+    best_metric_raw = trainer_state.get("best_metric")
+    best_global_step_raw = trainer_state.get("best_global_step")
+
+    profile = {
+        "batch_size": int(_get_attr_or_key(training_args, "per_device_train_batch_size")),
+        "eval_batch_size": int(_get_attr_or_key(training_args, "per_device_eval_batch_size")),
+        "grad_accum": int(_get_attr_or_key(training_args, "gradient_accumulation_steps")),
+        "group_by_length": bool(group_by_length),
+        "optim": optim_name,
+        "lr": float(_get_attr_or_key(training_args, "learning_rate")),
+        "warmup_steps": warmup_steps,
+        "weight_decay": float(_get_attr_or_key(training_args, "weight_decay", 0.0)),
+        "seed": int(_get_attr_or_key(training_args, "seed", 42)),
+        "num_train_epochs": float(_get_attr_or_key(training_args, "num_train_epochs")),
+        "eval_steps": _get_attr_or_key(training_args, "eval_steps", None),
+        "save_steps": _get_attr_or_key(training_args, "save_steps", None),
+        "gradient_checkpointing": bool(raw_gc),
+        "lr_scheduler_type": str(_unwrap_enum(raw_lr_sched)),
+    }
+
+    return {
+        "checkpoint_dir": str(ckpt_path),
+        "global_step": int(trainer_state["global_step"]),
+        "epoch": float(trainer_state["epoch"]),
+        "max_steps": int(trainer_state["max_steps"]),
+        "best_metric": float(best_metric_raw) if best_metric_raw is not None else None,
+        "best_model_checkpoint": trainer_state.get("best_model_checkpoint"),
+        "best_global_step": int(best_global_step_raw) if best_global_step_raw is not None else None,
+        "scheduler_last_lr": [float(x) for x in raw_last_lr],
+        "scheduler_last_epoch": int(sched_state["last_epoch"]),
+        "scheduler_step_count": int(sched_state.get("_step_count", 0)),
+        "profile": profile,
+    }
+
+
+def resolve_resume_training_profile(
+    ckpt_meta: dict[str, Any],
+    cfg: SFTTrainConfig,
+    gpu_profile: dict[str, Any],
+    *,
+    planned_total_steps: int | None = None,
+) -> dict[str, Any]:
+    """Lock runtime training profile to checkpoint's training_args.bin across ANY GPU tier.
+
+    Ensures batch skipping, LengthGroupedSampler order, NF4 weights, and 8-bit optimizer state
+    load cleanly on H100/A100/L4, and fails closed on hyperparameter or max_steps conflicts.
+    """
+    prof = ckpt_meta.get("profile") if isinstance(ckpt_meta.get("profile"), dict) else ckpt_meta
+    errors: list[str] = []
+
+    if abs(float(cfg.lr) - float(prof["lr"])) > 1e-9:
+        errors.append(f"lr mismatch: cfg={cfg.lr} vs ckpt={prof['lr']}")
+    if abs(float(cfg.warmup_ratio) - float(prof["warmup_steps"])) > 1e-9:
+        errors.append(f"warmup_ratio mismatch: cfg={cfg.warmup_ratio} vs ckpt={prof['warmup_steps']}")
+    if abs(float(cfg.weight_decay) - float(prof["weight_decay"])) > 1e-9:
+        errors.append(f"weight_decay mismatch: cfg={cfg.weight_decay} vs ckpt={prof['weight_decay']}")
+    if int(cfg.seed) != int(prof["seed"]):
+        errors.append(f"seed mismatch: cfg={cfg.seed} vs ckpt={prof['seed']}")
+    if abs(float(cfg.epochs) - float(prof["num_train_epochs"])) > 1e-9:
+        errors.append(f"epochs mismatch: cfg={cfg.epochs} vs ckpt={prof['num_train_epochs']}")
+
+    ckpt_max_steps = int(ckpt_meta["max_steps"])
+    ckpt_global_step = int(ckpt_meta["global_step"])
+    if ckpt_global_step < 1:
+        errors.append(f"invalid checkpoint global_step={ckpt_global_step} (expected >= 1)")
+    if ckpt_max_steps > 0 and ckpt_global_step >= ckpt_max_steps:
+        errors.append(
+            f"checkpoint global_step ({ckpt_global_step}) already >= ckpt max_steps ({ckpt_max_steps})"
+        )
+    if cfg.max_steps > 0 and int(cfg.max_steps) < ckpt_max_steps:
+        errors.append(
+            f"cfg.max_steps ({cfg.max_steps}) < checkpoint max_steps ({ckpt_max_steps})"
+        )
+    if planned_total_steps is not None and int(planned_total_steps) < ckpt_max_steps:
+        errors.append(
+            f"planned_total_steps ({planned_total_steps}) < checkpoint max_steps ({ckpt_max_steps})"
+        )
+
+    if errors:
+        raise ValueError("Resume checkpoint profile conflict: " + "; ".join(errors))
+
+    ckpt_optim = str(prof["optim"])
+    locked_4bit = True if ckpt_optim == "paged_adamw_8bit" else bool(cfg.load_in_4bit)
+    return {
+        "tier": str(gpu_profile.get("tier", "UNKNOWN")),
+        "batch_size": int(prof["batch_size"]),
+        "eval_batch_size": int(prof["eval_batch_size"]),
+        "grad_accum": int(prof["grad_accum"]),
+        "group_by_length": bool(prof["group_by_length"]),
+        "optim": ckpt_optim,
+        "load_in_4bit": locked_4bit,
+        "gradient_checkpointing": bool(prof["gradient_checkpointing"]),
+        "est_cu_per_hour": float(gpu_profile.get("est_cu_per_hour", 2.0)),
+        "export_reserve_cu": float(gpu_profile.get("export_reserve_cu", cfg.export_reserve_cu)),
+        "est_export_hours": float(gpu_profile.get("est_export_hours", 0.21)),
+        "locked_from_checkpoint": True,
+    }
+
+
+def _extract_current_lr(optimizer: Any = None, lr_scheduler: Any = None) -> float | None:
+    if lr_scheduler is not None and hasattr(lr_scheduler, "get_last_lr"):
+        try:
+            lrs = lr_scheduler.get_last_lr()
+            if lrs:
+                return float(lrs[0])
+        except Exception:
+            pass
+    if optimizer is not None:
+        groups = getattr(optimizer, "param_groups", None)
+        if groups and isinstance(groups[0], dict) and "lr" in groups[0]:
+            return float(groups[0]["lr"])
+    return None
+
+
+def validate_resume_state_on_begin(
+    *,
+    state: Any,
+    expected_step: int,
+    expected_epoch: float,
+    expected_max_steps: int,
+    expected_best_metric: float | None,
+    expected_best_ckpt: str | None,
+    expected_lr: float,
+    base_lr: float,
+    optimizer: Any = None,
+    lr_scheduler: Any = None,
+    current_lr: float | None = None,
+    require_best_ckpt_dir: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed verification of restored Trainer state & scheduler LR before the first resumed step."""
+    errors: list[str] = []
+
+    actual_step = int(getattr(state, "global_step", -1))
+    if actual_step != int(expected_step):
+        errors.append(f"global_step={actual_step} != expected {expected_step}")
+
+    raw_epoch = getattr(state, "epoch", None)
+    actual_epoch = float(raw_epoch) if raw_epoch is not None else float("nan")
+    if not math.isfinite(actual_epoch) or abs(actual_epoch - float(expected_epoch)) > 0.02:
+        errors.append(f"epoch={actual_epoch} deviates from expected {expected_epoch} (>0.02)")
+
+    actual_max_steps = int(getattr(state, "max_steps", -1))
+    if actual_max_steps < int(expected_max_steps):
+        errors.append(f"max_steps={actual_max_steps} < expected {expected_max_steps}")
+
+    actual_best_metric = getattr(state, "best_metric", None)
+    if expected_best_metric is not None:
+        if actual_best_metric is None or not math.isfinite(float(actual_best_metric)):
+            errors.append(f"best_metric={actual_best_metric!r} invalid (expected {expected_best_metric})")
+        elif abs(float(actual_best_metric) - float(expected_best_metric)) > 1e-6:
+            errors.append(
+                f"best_metric={actual_best_metric} != expected {expected_best_metric} (>1e-6)"
+            )
+
+    actual_best_ckpt = getattr(state, "best_model_checkpoint", None)
+    if expected_best_ckpt is not None:
+        if actual_best_ckpt != expected_best_ckpt:
+            errors.append(
+                f"best_model_checkpoint={actual_best_ckpt!r} != expected {expected_best_ckpt!r}"
+            )
+        elif require_best_ckpt_dir and not Path(actual_best_ckpt).is_dir():
+            errors.append(f"best_model_checkpoint directory does not exist: {actual_best_ckpt}")
+
+    lr = (
+        float(current_lr)
+        if current_lr is not None
+        else _extract_current_lr(optimizer=optimizer, lr_scheduler=lr_scheduler)
+    )
+    if lr is None or not math.isfinite(lr):
+        errors.append(f"current_lr unavailable/non-finite ({lr!r})")
+    else:
+        rel_tol = 0.05 * abs(float(expected_lr))
+        if abs(lr - float(expected_lr)) > rel_tol:
+            errors.append(
+                f"lr={lr:.8g} differs from scheduler.pt expected_lr={expected_lr:.8g} (>5%)"
+            )
+        if not (lr < 0.90 * float(base_lr)):
+            errors.append(
+                f"lr={lr:.8g} is not strictly < 0.90 * base_lr ({0.90 * float(base_lr):.8g}); possible peak reset"
+            )
+        if not (lr > 0.25 * float(expected_lr)):
+            errors.append(
+                f"lr={lr:.8g} is not strictly > 0.25 * expected_lr ({0.25 * float(expected_lr):.8g}); possible warmup restart"
+            )
+
+    if errors:
+        raise RuntimeError("RESUME_INTEGRITY_FAILED: " + "; ".join(errors))
+
+    return {
+        "global_step": actual_step,
+        "epoch": actual_epoch,
+        "max_steps": actual_max_steps,
+        "lr": float(lr),
+        "best_metric": float(actual_best_metric) if actual_best_metric is not None else None,
+        "best_model_checkpoint": actual_best_ckpt,
+    }
+
+
+def validate_resume_step_lr(
+    *,
+    step: int,
+    expected_step_after: int,
+    expected_lr_before: float,
+    base_lr: float,
+    optimizer: Any = None,
+    lr_scheduler: Any = None,
+    lr_after: float | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verification that LR decays cleanly on the first resumed optimizer step."""
+    errors: list[str] = []
+    if int(step) != int(expected_step_after):
+        errors.append(f"step={step} != expected_step_after={expected_step_after}")
+
+    lr = (
+        float(lr_after)
+        if lr_after is not None
+        else _extract_current_lr(optimizer=optimizer, lr_scheduler=lr_scheduler)
+    )
+    if lr is None or not math.isfinite(lr):
+        errors.append(f"lr_after unavailable/non-finite ({lr!r})")
+    else:
+        if not (0.0 < lr <= float(expected_lr_before) * 1.01):
+            errors.append(
+                f"lr_after={lr:.8g} out of expected decay range (0, {float(expected_lr_before) * 1.01:.8g}]"
+            )
+        if not (lr < 0.90 * float(base_lr)):
+            errors.append(
+                f"lr_after={lr:.8g} is not strictly < 0.90 * base_lr ({0.90 * float(base_lr):.8g})"
+            )
+
+    if errors:
+        raise RuntimeError("RESUME_INTEGRITY_FAILED: " + "; ".join(errors))
+
+    return {
+        "step": int(step),
+        "lr_before": float(expected_lr_before),
+        "lr_after": float(lr),
+    }
+
+
+class ResumeIntegrityCallback(_TrainerCallbackBase):
+    """Fail-closed resume integrity guard + final-step eval/save guarantee."""
+
+    def __init__(
+        self,
+        *,
+        ckpt_meta: dict[str, Any],
+        base_lr: float,
+        has_eval_dataset: bool,
+        eval_steps: int | None,
+        verification_holder: dict[str, Any] | None = None,
+        require_best_ckpt_dir: bool = True,
+    ) -> None:
+        self.ckpt_meta = ckpt_meta
+        self.base_lr = float(base_lr)
+        self.has_eval_dataset = bool(has_eval_dataset)
+        self.eval_steps = int(eval_steps) if eval_steps else None
+        self.verification_holder = verification_holder if verification_holder is not None else {}
+        self.require_best_ckpt_dir = bool(require_best_ckpt_dir)
+        self.expected_step = int(ckpt_meta["global_step"])
+        self.expected_epoch = float(ckpt_meta["epoch"])
+        self.expected_max_steps = int(ckpt_meta["max_steps"])
+        self.expected_best_metric = ckpt_meta.get("best_metric")
+        self.expected_best_ckpt = ckpt_meta.get("best_model_checkpoint")
+        self.expected_lr = float(ckpt_meta["scheduler_last_lr"][0])
+        self.begin_verification: dict[str, Any] | None = None
+        self.step_verification: dict[str, Any] | None = None
+        self.first_step_verified = False
+
+    def on_train_begin(
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        optimizer: Any = None,
+        lr_scheduler: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        # Clear any stale control flags restored from a checkpoint saved on graceful stop
+        control.should_training_stop = False
+        control.should_epoch_stop = False
+        control.should_save = False
+        control.should_evaluate = False
+
+        res = validate_resume_state_on_begin(
+            state=state,
+            expected_step=self.expected_step,
+            expected_epoch=self.expected_epoch,
+            expected_max_steps=self.expected_max_steps,
+            expected_best_metric=self.expected_best_metric,
+            expected_best_ckpt=self.expected_best_ckpt,
+            expected_lr=self.expected_lr,
+            base_lr=self.base_lr,
+            optimizer=optimizer,
+            lr_scheduler=lr_scheduler,
+            require_best_ckpt_dir=self.require_best_ckpt_dir,
+        )
+        self.begin_verification = res
+        self.verification_holder["on_train_begin"] = res
+        print(
+            f"[RESUME_VERIFIED] global_step={res['global_step']} epoch={res['epoch']:.6f} "
+            f"max_steps={res['max_steps']} lr={res['lr']:.8g} "
+            f"best_metric={res['best_metric']} best_model_checkpoint={res['best_model_checkpoint']}",
+            flush=True,
+        )
+        return control
+
+    def on_step_end(
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        optimizer: Any = None,
+        lr_scheduler: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        gstep = int(state.global_step)
+        if not self.first_step_verified and gstep == self.expected_step + 1:
+            res = validate_resume_step_lr(
+                step=gstep,
+                expected_step_after=self.expected_step + 1,
+                expected_lr_before=self.expected_lr,
+                base_lr=self.base_lr,
+                optimizer=optimizer,
+                lr_scheduler=lr_scheduler,
+            )
+            self.first_step_verified = True
+            self.step_verification = res
+            self.verification_holder["first_resumed_step"] = res
+            print(
+                f"[RESUME_STEP_VERIFIED] step={res['step']} "
+                f"lr_before={res['lr_before']:.8g} lr_after={res['lr_after']:.8g}",
+                flush=True,
+            )
+
+        max_steps = int(getattr(state, "max_steps", 0) or 0)
+        if (
+            max_steps > 0
+            and gstep >= max_steps
+            and self.has_eval_dataset
+            and self.eval_steps is not None
+            and self.eval_steps > 0
+            and (gstep % self.eval_steps != 0)
+        ):
+            control.should_evaluate = True
+            control.should_save = True
+        return control
+
+
+class SpeedForecastAndBudgetCallback(_TrainerCallbackBase):
+    """Measure early-step throughput (~5 steps), upload CU/time forecast to GCS, and handle
+    graceful CU-watchdog stop-file (saving & loading best val_loss checkpoint before GGUF export).
+    """
+
+    def __init__(
+        self,
+        *,
+        cfg: SFTTrainConfig,
+        out_dir: Path,
+        gpu_name: str,
+        gpu_profile: dict[str, Any],
+        planned_total_steps: int,
+        val_examples: int,
+        eval_steps: int | None,
+        batch_eff: int,
+        gpu_cu_per_hour: float,
+        export_reserve_cu: float,
+        est_export_hours: float,
+        has_eval_dataset: bool,
+        start_step: int = 0,
+        forecast_holder: dict[str, Any] | None = None,
+        fallback_triggered: dict[str, bool] | None = None,
+        stop_file_triggered: dict[str, bool] | None = None,
+        clock: Any = None,
+    ) -> None:
+        self.cfg = cfg
+        self.out_dir = Path(out_dir)
+        self.gpu_name = gpu_name
+        self.gpu_profile = gpu_profile
+        self.planned_total_steps = int(planned_total_steps)
+        self.val_examples = int(val_examples)
+        self.eval_steps = int(eval_steps) if eval_steps else None
+        self.batch_eff = int(batch_eff)
+        self.gpu_cu_per_hour = float(gpu_cu_per_hour)
+        self.export_reserve_cu = float(export_reserve_cu)
+        self.est_export_hours = float(est_export_hours)
+        self.has_eval_dataset = bool(has_eval_dataset)
+        self.start_step = int(start_step)
+        self.forecast_holder = forecast_holder if forecast_holder is not None else {}
+        self.fallback_triggered = fallback_triggered if fallback_triggered is not None else {"flag": False}
+        self.stop_file_triggered = stop_file_triggered if stop_file_triggered is not None else {"flag": False}
+        self._clock = clock if clock is not None else time.monotonic
+        self._init_time = float(self._clock())
+        self.step_times: list[tuple[int, float]] = []
+        self.probed = False
+        self.adjusted_max_steps: int | None = None
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        now = float(self._clock())
+        gstep = int(state.global_step)
+        self.step_times.append((gstep, now))
+
+        # 1. Early-step (~5 steps relative to start_step) speed & CU forecast
+        if (
+            not self.probed
+            and self.cfg.probe_steps > 0
+            and len(self.step_times) >= self.cfg.probe_steps
+            and (gstep - self.start_step) >= self.cfg.probe_steps
+        ):
+            self.probed = True
+            # Skip first step warmup if >= 3 timestamps available
+            if len(self.step_times) >= 3:
+                t_start = self.step_times[1][1]
+                s_start = self.step_times[1][0]
+                sps = (now - t_start) / max(1, gstep - s_start)
+            elif len(self.step_times) == 2:
+                t_start = self.step_times[0][1]
+                s_start = self.step_times[0][0]
+                sps = (now - t_start) / max(1, gstep - s_start)
+            else:
+                sps = (now - self._init_time) / max(1, gstep - self.start_step)
+
+            remaining_steps = max(1, self.planned_total_steps - self.start_step)
+            fc = compute_speed_budget_forecast(
+                measured_sec_per_step=sps,
+                planned_steps=remaining_steps,
+                val_examples=self.val_examples,
+                eval_steps=self.eval_steps,
+                batch_eff=self.batch_eff,
+                gpu_cu_per_hour=self.gpu_cu_per_hour,
+                budget_limit_cu=self.cfg.budget_limit_cu,
+                export_reserve_cu=self.export_reserve_cu,
+                est_export_hours=self.est_export_hours,
+                has_cheaper_fallback=self.cfg.has_cheaper_fallback,
+            )
+            fc["gpu_name"] = self.gpu_name
+            fc["gpu_tier"] = self.gpu_profile["tier"]
+            fc["probe_step"] = gstep
+            fc["start_step"] = self.start_step
+            fc["planned_total_steps"] = self.planned_total_steps
+            fc["remaining_steps"] = remaining_steps
+            try:
+                import torch
+
+                fc["peak_vram_mib"] = (
+                    round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+                    if torch.cuda.is_available()
+                    else 0.0
+                )
+            except Exception:
+                fc["peak_vram_mib"] = 0.0
+            self.forecast_holder.update(fc)
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            fc_path = self.out_dir / "speed_forecast.json"
+            fc_path.write_text(json.dumps(fc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"[FORECAST] {json.dumps(fc, ensure_ascii=False)}", flush=True)
+            if self.cfg.gcs_uri:
+                try:
+                    gcs_cp(str(fc_path), f"{self.cfg.gcs_uri}/speed_forecast.json", recursive=False)
+                except Exception as exc:
+                    print(f"[WARN] Failed to upload speed_forecast.json to GCS: {exc}", flush=True)
+
+            if fc["decision"] == "fallback_cheaper_gpu":
+                print(
+                    f"[BUDGET] Projected {fc['est_total_cu']:.2f} CU > {self.cfg.budget_limit_cu:.2f} CU "
+                    f"on {self.gpu_profile['tier']}; exiting with code {OVER_BUDGET_EXIT_CODE} to fall back to cheaper GPU.",
+                    flush=True,
+                )
+                self.fallback_triggered["flag"] = True
+                control.should_training_stop = True
+                return control
+            if fc["decision"] == "reduce_max_steps":
+                if self.cfg.no_reduce_max_steps or self.cfg.resume_from_checkpoint:
+                    print(
+                        f"[BUDGET] no_reduce_max_steps active; continuing toward max_steps={self.planned_total_steps} "
+                        f"relying on CU watchdog for graceful stop "
+                        f"(projected {fc['est_total_cu']:.2f} CU > {self.cfg.budget_limit_cu:.2f} CU).",
+                        flush=True,
+                    )
+                elif fc["recommended_max_steps"] < self.planned_total_steps:
+                    self.adjusted_max_steps = int(fc["recommended_max_steps"])
+                    print(
+                        f"[BUDGET] Projected {fc['est_total_cu']:.2f} CU > {self.cfg.budget_limit_cu:.2f} CU "
+                        f"on final tier {self.gpu_profile['tier']}; reducing max_steps {self.planned_total_steps} -> "
+                        f"{self.adjusted_max_steps} (fewer epochs over FULL dataset; best val checkpoint preserved).",
+                        flush=True,
+                    )
+
+        # 2. Enforce dynamically reduced max_steps (fewer epochs on same dataset)
+        if self.adjusted_max_steps is not None and gstep >= self.adjusted_max_steps:
+            control.should_evaluate = bool(self.has_eval_dataset)
+            control.should_save = True
+            control.should_training_stop = True
+            return control
+
+        # 3. Graceful CU-watchdog stop-file (preserves export reserve & best checkpoint!)
+        if self.cfg.stop_file and Path(self.cfg.stop_file).exists():
+            print(
+                f"[CU_WATCHDOG_GRACEFUL] Stop file {self.cfg.stop_file} detected at step {gstep}; "
+                "evaluating, saving checkpoint, restoring best val_loss checkpoint, and proceeding to GGUF export.",
+                flush=True,
+            )
+            self.stop_file_triggered["flag"] = True
+            control.should_evaluate = bool(self.has_eval_dataset)
+            control.should_save = True
+            control.should_training_stop = True
+            return control
+        return control
+
+
 def probe_gemma4_sdpa_kernels() -> dict[str, Any]:
     """Probe which PyTorch SDPA CUDA kernels actually accept Gemma 4 E4B's attention geometries:
     - 35 sliding-window layers: head_dim=256 with 4D float sliding-window attention_mask
@@ -1400,6 +2011,8 @@ def run_dry_run(cfg: SFTTrainConfig) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "mode": "dry_run",
         "stage": "sft_qlora",
+        "resume_from_checkpoint": cfg.resume_from_checkpoint,
+        "no_reduce_max_steps": cfg.no_reduce_max_steps,
         "config": asdict(cfg),
         "quantization": build_bnb_config_dict(),
         "lora": build_lora_config_dict(cfg),
@@ -1700,6 +2313,15 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / "_gcs_cache"
 
+    resume_ckpt_path: Path | None = None
+    resume_ckpt_meta: dict[str, Any] | None = None
+    resume_start_step = 0
+    resume_verification_holder: dict[str, Any] = {}
+    if cfg.resume_from_checkpoint:
+        resume_ckpt_path = Path(cfg.resume_from_checkpoint)
+        resume_ckpt_meta = load_resume_checkpoint_metadata(resume_ckpt_path)
+        resume_start_step = int(resume_ckpt_meta["global_step"])
+
     train_path = resolve_input_file(cfg.train_file, cache_dir, cfg.gcs_uri)
     val_path = (
         resolve_input_file(cfg.val_file, cache_dir, cfg.gcs_uri) if cfg.val_file else None
@@ -1711,8 +2333,6 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    import math
-
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -1723,8 +2343,26 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         vram_gib = 0.0
 
     batch_eff = max(1, cfg.batch_size * cfg.grad_accum)
-    if cfg.auto_gpu_profile and torch.cuda.is_available():
-        gpu_profile = resolve_gpu_training_profile(gpu_name, vram_gib, batch_eff=batch_eff)
+    gpu_profile = resolve_gpu_training_profile(gpu_name, vram_gib, batch_eff=batch_eff)
+    if resume_ckpt_meta is not None:
+        locked_profile = resolve_resume_training_profile(resume_ckpt_meta, cfg, gpu_profile)
+        eff_load_in_4bit = bool(locked_profile["load_in_4bit"])
+        eff_gc = bool(locked_profile["gradient_checkpointing"])
+        eff_bs = int(locked_profile["batch_size"])
+        eff_ga = int(locked_profile["grad_accum"])
+        eff_eval_bs = int(locked_profile["eval_batch_size"])
+        eff_group_by_len = bool(locked_profile["group_by_length"])
+        eff_optim = str(locked_profile["optim"])
+        gpu_cu_per_hour = float(locked_profile["est_cu_per_hour"])
+        eff_export_reserve = float(locked_profile["export_reserve_cu"])
+        eff_export_hours = float(locked_profile["est_export_hours"])
+        print(
+            f"[RESUME_PROFILE_LOCKED] checkpoint={resume_ckpt_path} start_step={resume_start_step} "
+            f"ckpt_max_steps={resume_ckpt_meta['max_steps']} "
+            f"profile={json.dumps(locked_profile, ensure_ascii=False)}",
+            flush=True,
+        )
+    elif cfg.auto_gpu_profile and torch.cuda.is_available():
         eff_load_in_4bit = bool(gpu_profile["load_in_4bit"])
         eff_gc = bool(gpu_profile["gradient_checkpointing"])
         eff_bs = int(gpu_profile["batch_size"])
@@ -1736,7 +2374,6 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         eff_export_reserve = float(gpu_profile["export_reserve_cu"])
         eff_export_hours = float(gpu_profile["est_export_hours"])
     else:
-        gpu_profile = resolve_gpu_training_profile(gpu_name, vram_gib, batch_eff=batch_eff)
         eff_load_in_4bit = bool(cfg.load_in_4bit)
         eff_gc = bool(cfg.gradient_checkpointing)
         eff_bs = int(cfg.batch_size)
@@ -1912,105 +2549,47 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     planned_total_steps = (
         cfg.max_steps if cfg.max_steps > 0 else max(1, int(round(steps_per_epoch * cfg.epochs)))
     )
+    if resume_ckpt_meta is not None:
+        resolve_resume_training_profile(
+            resume_ckpt_meta,
+            cfg,
+            gpu_profile,
+            planned_total_steps=planned_total_steps,
+        )
+        callbacks.append(
+            ResumeIntegrityCallback(
+                ckpt_meta=resume_ckpt_meta,
+                base_lr=cfg.lr,
+                has_eval_dataset=eval_dataset is not None,
+                eval_steps=eff_eval_steps,
+                verification_holder=resume_verification_holder,
+            )
+        )
+
     forecast_holder: dict[str, Any] = {}
     fallback_triggered = {"flag": False}
     stop_file_triggered = {"flag": False}
 
-    class SpeedForecastAndBudgetCallback(TrainerCallback):
-        """Measure early-step throughput (~5 steps), upload CU/time forecast to GCS, and handle
-        graceful CU-watchdog stop-file (saving & loading best val_loss checkpoint before GGUF export).
-        """
-
-        def __init__(self) -> None:
-            self.step_times: list[tuple[int, float]] = []
-            self.probed = False
-            self.adjusted_max_steps: int | None = None
-
-        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
-            now = time.monotonic()
-            gstep = int(state.global_step)
-            self.step_times.append((gstep, now))
-
-            # 1. Early-step (~5 steps) speed & CU forecast
-            if not self.probed and cfg.probe_steps > 0 and gstep >= cfg.probe_steps:
-                self.probed = True
-                # Skip step 1 warmup if >= 3 timestamps available
-                if len(self.step_times) >= 3:
-                    t_start = self.step_times[1][1]
-                    s_start = self.step_times[1][0]
-                    sps = (now - t_start) / max(1, gstep - s_start)
-                else:
-                    sps = (now - self.step_times[0][1]) / max(1, gstep)
-                fc = compute_speed_budget_forecast(
-                    measured_sec_per_step=sps,
-                    planned_steps=planned_total_steps,
-                    val_examples=len(eval_dataset) if eval_dataset is not None else 0,
-                    eval_steps=eff_eval_steps,
-                    batch_eff=eff_bs * eff_ga,
-                    gpu_cu_per_hour=gpu_cu_per_hour,
-                    budget_limit_cu=cfg.budget_limit_cu,
-                    export_reserve_cu=eff_export_reserve,
-                    est_export_hours=eff_export_hours,
-                    has_cheaper_fallback=cfg.has_cheaper_fallback,
-                )
-                fc["gpu_name"] = gpu_name
-                fc["gpu_tier"] = gpu_profile["tier"]
-                fc["probe_step"] = gstep
-                fc["peak_vram_mib"] = (
-                    round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
-                    if torch.cuda.is_available()
-                    else 0.0
-                )
-                forecast_holder.update(fc)
-                fc_path = out_dir / "speed_forecast.json"
-                fc_path.write_text(json.dumps(fc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                print(f"[FORECAST] {json.dumps(fc, ensure_ascii=False)}", flush=True)
-                if cfg.gcs_uri:
-                    try:
-                        gcs_cp(str(fc_path), f"{cfg.gcs_uri}/speed_forecast.json", recursive=False)
-                    except Exception as exc:
-                        print(f"[WARN] Failed to upload speed_forecast.json to GCS: {exc}", flush=True)
-
-                if fc["decision"] == "fallback_cheaper_gpu":
-                    print(
-                        f"[BUDGET] Projected {fc['est_total_cu']:.2f} CU > {cfg.budget_limit_cu:.2f} CU "
-                        f"on {gpu_profile['tier']}; exiting with code {OVER_BUDGET_EXIT_CODE} to fall back to cheaper GPU.",
-                        flush=True,
-                    )
-                    fallback_triggered["flag"] = True
-                    control.should_training_stop = True
-                    return control
-                if fc["decision"] == "reduce_max_steps" and fc["recommended_max_steps"] < planned_total_steps:
-                    self.adjusted_max_steps = int(fc["recommended_max_steps"])
-                    print(
-                        f"[BUDGET] Projected {fc['est_total_cu']:.2f} CU > {cfg.budget_limit_cu:.2f} CU "
-                        f"on final tier {gpu_profile['tier']}; reducing max_steps {planned_total_steps} -> "
-                        f"{self.adjusted_max_steps} (fewer epochs over FULL dataset; best val checkpoint preserved).",
-                        flush=True,
-                    )
-
-            # 2. Enforce dynamically reduced max_steps (fewer epochs on same dataset)
-            if self.adjusted_max_steps is not None and gstep >= self.adjusted_max_steps:
-                control.should_evaluate = bool(eval_dataset is not None)
-                control.should_save = True
-                control.should_training_stop = True
-                return control
-
-            # 3. Graceful CU-watchdog stop-file (preserves export reserve & best checkpoint!)
-            if cfg.stop_file and Path(cfg.stop_file).exists():
-                print(
-                    f"[CU_WATCHDOG_GRACEFUL] Stop file {cfg.stop_file} detected at step {gstep}; "
-                    "evaluating, saving checkpoint, restoring best val_loss checkpoint, and proceeding to GGUF export.",
-                    flush=True,
-                )
-                stop_file_triggered["flag"] = True
-                control.should_evaluate = bool(eval_dataset is not None)
-                control.should_save = True
-                control.should_training_stop = True
-                return control
-            return control
-
-    callbacks.append(SpeedForecastAndBudgetCallback())
+    callbacks.append(
+        SpeedForecastAndBudgetCallback(
+            cfg=cfg,
+            out_dir=out_dir,
+            gpu_name=gpu_name,
+            gpu_profile=gpu_profile,
+            planned_total_steps=planned_total_steps,
+            val_examples=len(eval_dataset) if eval_dataset is not None else 0,
+            eval_steps=eff_eval_steps,
+            batch_eff=eff_bs * eff_ga,
+            gpu_cu_per_hour=gpu_cu_per_hour,
+            export_reserve_cu=eff_export_reserve,
+            est_export_hours=eff_export_hours,
+            has_eval_dataset=eval_dataset is not None,
+            start_step=resume_start_step,
+            forecast_holder=forecast_holder,
+            fallback_triggered=fallback_triggered,
+            stop_file_triggered=stop_file_triggered,
+        )
+    )
 
     sft_args_kwargs, use_custom_length_sampler = build_sft_training_kwargs(
         SFTConfig,
@@ -2109,7 +2688,10 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         torch.cuda.reset_peak_memory_stats()
 
     t0 = time.monotonic()
-    trainer.train()
+    if resume_ckpt_path is not None:
+        trainer.train(resume_from_checkpoint=str(resume_ckpt_path))
+    else:
+        trainer.train()
     elapsed = time.monotonic() - t0
     if fallback_triggered["flag"]:
         raise SystemExit(OVER_BUDGET_EXIT_CODE)
@@ -2119,10 +2701,11 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         else 0.0
     )
     global_steps = int(getattr(trainer.state, "global_step", 0) or 0)
-    sec_per_step = round(elapsed / global_steps, 2) if global_steps > 0 else 0.0
+    steps_executed = max(1, global_steps - resume_start_step)
+    sec_per_step = round(elapsed / steps_executed, 2) if global_steps > 0 else 0.0
     print(
-        f"[BENCH] steps={global_steps} elapsed_s={elapsed:.2f} sec_per_step={sec_per_step:.2f} "
-        f"peak_vram_mib={peak_vram_mib:.1f}"
+        f"[BENCH] steps={global_steps} steps_executed={steps_executed} resume_start_step={resume_start_step} "
+        f"elapsed_s={elapsed:.2f} sec_per_step={sec_per_step:.2f} peak_vram_mib={peak_vram_mib:.1f}"
     )
 
     adapter_dir = out_dir / "final_adapter"
@@ -2183,6 +2766,10 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         "trainable_params": trainable_params,
         "total_params": total_params,
         "global_steps": global_steps,
+        "resumed_from_checkpoint": str(resume_ckpt_path) if resume_ckpt_path is not None else None,
+        "resume_start_step": resume_start_step,
+        "steps_executed": steps_executed,
+        "resume_verification": resume_verification_holder if resume_ckpt_path is not None else None,
         "best_model_checkpoint": best_ckpt,
         "best_eval_loss": best_eval_loss,
         "best_checkpoint_verified": best_ckpt_verified,
