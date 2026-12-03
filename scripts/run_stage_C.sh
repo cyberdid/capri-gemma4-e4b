@@ -12,6 +12,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 COLAB="${COLAB_BIN:-${HOME}/.local/bin/colab}"
+LAUNCHER_MODE="${CAPRI_LAUNCHER_MODE:-stage_c}"
+if [[ "${LAUNCHER_MODE}" != "stage_c" && "${LAUNCHER_MODE}" != "autoresearch" ]]; then
+  echo "ERROR: Invalid CAPRI_LAUNCHER_MODE='${LAUNCHER_MODE}' (expected stage_c|autoresearch)" >&2
+  exit 1
+fi
 RUN_NAME="${CAPRI_RUN_NAME:-capri-sft-v1}"
 SESSION_BASE="${CAPRI_COLAB_SESSION:-capri-stage-C-v1}"
 GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
@@ -22,10 +27,20 @@ STAGE_B_MANIFEST="${CAPRI_STAGE_B_MANIFEST:-${REPO_ROOT}/manifests/stage_B_manif
 if [[ ! -f "${STAGE_B_MANIFEST}" && -f "${JOB_DIR}/stage_B_manifest.json" ]]; then
   STAGE_B_MANIFEST="${JOB_DIR}/stage_B_manifest.json"
 fi
+AR_DRIVER_LOCAL="${CAPRI_AR_DRIVER:-${JOB_DIR}/colab_queue_driver.py}"
+if [[ ! -f "${AR_DRIVER_LOCAL}" && -f "${REPO_ROOT}/ar/colab_queue_driver.py" ]]; then
+  AR_DRIVER_LOCAL="${REPO_ROOT}/ar/colab_queue_driver.py"
+fi
+AR_TRAIN_BUDGET_SEC="${CAPRI_AR_TRAIN_BUDGET_SEC:-900}"
+AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-1200}"
+AR_POLL_INTERVAL_SEC="${CAPRI_AR_POLL_INTERVAL_SEC:-30}"
+AR_TRIAL_RESERVE_CU="${CAPRI_AR_TRIAL_RESERVE_CU:-1.3}"
 RESUME_FROM_GCS="${CAPRI_RESUME_FROM_GCS:-}"
 RESUME_LOCAL_DIR="${CAPRI_RESUME_LOCAL_DIR:-}"
 NO_REDUCE_MAX_STEPS="${CAPRI_NO_REDUCE_MAX_STEPS:-0}"
-if [[ -n "${RESUME_FROM_GCS}" ]]; then
+if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  LOG_PREFIX="${CAPRI_LOG_PREFIX:-autoresearch_${RUN_NAME}}"
+elif [[ -n "${RESUME_FROM_GCS}" ]]; then
   NO_REDUCE_MAX_STEPS="1"
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C_${RUN_NAME}}"
 else
@@ -34,7 +49,11 @@ fi
 OUT_LOG="${JOB_DIR}/${LOG_PREFIX}.out"
 BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
 HARD_STOP_MARGIN_CU="${CAPRI_HARD_STOP_MARGIN_CU:-0.3}"
-EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
+if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-26.0}"
+else
+  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
+fi
 RATE_MIN_ELAPSED_SEC="${CAPRI_RATE_MIN_ELAPSED_SEC:-60}"
 PROBE_STEPS="${CAPRI_PROBE_STEPS:-5}"
 WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-25200}"
@@ -54,9 +73,16 @@ if [[ ! -f "${JOB_DIR}/capri_repo_C.tar.gz" ]]; then
   echo "ERROR: Missing ${JOB_DIR}/capri_repo_C.tar.gz" >&2
   exit 1
 fi
-if [[ ! -f "${JOB_DIR}/stage_c_driver.py" ]]; then
-  echo "ERROR: Missing ${JOB_DIR}/stage_c_driver.py" >&2
-  exit 1
+if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  if [[ ! -f "${AR_DRIVER_LOCAL}" ]]; then
+    echo "ERROR: Missing autoresearch queue driver at ${AR_DRIVER_LOCAL}" >&2
+    exit 1
+  fi
+else
+  if [[ ! -f "${JOB_DIR}/stage_c_driver.py" ]]; then
+    echo "ERROR: Missing ${JOB_DIR}/stage_c_driver.py" >&2
+    exit 1
+  fi
 fi
 if [[ ! -f "${STAGE_B_MANIFEST}" ]]; then
   echo "ERROR: Missing Stage B finalization manifest at ${STAGE_B_MANIFEST}. Finalize Stage B first!" >&2
@@ -347,6 +373,9 @@ publish_failed_status() {
   local reason="$1"
   local gpu="${2:-unknown}"
   local status_dest="${GCS_ROOT}/runs/${RUN_NAME}/stage_c_status.json"
+  if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+    status_dest="${GCS_ROOT}/autoresearch/driver_status.json"
+  fi
   python3 - "${reason}" "${gpu}" "${status_dest}" <<'PY' || true
 import json, subprocess, sys, tempfile, time
 reason, gpu, dest = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -454,7 +483,11 @@ for idx in "${!GPU_TIERS[@]}"; do
   EXPORT_RESERVE="$(export_reserve_for_gpu "${GPU_TYPE}")"
   DEFAULT_CU_RATE="$(default_cu_rate_for_gpu "${GPU_TYPE}")"
   MIN_REQUIRED_CU="$(min_required_cu_for_gpu "${GPU_TYPE}")"
-  TIER_STATUS_GCS_URI="${GCS_ROOT}/runs/${RUN_NAME}/status_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}_tier$((idx+1)).json"
+  if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+    TIER_STATUS_GCS_URI="${GCS_ROOT}/autoresearch/status_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}_tier$((idx+1)).json"
+  else
+    TIER_STATUS_GCS_URI="${GCS_ROOT}/runs/${RUN_NAME}/status_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}_tier$((idx+1)).json"
+  fi
   TIER_LOG="${JOB_DIR}/${LOG_PREFIX}_${GPU_TYPE,,}_tier$((idx+1)).out"
   HARD_STOP_MARKER="${JOB_DIR}/.hard_stop_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}"
   EXEC_PID_FILE="${JOB_DIR}/.exec_pid_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}"
@@ -674,13 +707,17 @@ PY
   ) &
   WATCHDOG_PID=$!
 
-  echo "=== UPLOADING STAGE C REPO, MANIFEST, DRIVER & SA KEY TO ${SESSION} ==="
+  echo "=== UPLOADING ${LAUNCHER_MODE^^} REPO, MANIFEST, DRIVER & SA KEY TO ${SESSION} ==="
+  DRIVER_UPLOAD_PAIR="${JOB_DIR}/stage_c_driver.py::/content/stage_c_driver.py"
+  if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+    DRIVER_UPLOAD_PAIR="${AR_DRIVER_LOCAL}::/content/colab_queue_driver.py"
+  fi
   UPLOAD_FAILED=0
   for pair in \
     "${JOB_DIR}/capri_repo_C.tar.gz::/content/capri_repo_C.tar.gz" \
     "${STAGE_B_MANIFEST}::/content/stage_B_manifest.json" \
     "${SA_KEY}::/content/sa-key.json" \
-    "${JOB_DIR}/stage_c_driver.py::/content/stage_c_driver.py"
+    "${DRIVER_UPLOAD_PAIR}"
   do
     if [[ -f "${HARD_STOP_MARKER}" ]]; then
       UPLOAD_FAILED=1
@@ -718,7 +755,30 @@ PY
     NO_REDUCE_PY_BOOL="True"
   fi
   COLAB_ENTRY="${JOB_DIR}/${LOG_PREFIX}_colab_entry_${GPU_TYPE,,}.py"
-  cat > "${COLAB_ENTRY}" <<EOF
+  if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+    cat > "${COLAB_ENTRY}" <<EOF
+import os, subprocess, sys
+env = os.environ.copy()
+env["CAPRI_GCS_ROOT"] = ${GCS_ROOT@Q}
+cmd = [
+    sys.executable,
+    "/content/colab_queue_driver.py",
+    "--gcs-root", ${GCS_ROOT@Q},
+    "--stage-b-manifest", "/content/stage_B_manifest.json",
+    "--status-gcs-uri", ${TIER_STATUS_GCS_URI@Q},
+    "--budget-limit-cu", "${REMAINING_BUDGET}",
+    "--trial-reserve-cu", "${AR_TRIAL_RESERVE_CU}",
+    "--train-budget-sec", "${AR_TRAIN_BUDGET_SEC}",
+    "--idle-timeout-sec", "${AR_IDLE_TIMEOUT_SEC}",
+    "--poll-interval-sec", "${AR_POLL_INTERVAL_SEC}",
+    "--stop-file", "${STOP_FLAG_REMOTE}",
+]
+rc = subprocess.call(cmd, env=env)
+print(f"AR_QUEUE_DRIVER_EXIT_CODE={rc}", flush=True)
+sys.exit(rc)
+EOF
+  else
+    cat > "${COLAB_ENTRY}" <<EOF
 import os, subprocess, sys
 env = os.environ.copy()
 env["CAPRI_GCS_ROOT"] = ${GCS_ROOT@Q}
@@ -746,6 +806,7 @@ rc = subprocess.call(cmd, env=env)
 print(f"STAGE_C_DRIVER_EXIT_CODE={rc}", flush=True)
 sys.exit(rc)
 EOF
+  fi
 
   echo "=== EXECUTING STAGE C DRIVER ON ${GPU_TYPE} (timeout ${WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
   "${COLAB}" exec --session "${SESSION}" --timeout "${WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
@@ -788,13 +849,24 @@ EOF
       echo "ERROR: Driver reported DONE, but failed to confirm Active assignments: 0 — failing closed!" >&2
       break
     fi
-    echo "=== VERIFYING GCS GGUF + SHA256SUMS AT ${EXPORT_GCS_URI} ==="
-    if verify_gcs_export_sha256 "${EXPORT_GCS_URI}"; then
-      FINAL_RC=0
-      echo "=== STAGE C SUCCESSFULLY VERIFIED (DONE + GCS GGUF & SHA256SUMS MATCH) ==="
+    if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+      echo "=== VERIFYING GCS AUTORESEARCH STATUS AT ${GCS_ROOT}/autoresearch/driver_status.json ==="
+      if gcloud storage cat "${GCS_ROOT}/autoresearch/driver_status.json" >/dev/null 2>&1; then
+        FINAL_RC=0
+        echo "=== AUTORESEARCH QUEUE SESSION COMPLETED CLEANLY (DONE + Active assignments: 0) ==="
+      else
+        FINAL_RC=1
+        echo "ERROR: Autoresearch driver reported DONE, but driver_status.json missing in GCS!" >&2
+      fi
     else
-      FINAL_RC=1
-      echo "ERROR: Driver reported DONE but GCS GGUF/SHA256SUMS verification FAILED!" >&2
+      echo "=== VERIFYING GCS GGUF + SHA256SUMS AT ${EXPORT_GCS_URI} ==="
+      if verify_gcs_export_sha256 "${EXPORT_GCS_URI}"; then
+        FINAL_RC=0
+        echo "=== STAGE C SUCCESSFULLY VERIFIED (DONE + GCS GGUF & SHA256SUMS MATCH) ==="
+      else
+        FINAL_RC=1
+        echo "ERROR: Driver reported DONE but GCS GGUF/SHA256SUMS verification FAILED!" >&2
+      fi
     fi
     break
   else

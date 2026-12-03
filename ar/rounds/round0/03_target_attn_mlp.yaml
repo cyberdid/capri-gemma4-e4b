@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r0_03_target_attn_mlp"
+description: "Round 0 variant 3 (1 change vs baseline): target_modules=attn_mlp (no Gemma 4 PLE adapters)."
+hypothesis: "Excluding Gemma 4 per_layer_* projections and adapting only LM attention + MLP projections (q/k/v/o/gate/up/down_proj) lowers backward FLOPs and VRAM per step, allowing more optimizer steps within the fixed 15-min wall-clock budget while testing whether PLE LoRA helps or adds overfitting noise."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "attn_mlp"
+optimization:
+  lr: 0.00015
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

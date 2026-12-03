@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r0_01_lr_25e5"
+description: "Round 0 variant 1 (1 change vs baseline): higher learning rate 2.5e-4."
+hypothesis: "In a 15-min L4 budget (~7-8 steps), v1-e2 lr=1.5e-4 (tuned for 216 steps) under-steps; raising lr to 2.5e-4 with horizon-matched cosine decay should accelerate eval_loss reduction without destabilizing QLoRA gradients."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00025
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

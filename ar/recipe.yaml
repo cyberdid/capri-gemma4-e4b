@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r0_00_baseline_v1_e2"
+description: "Round 0 baseline: exact SFT v1-e2 hyperparameters under 15-min L4 wall-clock budget."
+hypothesis: "Reference anchor matching SFT v1-e2 (all-linear LM-only LoRA r=16/alpha=32, lr=1.5e-4, cosine over actual steps, uniform Stage B train subset)."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00015
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}
