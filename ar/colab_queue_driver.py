@@ -5,35 +5,42 @@ Runs inside a single Colab L4 session launched by ``scripts/run_stage_C.sh``
 (via ``ar/run_autoresearch.sh``):
 1. Activates GCP SA key (``/content/sa-key.json``, chmod 0600, removed in ``finally``),
    extracts ``/content/capri_repo_C.tar.gz``, verifies ``ar/code_manifest.json`` integrity,
-   installs pinned ML stack, runs fail-closed
-   ``stage_c_driver.run_cuda_preflight(require_4bit_override=True)`` on L4.
+   installs pinned ML stack, and runs CUDA preflight (``stage_c_driver.py --run-preflight-only
+   --require-4bit``) in a FRESH Python subprocess so a stale pre-pip ``torch`` import can
+   never poison preflight.
 2. Downloads Stage B ``train.jsonl`` + ``val.jsonl`` ONCE, verifies SHA-256 against
-   ``ar/splits_manifest.json`` and Stage B manifest, and caches the PINNED HF snapshot
-   revision (``4ecc2ba63bcac23ba4a767fc87025b1450f84c9c``) ONCE on local SSD, verifying
-   tokenizer/template SHA-256 hashes before passing the exact local snapshot path to every trial.
+   ``ar/splits_manifest.json`` and Stage B manifest, caches the PINNED HF snapshot
+   (``4ecc2ba63bcac23ba4a767fc87025b1450f84c9c``) ONCE on local SSD, and verifies in a
+   FRESH Python subprocess BEFORE Trial 1 that ``AutoProcessor`` (including
+   ``preprocessor_config.json`` and 3 pinned tokenizer SHA-256 hashes) AND
+   ``AutoModelForMultimodalLM`` both load cleanly from the exact same local snapshot path.
 3. Polls ``gs://.../capri-gemma4-e4b/autoresearch/queue/*.yaml`` in lexicographical order:
-   - Distinguishes GCS NotFound from RPC errors (``GCSRPCError``, NEVER treated as empty
-     queue or empty ledger); enforces timeouts & bounded retries on every GCS RPC.
-   - Re-checks remaining CU budget BEFORE starting every trial (stops cleanly if remaining
-     CU < estimated full trial + stop reserve).
+   - Distinguishes GCS NotFound from RPC errors (``GCSRPCError``); enforces timeouts & retries.
+   - Re-checks remaining CU budget BEFORE starting EVERY trial using conservative ``3.0 CU/hr``
+     measured from GPU allocation timestamp (``--alloc-epoch-sec``, including bootstrap & idle).
    - Runs each recipe in a clean isolated subprocess (``python -m ar.run_trial``) with
-     fixed optimizer-step horizon (``--fixed-steps``) and whole-trial wall-clock deadline
-     (``--trial-deadline-sec`` covering train + eval + dev generation + artifact upload).
-4. Uploads immutable write-once artifacts with SHA-256 verification BEFORE updating
-   ``ledger.jsonl`` using GCS generation preconditions (``--if-generation-match=<gen>``):
-   - Shared round prefix (``.../autoresearch/results/<attempt_id>/``): sanitized
-     ``trial_result.json`` (zero raw dev replies/tool args) + ``recipe.yaml``.
-   - Separate private prefix (``.../autoresearch_private/attempts/<attempt_id>/``):
-     raw ``dev_predictions.json`` and ``trial.log``.
-5. Enforces hard disqualification, explicit ``replica_of`` for duplicate recipe hashes,
-   and noise-band keep decisions (``score - baseline_score > |score(00) - score(05)|``).
-6. Reports ``DONE`` (``rc=0``) ONLY when a valid non-disqualified baseline exists and all
-   artifacts/ledger writes succeeded; otherwise exits ``FAILED`` (``rc=1``).
+     fixed optimizer-step horizon (``--fixed-steps 16``) and whole-trial deadline
+     (``--trial-deadline-sec 3000`` = 50 min).
+   - Finalizes trial status (``OK`` vs ``INCOMPLETE``) BEFORE computing SHA-256 and uploading
+     ``trial_result.json`` so ``trial_result.json`` and ``ledger.jsonl`` NEVER contradict.
+4. Uploads immutable write-once artifacts (``--if-generation-match=0``) BEFORE updating
+   ``ledger.jsonl`` with ``--if-generation-match=<gen>``:
+   - Shared prefix (``.../autoresearch/results/<attempt_id>/``): sanitized ``trial_result.json``
+     + ``recipe.yaml``.
+   - Private prefix (``.../autoresearch_private/attempts/<attempt_id>/``): raw
+     ``dev_predictions.json`` + ``trial.log``.
+5. Scopes ``DONE``, ``artifacts_verified`` (starting from ``False``), and ``keep``/winner
+   strictly to the current ``round_id`` & session:
+   - ``DONE`` ONLY when ALL expected ``recipe_id``s of the current round have terminal records
+     from THIS session, ``baseline_ok == True``, and ``artifacts_verified == True``.
+   - Winner & ``keep`` ONLY when BOTH ``00`` baseline and ``05`` baseline replica are ``OK``
+     and non-disqualified; otherwise ``round_summary.json`` records ``winner: null`` and reason.
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -62,15 +69,26 @@ DEFAULT_STOP_FILE = Path("/content/STAGE_C_STOP_FOR_EXPORT")
 PINNED_HF_MODEL_ID = "google/gemma-4-E4B-it"
 PINNED_HF_MODEL_REVISION = "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
 
+DEFAULT_ROUND_ID = "round0"
+DEFAULT_BASELINE_RECIPE_ID = "r0_00_baseline_v1_e2"
+DEFAULT_BASELINE_REPLICA_RECIPE_ID = "r0_05_baseline_replica"
+DEFAULT_EXPECTED_RECIPE_IDS: tuple[str, ...] = (
+    "r0_00_baseline_v1_e2",
+    "r0_01_lr_25e5",
+    "r0_02_lora_r32_alpha64",
+    "r0_03_target_attn_mlp",
+    "r0_04_subtype_weights_hard_gates",
+    "r0_05_baseline_replica",
+)
+
 DEFAULT_FIXED_STEPS = 16
-DEFAULT_TRIAL_DEADLINE_SEC = 2700.0  # 45 min covering train + eval + dev gen + upload
+DEFAULT_TRIAL_DEADLINE_SEC = 3000.0  # 50 min covering train + eval + dev gen + upload
 DEFAULT_IDLE_TIMEOUT_SEC = 600.0  # 10 minutes
 DEFAULT_POLL_INTERVAL_SEC = 30.0
 DEFAULT_BUDGET_LIMIT_CU = 20.0
 DEFAULT_GRACEFUL_STOP_CU = 17.0
-DEFAULT_EST_TRIAL_CU = 2.2  # Conservative 1 full 45-min L4 trial estimate (~2.1-2.2 CU)
-DEFAULT_STOP_RESERVE_CU = 0.5  # Reserve for clean stop & accounting lag
-DEFAULT_BASELINE_RECIPE_ID = "r0_00_baseline_v1_e2"
+DEFAULT_EST_TRIAL_CU = 2.5  # Conservative 50-min trial at 3.0 CU/hr = 2.50 CU
+DEFAULT_STOP_RESERVE_CU = 0.5  # 10-min reserve at 3.0 CU/hr = 0.50 CU
 
 DEFAULT_GCLOUD_TIMEOUT_SEC = 30.0
 DEFAULT_GCLOUD_CP_TIMEOUT_SEC = 60.0
@@ -88,6 +106,7 @@ _NOT_FOUND_PATTERNS = (
     "404",
     "does not exist",
 )
+_TERMINAL_TRIAL_STATUSES = frozenset({"OK", "INCOMPLETE", "DISQUALIFIED", "FAILED"})
 
 
 class GCSRPCError(RuntimeError):
@@ -101,8 +120,22 @@ def estimate_cu_rate_for_gpu(gpu_name: str) -> float:
     if "A100" in up:
         return 6.0
     if "L4" in up:
-        return 2.8
-    return 2.8
+        return 3.0
+    return 3.0
+
+
+def parse_expected_recipe_ids(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    if raw is None:
+        return DEFAULT_EXPECTED_RECIPE_IDS
+    if isinstance(raw, str):
+        parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    else:
+        parts = [str(tok).strip() for tok in raw if str(tok).strip()]
+    out: list[str] = []
+    for p in parts:
+        if p not in out:
+            out.append(p)
+    return tuple(out)
 
 
 def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -122,6 +155,17 @@ def _log(msg: str, log_fh: Any | None = None) -> None:
     if log_fh is not None:
         log_fh.write(line + "\n")
         log_fh.flush()
+
+
+def _build_repo_python_env(repo_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    py_parts = [str(repo_dir)]
+    if (repo_dir / "src").is_dir():
+        py_parts.append(str(repo_dir / "src"))
+    if env.get("PYTHONPATH"):
+        py_parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_parts)
+    return env
 
 
 def _is_gcs_not_found(stderr: str) -> bool:
@@ -160,7 +204,6 @@ def _run_gcloud(
         if allow_not_found and _is_gcs_not_found(res.stderr):
             return res
         last_err = f"rc={res.returncode} stderr={(res.stderr or '').strip()[:300]}"
-        # Do not retry precondition mismatch (412) — caller must reconcile generation
         if "412" in (res.stderr or "") or "precondition" in (res.stderr or "").lower():
             break
         if attempt < attempts:
@@ -237,7 +280,7 @@ def load_existing_ledger(ledger_gcs_uri: str, local_ledger: Path) -> list[dict[s
     """Fetch existing ``ledger.jsonl`` from GCS and strictly parse every entry.
 
     Returns ``[]`` ONLY when GCS confirms NotFound; raises ``GCSRPCError`` on RPC errors
-    or corrupted JSONL lines (NEVER silently drops prior history).
+    or corrupted JSONL lines.
     """
     raw = _gcloud_cat(ledger_gcs_uri)
     entries: list[dict[str, Any]] = []
@@ -299,18 +342,31 @@ def append_and_sync_ledger(
 def _upload_immutable_artifact(
     local_path: Path,
     remote_uri: str,
+    *,
+    timeout: float = DEFAULT_GCLOUD_CP_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """Upload an immutable write-once artifact (``--if-generation-match=0``) and record SHA-256."""
     if not local_path.is_file():
         raise FileNotFoundError(f"Expected local artifact missing before upload: {local_path}")
     sha = _sha256_file(local_path)
     size_bytes = local_path.stat().st_size
-    _gcloud_cp(str(local_path), remote_uri, if_generation_match="0")
+    _gcloud_cp(str(local_path), remote_uri, if_generation_match="0", timeout=timeout)
     return {
         "uri": remote_uri,
         "sha256": sha,
         "bytes": size_bytes,
     }
+
+
+def _has_valid_sha256_artifact(entry: dict[str, Any], key: str) -> bool:
+    ah = entry.get("artifact_hashes")
+    if not isinstance(ah, dict):
+        return False
+    rec = ah.get(key)
+    if not isinstance(rec, dict):
+        return False
+    sha = rec.get("sha256")
+    return isinstance(sha, str) and len(sha) == 64
 
 
 def publish_driver_status(
@@ -335,24 +391,50 @@ def evaluate_round_keep_decision(
     baseline_score: float,
     replica_score: float | None,
     disqualified: bool,
+    baseline_disqualified: bool = False,
+    replica_disqualified: bool = False,
 ) -> dict[str, Any]:
-    """Noise-band keep rule: candidate improves over baseline ONLY if
-    ``not disqualified`` AND ``candidate_score - baseline_score > |baseline_score - replica_score|``.
+    """Noise-band keep rule: candidate improves over baseline ONLY if:
+    - baseline ``00`` is valid & not disqualified;
+    - baseline replica ``05`` is present, valid & not disqualified (missing replica != 0 noise!);
+    - candidate is not disqualified AND ``candidate_score - baseline_score > |baseline - replica|``.
     """
-    noise_floor = (
-        abs(float(baseline_score) - float(replica_score))
-        if replica_score is not None
-        else 0.0
+    delta = round(float(candidate_score) - float(baseline_score), 6)
+    if baseline_disqualified:
+        return {
+            "keep": False,
+            "delta": delta,
+            "noise_floor": None,
+            "disqualified": bool(disqualified),
+            "reason": "baseline_disqualified",
+            "baseline_score": float(baseline_score),
+            "replica_score": float(replica_score) if replica_score is not None else None,
+        }
+    if replica_score is None or replica_disqualified:
+        return {
+            "keep": False,
+            "delta": delta,
+            "noise_floor": None,
+            "disqualified": bool(disqualified),
+            "reason": "missing_or_disqualified_baseline_replica",
+            "baseline_score": float(baseline_score),
+            "replica_score": float(replica_score) if replica_score is not None else None,
+        }
+    noise_floor = abs(float(baseline_score) - float(replica_score))
+    keep = (not bool(disqualified)) and ((float(candidate_score) - float(baseline_score)) > noise_floor)
+    reason = (
+        "improved_above_noise_floor"
+        if keep
+        else ("candidate_disqualified" if disqualified else "not_above_noise_floor")
     )
-    delta = float(candidate_score) - float(baseline_score)
-    keep = (not bool(disqualified)) and (delta > noise_floor)
     return {
         "keep": keep,
-        "delta": round(delta, 6),
+        "delta": delta,
         "noise_floor": round(noise_floor, 6),
         "disqualified": bool(disqualified),
+        "reason": reason,
         "baseline_score": float(baseline_score),
-        "replica_score": float(replica_score) if replica_score is not None else None,
+        "replica_score": float(replica_score),
     }
 
 
@@ -375,26 +457,140 @@ def check_pre_trial_budget(
     return allowed, effective_ceiling, projected_total
 
 
+def verify_full_pinned_snapshot_local(
+    snapshot_dir: Path,
+    *,
+    load_model_weights: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed verifier run in a FRESH Python subprocess BEFORE Trial 1.
+
+    Proves the pinned local HF snapshot contains:
+    1. All 3 exact Stage B tokenizer/template SHA-256 hashes;
+    2. ``config.json`` AND ``preprocessor_config.json``;
+    3. Complete safetensors weights (``model.safetensors`` or every shard in
+       ``model.safetensors.index.json``);
+    4. Real ``AutoProcessor.from_pretrained(snapshot_dir, local_files_only=True)`` load;
+    5. Real ``AutoConfig`` and (when ``load_model_weights=True``)
+       ``AutoModelForMultimodalLM.from_pretrained(snapshot_dir, local_files_only=True, ...)`` load.
+    """
+    from ar.build_code_manifest import verify_pinned_snapshot_tokenizer
+
+    snap = Path(snapshot_dir)
+    if not snap.is_dir():
+        raise RuntimeError(f"Pinned HF snapshot directory does not exist: {snap}")
+
+    tok_hashes = verify_pinned_snapshot_tokenizer(snap)
+
+    for req_file in ("config.json", "preprocessor_config.json"):
+        fp = snap / req_file
+        if not fp.is_file() or fp.stat().st_size == 0:
+            raise RuntimeError(f"Pinned HF snapshot missing required {req_file}: {fp}")
+
+    # Verify weight files completeness on disk
+    idx_file = snap / "model.safetensors.index.json"
+    single_file = snap / "model.safetensors"
+    shard_count = 0
+    if idx_file.is_file():
+        idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+        weight_map = idx_obj.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise RuntimeError(f"Pinned HF snapshot has empty/invalid weight_map in {idx_file}")
+        shards = sorted(set(str(v) for v in weight_map.values()))
+        missing_shards = [s for s in shards if not (snap / s).is_file() or (snap / s).stat().st_size == 0]
+        if missing_shards:
+            raise RuntimeError(
+                f"Pinned HF snapshot missing safetensors shard(s): {missing_shards[:5]}"
+            )
+        shard_count = len(shards)
+    elif single_file.is_file() and single_file.stat().st_size > 0:
+        shard_count = 1
+    else:
+        raise RuntimeError(
+            f"Pinned HF snapshot missing safetensors model weights ({idx_file.name} or {single_file.name})"
+        )
+
+    from transformers import AutoConfig, AutoProcessor
+
+    try:
+        processor = AutoProcessor.from_pretrained(str(snap), local_files_only=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Pinned HF snapshot AutoProcessor.from_pretrained failed ({snap}): {exc}"
+        ) from exc
+
+    try:
+        cfg = AutoConfig.from_pretrained(str(snap), local_files_only=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Pinned HF snapshot AutoConfig.from_pretrained failed ({snap}): {exc}"
+        ) from exc
+
+    model_loaded = False
+    if load_model_weights:
+        import torch
+        from transformers import AutoModelForMultimodalLM, BitsAndBytesConfig
+
+        load_kw: dict[str, Any] = {
+            "local_files_only": True,
+            "dtype": torch.bfloat16,
+        }
+        if torch.cuda.is_available():
+            load_kw["device_map"] = "auto"
+            load_kw["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_quant_storage=torch.bfloat16,
+            )
+        else:
+            load_kw["low_cpu_mem_usage"] = True
+        try:
+            model = AutoModelForMultimodalLM.from_pretrained(str(snap), **load_kw)
+            model_loaded = True
+        except Exception as exc:
+            raise RuntimeError(
+                f"Pinned HF snapshot AutoModelForMultimodalLM.from_pretrained failed ({snap}): {exc}"
+            ) from exc
+        finally:
+            if "model" in locals():
+                del model
+            del processor
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    else:
+        del processor
+
+    return {
+        "verified": True,
+        "snapshot_dir": str(snap),
+        "model_type": getattr(cfg, "model_type", None),
+        "safetensors_shards": shard_count,
+        "tokenizer_sha256": tok_hashes,
+        "processor_loaded": True,
+        "model_loaded": model_loaded,
+    }
+
+
 def _extract_round_state_from_ledger(
     entries: Sequence[dict[str, Any]],
     *,
+    round_id: str,
     baseline_recipe_id: str,
+    baseline_replica_recipe_id: str = DEFAULT_BASELINE_REPLICA_RECIPE_ID,
 ) -> dict[str, Any]:
+    """Extract deduplication state strictly scoped to ``round_id`` (NEVER cross-round!)."""
+    round_entries = [e for e in entries if str(e.get("round_id") or "") == round_id]
+
     completed_queue_files: set[str] = set()
     completed_recipe_ids: set[str] = set()
     completed_id_to_hash: dict[str, str] = {}
     completed_hash_to_ids: dict[str, list[str]] = {}
-
-    baseline_verified = False
-    baseline_score: float | None = None
-    baseline_attempt_id: str | None = None
-    replica_score: float | None = None
-    replica_attempt_id: str | None = None
     best_score: float | None = None
     best_recipe_id: str | None = None
-    valid_ok_entries: list[dict[str, Any]] = []
 
-    for e in entries:
+    for e in round_entries:
         qf = e.get("queue_file")
         if isinstance(qf, str) and qf:
             completed_queue_files.add(qf)
@@ -414,39 +610,18 @@ def _extract_round_state_from_ledger(
                 sc = e.get("score")
             if not disq and isinstance(sc, (int, float)) and not isinstance(sc, bool):
                 sc_f = float(sc)
-                valid_ok_entries.append(e)
-                if rid == baseline_recipe_id:
-                    ah = e.get("artifact_hashes")
-                    tr_art = ah.get("trial_result.json") if isinstance(ah, dict) else None
-                    has_verified_art = (
-                        isinstance(tr_art, dict)
-                        and isinstance(tr_art.get("sha256"), str)
-                        and len(tr_art["sha256"]) == 64
-                    )
-                    if has_verified_art:
-                        baseline_verified = True
-                        baseline_score = sc_f
-                        baseline_attempt_id = str(e.get("attempt_id") or rid)
-                elif e.get("replica_of") == baseline_recipe_id:
-                    replica_score = sc_f
-                    replica_attempt_id = str(e.get("attempt_id") or rid)
                 if best_score is None or sc_f > best_score:
                     best_score = sc_f
                     best_recipe_id = rid
 
     return {
+        "round_entries": round_entries,
         "completed_queue_files": completed_queue_files,
         "completed_recipe_ids": completed_recipe_ids,
         "completed_id_to_hash": completed_id_to_hash,
         "completed_hash_to_ids": completed_hash_to_ids,
-        "baseline_verified": baseline_verified,
-        "baseline_score": baseline_score,
-        "baseline_attempt_id": baseline_attempt_id,
-        "replica_score": replica_score,
-        "replica_attempt_id": replica_attempt_id,
         "best_score": best_score,
         "best_recipe_id": best_recipe_id,
-        "valid_ok_entries": valid_ok_entries,
     }
 
 
@@ -460,31 +635,158 @@ def _build_round_summary(
     replica_score: float | None,
     replica_attempt_id: str | None,
     entries: Sequence[dict[str, Any]],
+    round_id: str = DEFAULT_ROUND_ID,
+    expected_recipe_ids: Sequence[str] = DEFAULT_EXPECTED_RECIPE_IDS,
+    baseline_replica_recipe_id: str = DEFAULT_BASELINE_REPLICA_RECIPE_ID,
+    session_entries: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    noise_floor = (
-        round(abs(baseline_score - replica_score), 6)
-        if (baseline_score is not None and replica_score is not None)
+    """Build authoritative round_summary.json strictly for ``round_id``.
+
+    - Selection of ``winner`` and ``keep`` is allowed ONLY when BOTH ``baseline_recipe_id`` (00)
+      and ``baseline_replica_recipe_id`` (05) are ``OK`` and non-disqualified.
+    - Otherwise ``winner = None``, ``round_winner_recipe_id = None``, and every candidate gets
+      ``keep = False`` (missing replica NEVER defaults to 0 noise threshold!).
+    - ``artifacts_verified`` starts at ``False`` and becomes ``True`` ONLY when EVERY expected
+      recipe has a terminal record with verified 64-hex SHA-256 ``artifact_hashes``.
+    """
+    scoped = (
+        list(session_entries)
+        if session_entries is not None
+        else [e for e in entries if str(e.get("round_id") or "") == round_id]
+    )
+    expected_tuple = parse_expected_recipe_ids(expected_recipe_ids)
+
+    # Map each expected recipe_id to its terminal record from THIS session/round
+    expected_outcomes: dict[str, dict[str, Any] | None] = {}
+    for rid in expected_tuple:
+        matched = [
+            e
+            for e in scoped
+            if str(e.get("recipe_id") or "") == rid
+            and str(e.get("status") or "") in _TERMINAL_TRIAL_STATUSES
+        ]
+        if matched:
+            last_e = matched[-1]
+            expected_outcomes[rid] = {
+                "attempt_id": last_e.get("attempt_id"),
+                "status": last_e.get("status"),
+                "decision": last_e.get("decision"),
+                "disqualified": bool(last_e.get("disqualified", False)),
+                "score": last_e.get("score"),
+                "effective_score": last_e.get("effective_score"),
+                "artifact_hashes": last_e.get("artifact_hashes") or {},
+            }
+        else:
+            expected_outcomes[rid] = None
+
+    present_expected = [rid for rid in expected_tuple if expected_outcomes[rid] is not None]
+    missing_expected = [rid for rid in expected_tuple if expected_outcomes[rid] is None]
+    all_expected_present = len(expected_tuple) > 0 and len(missing_expected) == 0
+
+    # artifacts_verified starts at False; becomes True ONLY if all expected recipes have verified hashes!
+    artifacts_verified = False
+    if all_expected_present and len(scoped) > 0:
+        all_hashed = True
+        for rid in expected_tuple:
+            out_rec = expected_outcomes[rid]
+            assert out_rec is not None
+            st = str(out_rec.get("status") or "")
+            if st in ("OK", "INCOMPLETE", "DISQUALIFIED"):
+                if not (
+                    _has_valid_sha256_artifact(out_rec, "trial_result.json")
+                    and _has_valid_sha256_artifact(out_rec, "recipe.yaml")
+                ):
+                    all_hashed = False
+                    break
+            elif st == "FAILED":
+                if not _has_valid_sha256_artifact(out_rec, "recipe.yaml"):
+                    all_hashed = False
+                    break
+            else:
+                all_hashed = False
+                break
+        artifacts_verified = all_hashed
+
+    # Determine valid baseline (00) & replica (05) strictly inside scoped records
+    base_rec = next(
+        (
+            e
+            for e in reversed(scoped)
+            if str(e.get("recipe_id") or "") == baseline_recipe_id
+            and str(e.get("status") or "") == "OK"
+            and not bool(e.get("disqualified", False))
+        ),
+        None,
+    )
+    rep_rec = next(
+        (
+            e
+            for e in reversed(scoped)
+            if (
+                str(e.get("recipe_id") or "") == baseline_replica_recipe_id
+                or str(e.get("replica_of") or "") == baseline_recipe_id
+            )
+            and str(e.get("status") or "") == "OK"
+            and not bool(e.get("disqualified", False))
+        ),
+        None,
+    )
+
+    eff_base_score = (
+        float(base_rec["score"])
+        if (base_rec is not None and isinstance(base_rec.get("score"), (int, float)))
+        else (baseline_score if baseline_verified else None)
+    )
+    eff_rep_score = (
+        float(rep_rec["score"])
+        if (rep_rec is not None and isinstance(rep_rec.get("score"), (int, float)))
+        else replica_score
+    )
+    baseline_ok = (base_rec is not None) or (baseline_verified and eff_base_score is not None and len(scoped) > 0)
+    replica_ok = (rep_rec is not None) and (eff_rep_score is not None)
+
+    noise_floor: float | None = (
+        round(abs(eff_base_score - eff_rep_score), 6)
+        if (baseline_ok and replica_ok and eff_base_score is not None and eff_rep_score is not None)
         else None
     )
-    candidate_verdicts: list[dict[str, Any]] = []
-    winner_recipe_id: str | None = baseline_recipe_id if baseline_verified else None
-    winner_score: float | None = baseline_score if baseline_verified else None
 
-    for e in entries:
+    candidate_verdicts: list[dict[str, Any]] = []
+    winner: str | None = None
+    winner_score: float | None = None
+    winner_reason: str
+
+    if not baseline_ok:
+        winner_reason = f"missing_or_invalid_baseline:{baseline_recipe_id}"
+    elif not replica_ok:
+        winner_reason = f"missing_or_invalid_baseline_replica:{baseline_replica_recipe_id}"
+    else:
+        winner = baseline_recipe_id
+        winner_score = eff_base_score
+        winner_reason = "no_candidate_exceeded_baseline_plus_noise_floor"
+
+    for e in scoped:
         rid = str(e.get("recipe_id") or "")
-        if not rid or rid == baseline_recipe_id or e.get("replica_of") == baseline_recipe_id:
+        if (
+            not rid
+            or rid == baseline_recipe_id
+            or rid == baseline_replica_recipe_id
+            or e.get("replica_of") == baseline_recipe_id
+        ):
             continue
         if e.get("status") != "OK":
             continue
         sc = e.get("score")
         disq = bool(e.get("disqualified", False))
-        if baseline_score is None or not isinstance(sc, (int, float)) or isinstance(sc, bool):
+        if eff_base_score is None or not isinstance(sc, (int, float)) or isinstance(sc, bool):
             continue
         verdict = evaluate_round_keep_decision(
             candidate_score=float(sc),
-            baseline_score=baseline_score,
-            replica_score=replica_score,
+            baseline_score=eff_base_score,
+            replica_score=eff_rep_score if replica_ok else None,
             disqualified=disq,
+            baseline_disqualified=not baseline_ok,
+            replica_disqualified=not replica_ok,
         )
         candidate_verdicts.append(
             {
@@ -495,31 +797,111 @@ def _build_round_summary(
                 **verdict,
             }
         )
-        if verdict["keep"] and (winner_score is None or float(sc) > winner_score):
-            winner_score = float(sc)
-            winner_recipe_id = rid
+        if baseline_ok and replica_ok and verdict["keep"]:
+            if winner_score is None or float(sc) > winner_score:
+                winner_score = float(sc)
+                winner = rid
+                winner_reason = (
+                    f"candidate_exceeded_baseline_plus_noise_floor(delta={verdict['delta']:+.6f},"
+                    f"noise_floor={verdict['noise_floor']:.6f})"
+                )
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
+        "round_id": round_id,
         "session_attempt_id": session_attempt_id,
+        "expected_recipe_ids": list(expected_tuple),
+        "present_expected_recipe_ids": present_expected,
+        "missing_expected_recipe_ids": missing_expected,
+        "all_expected_present": all_expected_present,
+        "expected_recipe_outcomes": expected_outcomes,
+        "artifacts_verified": artifacts_verified,
         "baseline_recipe_id": baseline_recipe_id,
-        "baseline_verified": baseline_verified,
-        "baseline_attempt_id": baseline_attempt_id,
-        "baseline_score": baseline_score,
-        "replica_attempt_id": replica_attempt_id,
-        "replica_score": replica_score,
+        "baseline_replica_recipe_id": baseline_replica_recipe_id,
+        "baseline_verified": baseline_ok,
+        "baseline_ok": baseline_ok,
+        "replica_ok": replica_ok,
+        "baseline_attempt_id": (base_rec.get("attempt_id") if base_rec else baseline_attempt_id),
+        "baseline_score": eff_base_score,
+        "replica_attempt_id": (rep_rec.get("attempt_id") if rep_rec else replica_attempt_id),
+        "replica_score": eff_rep_score if replica_ok else None,
         "noise_floor": noise_floor,
         "candidate_verdicts": candidate_verdicts,
-        "round_winner_recipe_id": winner_recipe_id,
+        "winner": winner,
+        "winner_reason": winner_reason,
+        "round_winner_recipe_id": winner,
         "round_winner_score": winner_score,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
 
-def _verify_pinned_snapshot_if_present(snapshot_dir: Path, repo_dir: Path) -> None:
-    from ar.build_code_manifest import verify_pinned_snapshot_tokenizer
+def _verify_pinned_snapshot_if_present(snapshot_dir: Path, repo_dir: Path) -> dict[str, Any]:
+    """Run full pinned HF snapshot verification in a FRESH Python subprocess."""
+    snap_cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--repo-dir",
+        str(repo_dir),
+        "--verify-snapshot-only",
+        str(snapshot_dir),
+    ]
+    proc = subprocess.run(
+        snap_cmd,
+        cwd=str(repo_dir),
+        env=_build_repo_python_env(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=600.0,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "unknown snapshot verification failure").strip()
+        tail = detail.splitlines()[-1] if detail else "unknown"
+        raise RuntimeError(
+            f"Fresh-subprocess pinned HF snapshot verification FAILED (rc={proc.returncode}): {tail}"
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Invalid JSON from fresh-subprocess snapshot verification: {proc.stdout[:200]}"
+        ) from exc
 
-    verify_pinned_snapshot_tokenizer(snapshot_dir)
+
+def _run_preflight_in_fresh_subprocess(
+    repo_dir: Path,
+    *,
+    timeout_sec: float = 300.0,
+) -> dict[str, Any]:
+    """Run ``stage_c_driver.py --run-preflight-only --require-4bit`` in a FRESH Python subprocess
+    so a stale pre-pip ``torch`` module in the parent process is NEVER seen by CUDA preflight!
+    """
+    stage_c_driver_path = repo_dir / "train" / "stage_c_driver.py"
+    preflight_cmd = [
+        sys.executable,
+        str(stage_c_driver_path),
+        "--run-preflight-only",
+        "--require-4bit",
+    ]
+    proc = subprocess.run(
+        preflight_cmd,
+        cwd=str(repo_dir),
+        env=_build_repo_python_env(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "unknown preflight failure").strip()
+        tail = detail.splitlines()[-1] if detail else "unknown"
+        raise RuntimeError(
+            f"Fresh-subprocess CUDA preflight FAILED (rc={proc.returncode}): {tail}"
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Invalid JSON from fresh-subprocess CUDA preflight: {proc.stdout[:200]}"
+        ) from exc
 
 
 def _bootstrap_colab_env(
@@ -538,8 +920,10 @@ def _bootstrap_colab_env(
     verify_snapshot_tokenizer: bool = True,
 ) -> tuple[Path, Path, str, str]:
     """Colab-only setup: activate SA, extract repo, verify code manifest, install pinned stack,
-    run fail-closed CUDA preflight with real signature ``require_4bit_override=True``,
-    download & SHA-256 verify Stage B data, and pre-cache the PINNED HF snapshot locally.
+    run fail-closed CUDA preflight in a FRESH subprocess (``--run-preflight-only --require-4bit``),
+    download & SHA-256 verify Stage B data, cache the PINNED HF snapshot locally, and verify
+    in a FRESH subprocess that BOTH ``AutoProcessor`` (incl. ``preprocessor_config.json``) AND
+    ``AutoModelForMultimodalLM`` load cleanly from the exact same local snapshot BEFORE Trial 1.
     Returns ``(train_local, val_local, gpu_name, local_snapshot_dir)``.
     """
     if sa_key.is_file():
@@ -602,14 +986,17 @@ def _bootstrap_colab_env(
     if rc != 0:
         raise RuntimeError(f"Pinned pip install failed (rc={rc})")
 
-    # Fail-closed CUDA + BF16 + SDPA + NF4 bitsandbytes preflight using EXACT signature!
-    preflight = stage_c_driver.run_cuda_preflight(require_4bit_override=True)
+    # Fail-closed CUDA + BF16 + SDPA + NF4 bitsandbytes preflight in a FRESH Python subprocess!
+    preflight = _run_preflight_in_fresh_subprocess(repo_dir)
     gpu_name = str(preflight.get("gpu_name") or "")
     if require_l4 and "L4" not in gpu_name.upper():
         raise RuntimeError(
             f"Autoresearch mode strictly requires L4 GPU, but preflight detected {gpu_name!r}"
         )
-    _log(f"CUDA preflight PASSED: gpu={gpu_name} vram_gib={preflight.get('vram_gib')}", log_fh)
+    _log(
+        f"Fresh-subprocess CUDA preflight PASSED: gpu={gpu_name} vram_gib={preflight.get('vram_gib')}",
+        log_fh,
+    )
 
     # Download Stage B train/val ONCE and verify SHA-256
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -624,7 +1011,9 @@ def _bootstrap_colab_env(
     stage_c_driver.verify_stage_b_dataset_hashes(stage_b_manifest, train_local, val_local)
     _log("Stage B SHA-256 verification PASSED.", log_fh)
 
-    # Pre-cache PINNED base model snapshot once on local SSD and verify tokenizer SHA-256
+    # Pre-cache PINNED base model snapshot once on local SSD and verify COMPLETE local load
+    # (tokenizer SHA-256 + preprocessor_config.json + AutoProcessor + AutoModelForMultimodalLM)
+    # in a FRESH Python subprocess BEFORE Trial 1!
     _log(f"Pre-caching pinned HF snapshot {base_model}@{hf_revision}...", log_fh)
     from huggingface_hub import snapshot_download
 
@@ -636,8 +1025,13 @@ def _bootstrap_colab_env(
         )
     )
     if verify_snapshot_tokenizer:
-        _verify_pinned_snapshot_if_present(Path(local_snapshot_dir), repo_dir)
-        _log("Pinned HF snapshot tokenizer/template SHA-256 PASSED.", log_fh)
+        snap_info = _verify_pinned_snapshot_if_present(Path(local_snapshot_dir), repo_dir)
+        _log(
+            f"Pinned HF snapshot full load verification PASSED: "
+            f"processor_loaded={snap_info.get('processor_loaded')} "
+            f"model_loaded={snap_info.get('model_loaded')}",
+            log_fh,
+        )
     _log(f"Pinned base model cached locally: {local_snapshot_dir}", log_fh)
     return train_local, val_local, gpu_name, local_snapshot_dir
 
@@ -661,7 +1055,7 @@ def _run_trial_subprocess_with_deadline(
             start_new_session=True,
         )
         try:
-            rc = proc.wait(timeout=max(1.0, float(timeout_sec)))
+            rc = proc.wait(timeout=max(0.5, float(timeout_sec)))
             return int(rc), False
         except subprocess.TimeoutExpired:
             try:
@@ -679,7 +1073,9 @@ def _run_trial_subprocess_with_deadline(
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     pass
-            tfh.write(f"\n[AR_DRIVER] Killed trial subprocess after whole-trial timeout ({timeout_sec:.1f}s)\n")
+            tfh.write(
+                f"\n[AR_DRIVER] Killed trial subprocess after whole-trial deadline ({timeout_sec:.1f}s)\n"
+            )
             tfh.flush()
             return -9, True
 
@@ -695,6 +1091,10 @@ def run_queue_loop(
     status_gcs_uris: Sequence[str],
     stop_file: Path,
     base_model: str,
+    round_id: str = DEFAULT_ROUND_ID,
+    expected_recipe_ids: Sequence[str] | str = DEFAULT_EXPECTED_RECIPE_IDS,
+    baseline_recipe_id: str = DEFAULT_BASELINE_RECIPE_ID,
+    baseline_replica_recipe_id: str = DEFAULT_BASELINE_REPLICA_RECIPE_ID,
     fixed_steps: int = DEFAULT_FIXED_STEPS,
     trial_deadline_sec: float = DEFAULT_TRIAL_DEADLINE_SEC,
     idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -703,7 +1103,7 @@ def run_queue_loop(
     graceful_stop_cu: float = DEFAULT_GRACEFUL_STOP_CU,
     est_trial_cu: float = DEFAULT_EST_TRIAL_CU,
     stop_reserve_cu: float = DEFAULT_STOP_RESERVE_CU,
-    baseline_recipe_id: str = DEFAULT_BASELINE_RECIPE_ID,
+    alloc_epoch_sec: float = 0.0,
     private_gcs_prefix: str = "",
     hf_revision: str = PINNED_HF_MODEL_REVISION,
     gpu_name: str = "L4",
@@ -713,7 +1113,7 @@ def run_queue_loop(
     skip_code_manifest: bool = False,
     log_fh: Any | None = None,
 ) -> dict[str, Any]:
-    """Run the persistent queue polling loop until stop-file, budget ceiling, or idle timeout."""
+    """Run the persistent queue polling loop until completion, stop-file, budget ceiling, or idle timeout."""
     if str(repo_dir) not in sys.path:
         sys.path.insert(0, str(repo_dir))
     src_dir = repo_dir / "src"
@@ -735,12 +1135,12 @@ def run_queue_loop(
     )
     private_attempts_gcs = f"{private_gcs}/attempts"
 
-    session_attempt_id = f"ar_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{os.getpid()}"
+    expected_tuple = parse_expected_recipe_ids(expected_recipe_ids)
+    session_attempt_id = f"ar_{round_id}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{os.getpid()}"
     work_dir.mkdir(parents=True, exist_ok=True)
     local_ledger = work_dir / "ledger.jsonl"
     local_status = work_dir / "driver_status.json"
 
-    # Pre-verify code manifest (unless testing-only skip) and splits manifest (always fail-closed!)
     if not skip_code_manifest:
         from ar.build_code_manifest import verify_code_manifest
 
@@ -751,29 +1151,38 @@ def run_queue_loop(
     )
     _log(
         f"Verified splits manifest: train_subset={split_check['counts']['train_subset']} "
-        f"dev_subset={split_check['counts']['dev_subset']} session_attempt_id={session_attempt_id}",
+        f"dev_subset={split_check['counts']['dev_subset']} round_id={round_id} "
+        f"session_attempt_id={session_attempt_id}",
         log_fh,
     )
 
-    # Load existing ledger + generation precondition (raises GCSRPCError on RPC error!)
     ledger_generation = get_gcs_object_generation(ledger_gcs)
     entries = load_existing_ledger(ledger_gcs, local_ledger)
-    state = _extract_round_state_from_ledger(entries, baseline_recipe_id=baseline_recipe_id)
+    state = _extract_round_state_from_ledger(
+        entries,
+        round_id=round_id,
+        baseline_recipe_id=baseline_recipe_id,
+        baseline_replica_recipe_id=baseline_replica_recipe_id,
+    )
 
     completed_queue_files: set[str] = state["completed_queue_files"]
     completed_recipe_ids: set[str] = state["completed_recipe_ids"]
     completed_id_to_hash: dict[str, str] = state["completed_id_to_hash"]
     completed_hash_to_ids: dict[str, list[str]] = state["completed_hash_to_ids"]
-    baseline_verified: bool = state["baseline_verified"]
-    baseline_score: float | None = state["baseline_score"]
-    baseline_attempt_id: str | None = state["baseline_attempt_id"]
-    replica_score: float | None = state["replica_score"]
-    replica_attempt_id: str | None = state["replica_attempt_id"]
     best_score: float | None = state["best_score"]
     best_recipe_id: str | None = state["best_recipe_id"]
 
+    # Current-session authoritative tracking (starts False/None — NEVER inherited from stale rounds!)
+    session_entries: list[dict[str, Any]] = []
+    baseline_verified = False
+    baseline_score: float | None = None
+    baseline_attempt_id: str | None = None
+    replica_score: float | None = None
+    replica_attempt_id: str | None = None
+    artifacts_verified = False
+
     cu_rate = estimate_cu_rate_for_gpu(gpu_name)
-    t_session_start = time.monotonic()
+    alloc_start_epoch = float(alloc_epoch_sec) if float(alloc_epoch_sec) > 0.0 else time.time()
 
     trials_completed = 0
     trials_incomplete = 0
@@ -788,18 +1197,22 @@ def run_queue_loop(
     stop_reason = "completed"
     final_status = "DONE"
     final_rc = 0
-    artifacts_verified = True
 
     publish_driver_status(
         {
             "status": "RUNNING",
             "exit_code": 0,
+            "round_id": round_id,
             "session_attempt_id": session_attempt_id,
             "gpu": gpu_name,
+            "cu_rate_per_hr": cu_rate,
+            "alloc_epoch_sec": alloc_start_epoch,
             "fixed_steps": fixed_steps,
             "trial_deadline_sec": trial_deadline_sec,
+            "expected_recipe_ids": list(expected_tuple),
             "baseline_recipe_id": baseline_recipe_id,
             "baseline_verified": baseline_verified,
+            "artifacts_verified": artifacts_verified,
             "trials_completed": trials_completed,
             "best_recipe_id": best_recipe_id,
             "best_score": best_score,
@@ -810,8 +1223,8 @@ def run_queue_loop(
     )
 
     while True:
-        elapsed_sec = time.monotonic() - t_session_start
-        est_cu_spent = (elapsed_sec / 3600.0) * cu_rate
+        elapsed_since_alloc_sec = max(0.0, time.time() - alloc_start_epoch)
+        est_cu_spent = (elapsed_since_alloc_sec / 3600.0) * cu_rate
 
         # 1. External stop file check
         if stop_file.exists():
@@ -819,14 +1232,14 @@ def run_queue_loop(
             _log(f"Stop file detected at {stop_file}; exiting cleanly.", log_fh)
             break
 
-        # 2. Pre-poll budget check (must have enough room for at least stop_reserve_cu)
+        # 2. Pre-poll budget check (accounting from allocation timestamp at 3.0 CU/hr!)
         effective_ceiling = (
             min(budget_limit_cu, graceful_stop_cu) if graceful_stop_cu > 0 else budget_limit_cu
         )
         if est_cu_spent + stop_reserve_cu > effective_ceiling + 1e-9:
             stop_reason = "cu_budget_limit"
             _log(
-                f"Estimated session CU ({est_cu_spent:.2f}) + stop_reserve ({stop_reserve_cu:.2f}) "
+                f"Estimated CU since allocation ({est_cu_spent:.2f}) + stop_reserve ({stop_reserve_cu:.2f}) "
                 f"exceeded ceiling ({effective_ceiling:.2f}); exiting cleanly.",
                 log_fh,
             )
@@ -841,7 +1254,6 @@ def run_queue_loop(
             _log(f"Reached max_trials={max_trials}; exiting cleanly.", log_fh)
             break
 
-        # Raises GCSRPCError on network/5xx/timeout (NEVER treated as empty queue!)
         queued_uris = list_gcs_queue_yaml_uris(queue_gcs)
         pending_uris = [
             u for u in queued_uris if u.rsplit("/", 1)[-1] not in completed_queue_files
@@ -852,7 +1264,7 @@ def run_queue_loop(
             if empty_since is None:
                 empty_since = now
                 _log(
-                    f"Queue empty ({len(completed_queue_files)} processed); "
+                    f"Queue empty ({len(completed_queue_files)} processed in {round_id}); "
                     f"will wait up to {idle_timeout_sec:.0f}s for new recipes.",
                     log_fh,
                 )
@@ -868,7 +1280,7 @@ def run_queue_loop(
             time.sleep(sleep_for)
             continue
 
-        # 4. Pre-trial budget gate BEFORE starting EACH queued trial!
+        # 4. Pre-trial budget gate BEFORE starting EACH queued trial (from allocation epoch at 3.0 CU/hr!)
         next_trial_est_cu = max(float(est_trial_cu), float(max_observed_trial_cu))
         budget_ok, eff_ceil, proj_cu = check_pre_trial_budget(
             est_cu_spent=est_cu_spent,
@@ -881,7 +1293,7 @@ def run_queue_loop(
             stop_reason = "insufficient_budget_for_next_trial"
             _log(
                 f"Pre-trial budget gate STOPPED cleanly before next trial: "
-                f"spent={est_cu_spent:.2f} + est_trial={next_trial_est_cu:.2f} + "
+                f"spent_since_alloc={est_cu_spent:.2f} + est_trial={next_trial_est_cu:.2f} + "
                 f"stop_reserve={stop_reserve_cu:.2f} = {proj_cu:.2f} CU > ceiling={eff_ceil:.2f} CU.",
                 log_fh,
             )
@@ -898,7 +1310,7 @@ def run_queue_loop(
         try:
             _gcloud_cp(next_uri, str(local_recipe))
             download_fail_counts.pop(queue_file, None)
-            empty_since = None  # Only reset idle timer after a REAL download succeeds!
+            empty_since = None
         except GCSRPCError as exc:
             fails = download_fail_counts.get(queue_file, 0) + 1
             download_fail_counts[queue_file] = fails
@@ -931,6 +1343,7 @@ def run_queue_loop(
             rej_json = rej_dir / "trial_result.json"
             rej_payload = {
                 "schema_version": 2,
+                "round_id": round_id,
                 "attempt_id": attempt_id,
                 "session_attempt_id": session_attempt_id,
                 "status": "INVALID_RECIPE",
@@ -949,6 +1362,7 @@ def run_queue_loop(
             }
             inv_entry = {
                 "trial_index": len(entries) + 1,
+                "round_id": round_id,
                 "attempt_id": attempt_id,
                 "session_attempt_id": session_attempt_id,
                 "queue_file": queue_file,
@@ -969,6 +1383,7 @@ def run_queue_loop(
                 inv_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
             )
             entries.append(inv_entry)
+            session_entries.append(inv_entry)
             continue
 
         attempt_id = f"{recipe.recipe_id}__{attempt_ts}_a{attempt_seq:03d}"
@@ -976,12 +1391,12 @@ def run_queue_loop(
         # Reject duplicate recipe_id OR duplicate recipe_hash without valid explicit replica_of
         dup_err: str | None = None
         if recipe.recipe_id in completed_recipe_ids:
-            dup_err = f"duplicate_recipe_id: {recipe.recipe_id!r} already completed in ledger"
+            dup_err = f"duplicate_recipe_id: {recipe.recipe_id!r} already completed in round {round_id}"
         elif recipe.replica_of is not None:
             ref_hash = completed_id_to_hash.get(recipe.replica_of)
             if ref_hash is None:
                 dup_err = (
-                    f"invalid_replica_of: target {recipe.replica_of!r} has not completed in ledger yet"
+                    f"invalid_replica_of: target {recipe.replica_of!r} has not completed in round {round_id} yet"
                 )
             elif ref_hash != recipe.recipe_hash:
                 dup_err = (
@@ -1000,6 +1415,7 @@ def run_queue_loop(
             _log(f"REJECTED {queue_file} (attempt={attempt_id}): {dup_err}", log_fh)
             dup_entry = {
                 "trial_index": len(entries) + 1,
+                "round_id": round_id,
                 "attempt_id": attempt_id,
                 "session_attempt_id": session_attempt_id,
                 "queue_file": queue_file,
@@ -1019,6 +1435,7 @@ def run_queue_loop(
                 dup_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
             )
             entries.append(dup_entry)
+            session_entries.append(dup_entry)
             continue
 
         trial_out_dir = work_dir / "results" / attempt_id
@@ -1028,6 +1445,10 @@ def run_queue_loop(
                 shutil.rmtree(d)
             d.mkdir(parents=True, exist_ok=True)
         trial_log_path = trial_private_dir / "trial.log"
+
+        # Reserve upload window inside trial_deadline_sec so status is finalized BEFORE upload!
+        upload_reserve_sec = min(60.0, max(0.2, float(trial_deadline_sec) * 0.1))
+        compute_deadline_sec = max(0.1, float(trial_deadline_sec) - upload_reserve_sec)
 
         cmd = [
             sys.executable,
@@ -1054,25 +1475,20 @@ def run_queue_loop(
             "--fixed-steps",
             str(fixed_steps),
             "--trial-deadline-sec",
-            str(trial_deadline_sec),
+            str(compute_deadline_sec),
         ]
         if skip_code_manifest:
             cmd.append("--skip-code-manifest")
         if dry_run:
             cmd.extend(["--dry-run", "--dry-run-pred-mode", dry_run_pred_mode])
 
-        env = os.environ.copy()
-        py_parts = [str(repo_dir)]
-        if (repo_dir / "src").is_dir():
-            py_parts.append(str(repo_dir / "src"))
-        if env.get("PYTHONPATH"):
-            py_parts.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = os.pathsep.join(py_parts)
+        env = _build_repo_python_env(repo_dir)
 
         _log(
-            f"Starting isolated trial attempt_id={attempt_id} recipe_id={recipe.recipe_id} "
-            f"hash={recipe.recipe_hash[:12]} fixed_steps={fixed_steps} "
-            f"deadline={trial_deadline_sec:.0f}s dry_run={dry_run}",
+            f"Starting isolated trial round={round_id} attempt_id={attempt_id} "
+            f"recipe_id={recipe.recipe_id} hash={recipe.recipe_hash[:12]} "
+            f"fixed_steps={fixed_steps} deadline={trial_deadline_sec:.0f}s "
+            f"(compute={compute_deadline_sec:.1f}s) dry_run={dry_run}",
             log_fh,
         )
         t_trial_0 = time.monotonic()
@@ -1081,8 +1497,9 @@ def run_queue_loop(
             cwd=repo_dir,
             env=env,
             trial_log_path=trial_log_path,
-            timeout_sec=trial_deadline_sec + 30.0,
+            timeout_sec=trial_deadline_sec,
         )
+        elapsed_after_subproc = time.monotonic() - t_trial_0
         result_json_path = trial_out_dir / "trial_result.json"
         dev_preds_path = trial_private_dir / "dev_predictions.json"
 
@@ -1095,47 +1512,82 @@ def run_queue_loop(
             tr_info = res["training"]
             metrics = res.get("metrics")
 
-            # Upload immutable artifacts with SHA-256 verification BEFORE appending to ledger!
-            # Shared prefix: ONLY sanitized trial_result.json + recipe.yaml (NO raw dev text/args!)
-            # Private prefix: raw dev_predictions.json + trial.log!
+            # Item 4: Finalize authoritative trial status BEFORE computing SHA-256 and BEFORE
+            # uploading trial_result.json so trial_result.json and ledger.jsonl NEVER contradict!
+            trial_status = str(res.get("status") or "INCOMPLETE")
+            incomplete_reason = res.get("incomplete_reason")
+            if trial_status == "OK" and (
+                metrics is None
+                or not tr_info.get("scheduler_horizon_matched")
+                or elapsed_after_subproc > (trial_deadline_sec - min(5.0, upload_reserve_sec * 0.5))
+            ):
+                trial_status = "INCOMPLETE"
+                if incomplete_reason is None:
+                    if not tr_info.get("scheduler_horizon_matched"):
+                        incomplete_reason = "scheduler_horizon_not_matched"
+                    elif metrics is None:
+                        incomplete_reason = "missing_metrics"
+                    else:
+                        incomplete_reason = (
+                            f"whole_trial_deadline_exceeded_before_upload("
+                            f"{elapsed_after_subproc:.1f}s>{trial_deadline_sec:.1f}s)"
+                        )
+
+            res["round_id"] = round_id
+            res["attempt_id"] = attempt_id
+            res["session_attempt_id"] = session_attempt_id
+            res["status"] = trial_status
+            res["incomplete_reason"] = incomplete_reason
+            if trial_status != "OK":
+                res["metrics"] = None
+            result_json_path.write_text(
+                json.dumps(res, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            # Upload immutable artifacts with finalized status and verified SHA-256 BEFORE ledger!
+            upload_timeout = (
+                max(5.0, min(DEFAULT_GCLOUD_CP_TIMEOUT_SEC, trial_deadline_sec - elapsed_after_subproc))
+                if trial_status == "OK"
+                else DEFAULT_GCLOUD_CP_TIMEOUT_SEC
+            )
             artifact_hashes: dict[str, dict[str, Any]] = {
                 "trial_result.json": _upload_immutable_artifact(
-                    result_json_path, f"{shared_dest}/trial_result.json"
+                    result_json_path,
+                    f"{shared_dest}/trial_result.json",
+                    timeout=upload_timeout,
                 ),
                 "recipe.yaml": _upload_immutable_artifact(
-                    local_recipe, f"{shared_dest}/recipe.yaml"
+                    local_recipe,
+                    f"{shared_dest}/recipe.yaml",
+                    timeout=upload_timeout,
                 ),
             }
             private_artifact_hashes: dict[str, dict[str, Any]] = {}
             if dev_preds_path.is_file():
                 private_artifact_hashes["dev_predictions.json"] = _upload_immutable_artifact(
-                    dev_preds_path, f"{private_dest}/dev_predictions.json"
+                    dev_preds_path,
+                    f"{private_dest}/dev_predictions.json",
+                    timeout=upload_timeout,
                 )
             if trial_log_path.is_file():
                 private_artifact_hashes["trial.log"] = _upload_immutable_artifact(
-                    trial_log_path, f"{private_dest}/trial.log"
+                    trial_log_path,
+                    f"{private_dest}/trial.log",
+                    timeout=upload_timeout,
                 )
 
-            # Whole-trial deadline covers train + eval + dev gen + upload!
             trial_wall = time.monotonic() - t_trial_0
             trial_est_cu = (trial_wall / 3600.0) * cu_rate
             if trial_est_cu > max_observed_trial_cu:
                 max_observed_trial_cu = trial_est_cu
 
-            exceeded_whole_deadline = trial_wall > trial_deadline_sec
-            trial_status = str(res.get("status") or "INCOMPLETE")
-            incomplete_reason = res.get("incomplete_reason")
-            if exceeded_whole_deadline and trial_status == "OK":
-                trial_status = "INCOMPLETE"
-                incomplete_reason = (
-                    f"whole_trial_deadline_exceeded_incl_upload({trial_wall:.1f}s>{trial_deadline_sec:.1f}s)"
-                )
-
-            if trial_status != "OK" or metrics is None or not tr_info.get("scheduler_horizon_matched"):
+            if trial_status != "OK" or metrics is None:
                 consecutive_crashes = 0
                 trials_incomplete += 1
                 ledger_entry = {
                     "trial_index": len(entries) + 1,
+                    "round_id": round_id,
                     "attempt_id": attempt_id,
                     "session_attempt_id": session_attempt_id,
                     "queue_file": queue_file,
@@ -1170,6 +1622,7 @@ def run_queue_loop(
                     ledger_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
                 )
                 entries.append(ledger_entry)
+                session_entries.append(ledger_entry)
                 _log(
                     f"INCOMPLETE attempt_id={attempt_id} steps={tr_info.get('steps')}/{fixed_steps} "
                     f"wall={trial_wall:.1f}s reason={ledger_entry['reason']}",
@@ -1197,15 +1650,23 @@ def run_queue_loop(
                 if best_score is None or score_val > best_score:
                     best_score = score_val
                     best_recipe_id = recipe.recipe_id
-            elif recipe.replica_of == baseline_recipe_id:
+            elif recipe.recipe_id == baseline_replica_recipe_id or recipe.replica_of == baseline_recipe_id:
                 decision = "baseline_replica"
                 replica_score = score_val
                 replica_attempt_id = attempt_id
-                nf = abs(baseline_score - score_val) if baseline_score is not None else 0.0
-                reason = f"baseline_noise_replica(noise_floor={nf:.6f})"
+                nf = abs(baseline_score - score_val) if baseline_score is not None else None
+                reason = (
+                    f"baseline_noise_replica(noise_floor={nf:.6f})"
+                    if nf is not None
+                    else "baseline_noise_replica(missing_baseline)"
+                )
             elif baseline_score is None:
                 decision = "pending_baseline"
                 reason = "completed_before_verified_baseline"
+            elif replica_score is None:
+                # Never mark keep before replica 05 calibrates noise floor!
+                decision = "pending_replica_calibration"
+                reason = f"awaiting_baseline_replica:{baseline_replica_recipe_id}"
             else:
                 verdict = evaluate_round_keep_decision(
                     candidate_score=score_val,
@@ -1237,6 +1698,7 @@ def run_queue_loop(
 
             ledger_entry = {
                 "trial_index": len(entries) + 1,
+                "round_id": round_id,
                 "attempt_id": attempt_id,
                 "session_attempt_id": session_attempt_id,
                 "queue_file": queue_file,
@@ -1281,6 +1743,7 @@ def run_queue_loop(
                 ledger_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
             )
             entries.append(ledger_entry)
+            session_entries.append(ledger_entry)
             _log(
                 f"COMPLETED attempt_id={attempt_id} score={score_val:.6f} "
                 f"effective={effective_score:.6f} disq={disqualified} "
@@ -1304,10 +1767,32 @@ def run_queue_loop(
                 consecutive_crashes += 1
                 err_reason = f"trial_subprocess_failed_rc_{proc_rc}"
 
+            # Finalize trial_result.json BEFORE uploading so result & ledger always agree!
+            fail_result_payload = {
+                "schema_version": 2,
+                "round_id": round_id,
+                "attempt_id": attempt_id,
+                "session_attempt_id": session_attempt_id,
+                "recipe_id": recipe.recipe_id,
+                "recipe_hash": recipe.recipe_hash,
+                "replica_of": recipe.replica_of,
+                "status": status_label,
+                "incomplete_reason": err_reason if status_label == "INCOMPLETE" else None,
+                "error": err_reason,
+                "metrics": None,
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            result_json_path.write_text(
+                json.dumps(fail_result_payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
             artifact_hashes = {
+                "trial_result.json": _upload_immutable_artifact(
+                    result_json_path, f"{shared_dest}/trial_result.json"
+                ),
                 "recipe.yaml": _upload_immutable_artifact(
                     local_recipe, f"{shared_dest}/recipe.yaml"
-                )
+                ),
             }
             private_artifact_hashes = {}
             if trial_log_path.is_file():
@@ -1317,6 +1802,7 @@ def run_queue_loop(
 
             fail_entry = {
                 "trial_index": len(entries) + 1,
+                "round_id": round_id,
                 "attempt_id": attempt_id,
                 "session_attempt_id": session_attempt_id,
                 "queue_file": queue_file,
@@ -1333,6 +1819,7 @@ def run_queue_loop(
                 "est_cu": round(trial_est_cu, 4),
                 "best_score_so_far": best_score,
                 "best_recipe_id": best_recipe_id,
+                "result_gcs_uri": f"{shared_dest}/trial_result.json",
                 "artifact_hashes": artifact_hashes,
                 "private_artifact_hashes": private_artifact_hashes,
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1341,6 +1828,7 @@ def run_queue_loop(
                 fail_entry, local_ledger, ledger_gcs, expected_generation=ledger_generation
             )
             entries.append(fail_entry)
+            session_entries.append(fail_entry)
             _log(
                 f"{status_label} attempt_id={attempt_id} rc={proc_rc} "
                 f"(consecutive_crashes={consecutive_crashes}/{MAX_CONSECUTIVE_CRASHES})",
@@ -1352,7 +1840,7 @@ def run_queue_loop(
                 stop_reason = "max_consecutive_trial_crashes"
                 break
 
-    # Compute final round summary applying final noise_floor = |score(00) - score(05)|
+    # Build authoritative round_summary.json strictly for THIS round & THIS session!
     round_summary = _build_round_summary(
         session_attempt_id=session_attempt_id,
         baseline_recipe_id=baseline_recipe_id,
@@ -1362,46 +1850,75 @@ def run_queue_loop(
         replica_score=replica_score,
         replica_attempt_id=replica_attempt_id,
         entries=entries,
+        round_id=round_id,
+        expected_recipe_ids=expected_tuple,
+        baseline_replica_recipe_id=baseline_replica_recipe_id,
+        session_entries=session_entries,
     )
+    artifacts_verified = bool(round_summary["artifacts_verified"])
+    all_expected_present = bool(round_summary["all_expected_present"])
+    baseline_ok = bool(round_summary["baseline_ok"])
+    replica_ok = bool(round_summary["replica_ok"])
+
     round_summary_local = work_dir / "round_summary.json"
     round_summary_local.write_text(
         json.dumps(round_summary, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    _gcloud_cp(str(round_summary_local), f"{ar_gcs}/round_summary_{session_attempt_id}.json")
-    _gcloud_cp(str(round_summary_local), f"{ar_gcs}/latest_round_summary.json")
+    round_summary_gcs_uri = f"{ar_gcs}/round_summary_{round_id}_{session_attempt_id}.json"
+    _gcloud_cp(str(round_summary_local), round_summary_gcs_uri)
+    _gcloud_cp(str(round_summary_local), f"{ar_gcs}/latest_round_summary_{round_id}.json")
 
-    # P0.6: DONE ONLY when a valid non-disqualified baseline exists and all artifacts verified!
+    # Blocker 3: DONE ONLY when ALL expected recipes of current round have terminal records
+    # from THIS session, baseline_ok == True, AND artifacts_verified == True!
     round_valid_trials = sum(
-        1 for e in entries if e.get("status") == "OK" and not e.get("disqualified", False)
+        1 for e in session_entries if e.get("status") == "OK" and not e.get("disqualified", False)
     )
     if final_status == "DONE":
-        if not baseline_verified or round_valid_trials < 1 or not artifacts_verified:
+        if not all_expected_present:
             final_status = "FAILED"
             final_rc = 1
-            if not baseline_verified:
-                stop_reason = f"missing_valid_baseline:{baseline_recipe_id}"
-            elif round_valid_trials < 1:
-                stop_reason = "zero_valid_trials"
-            else:
-                stop_reason = "artifact_verification_failed"
+            stop_reason = (
+                f"incomplete_round_missing_recipes:"
+                f"{','.join(round_summary['missing_expected_recipe_ids'])}"
+            )
+        elif not baseline_ok:
+            final_status = "FAILED"
+            final_rc = 1
+            stop_reason = f"missing_valid_baseline:{baseline_recipe_id}"
+        elif not artifacts_verified:
+            final_status = "FAILED"
+            final_rc = 1
+            stop_reason = "artifact_verification_failed"
 
-    total_elapsed = time.monotonic() - t_session_start
+    total_elapsed_since_alloc = max(0.0, time.time() - alloc_start_epoch)
     summary = {
         "status": final_status,
         "exit_code": final_rc,
         "stop_reason": stop_reason,
+        "round_id": round_id,
         "session_attempt_id": session_attempt_id,
         "gpu": gpu_name,
+        "cu_rate_per_hr": cu_rate,
+        "alloc_epoch_sec": alloc_start_epoch,
         "fixed_steps": fixed_steps,
         "trial_deadline_sec": trial_deadline_sec,
+        "expected_recipe_ids": list(expected_tuple),
+        "present_expected_recipe_ids": round_summary["present_expected_recipe_ids"],
+        "missing_expected_recipe_ids": round_summary["missing_expected_recipe_ids"],
+        "all_expected_present": all_expected_present,
         "baseline_recipe_id": baseline_recipe_id,
-        "baseline_verified": baseline_verified,
-        "baseline_attempt_id": baseline_attempt_id,
-        "baseline_score": baseline_score,
-        "replica_attempt_id": replica_attempt_id,
-        "replica_score": replica_score,
+        "baseline_replica_recipe_id": baseline_replica_recipe_id,
+        "baseline_verified": baseline_ok,
+        "baseline_ok": baseline_ok,
+        "replica_ok": replica_ok,
+        "baseline_attempt_id": round_summary["baseline_attempt_id"],
+        "baseline_score": round_summary["baseline_score"],
+        "replica_attempt_id": round_summary["replica_attempt_id"],
+        "replica_score": round_summary["replica_score"],
         "noise_floor": round_summary["noise_floor"],
+        "winner": round_summary["winner"],
+        "winner_reason": round_summary["winner_reason"],
         "round_winner_recipe_id": round_summary["round_winner_recipe_id"],
         "round_winner_score": round_summary["round_winner_score"],
         "artifacts_verified": artifacts_verified,
@@ -1414,11 +1931,11 @@ def run_queue_loop(
         "round_valid_trials": round_valid_trials,
         "best_recipe_id": best_recipe_id,
         "best_score": best_score,
-        "session_duration_sec": round(total_elapsed, 2),
-        "est_cu_spent": round((total_elapsed / 3600.0) * cu_rate, 3),
+        "session_duration_sec": round(total_elapsed_since_alloc, 2),
+        "est_cu_spent": round((total_elapsed_since_alloc / 3600.0) * cu_rate, 3),
         "ledger_gcs_uri": ledger_gcs,
         "private_gcs_prefix": private_gcs,
-        "round_summary_gcs_uri": f"{ar_gcs}/round_summary_{session_attempt_id}.json",
+        "round_summary_gcs_uri": round_summary_gcs_uri,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     publish_driver_status(
@@ -1447,6 +1964,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--splits-manifest", type=Path, default=None)
     parser.add_argument("--base-model", default=PINNED_HF_MODEL_ID)
     parser.add_argument("--hf-revision", default=PINNED_HF_MODEL_REVISION)
+    parser.add_argument("--round-id", default=DEFAULT_ROUND_ID)
+    parser.add_argument(
+        "--expected-recipe-ids",
+        default=",".join(DEFAULT_EXPECTED_RECIPE_IDS),
+        help="Comma-separated recipe_ids required to have terminal records in this session for DONE.",
+    )
+    parser.add_argument("--baseline-recipe-id", default=DEFAULT_BASELINE_RECIPE_ID)
+    parser.add_argument("--baseline-replica-recipe-id", default=DEFAULT_BASELINE_REPLICA_RECIPE_ID)
     parser.add_argument("--fixed-steps", type=int, default=DEFAULT_FIXED_STEPS)
     parser.add_argument("--trial-deadline-sec", type=float, default=DEFAULT_TRIAL_DEADLINE_SEC)
     parser.add_argument("--idle-timeout-sec", type=float, default=DEFAULT_IDLE_TIMEOUT_SEC)
@@ -1455,17 +1980,44 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--graceful-stop-cu", type=float, default=DEFAULT_GRACEFUL_STOP_CU)
     parser.add_argument("--est-trial-cu", type=float, default=DEFAULT_EST_TRIAL_CU)
     parser.add_argument("--stop-reserve-cu", type=float, default=DEFAULT_STOP_RESERVE_CU)
-    parser.add_argument("--baseline-recipe-id", default=DEFAULT_BASELINE_RECIPE_ID)
+    parser.add_argument(
+        "--alloc-epoch-sec",
+        type=float,
+        default=0.0,
+        help="Unix epoch seconds when GPU allocation was requested (used for CU accounting incl. bootstrap).",
+    )
     parser.add_argument("--stop-file", type=Path, default=DEFAULT_STOP_FILE)
     parser.add_argument("--max-trials", type=int, default=0)
     parser.add_argument("--skip-code-manifest", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--dry-run-pred-mode", choices=("reference", "empty"), default="reference")
+    parser.add_argument(
+        "--verify-snapshot-only",
+        type=Path,
+        default=None,
+        help="Internal fresh-subprocess mode: verify full pinned HF snapshot (processor+model) and exit.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    driver_start_epoch = time.time()
     args = parse_args(argv)
+
+    if args.verify_snapshot_only is not None:
+        repo_dir = (
+            args.repo_dir
+            if args.repo_dir.is_dir()
+            else Path(__file__).resolve().parent.parent
+        )
+        if str(repo_dir) not in sys.path:
+            sys.path.insert(0, str(repo_dir))
+        if (repo_dir / "src").is_dir() and str(repo_dir / "src") not in sys.path:
+            sys.path.insert(0, str(repo_dir / "src"))
+        info = verify_full_pinned_snapshot_local(args.verify_snapshot_only, load_model_weights=True)
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+
     gcs_root = args.gcs_root.rstrip("/")
     private_gcs = (
         args.private_gcs_prefix.rstrip("/")
@@ -1476,6 +2028,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     status_uris = [canonical_status_uri]
     if args.status_gcs_uri and args.status_gcs_uri != canonical_status_uri:
         status_uris.append(args.status_gcs_uri)
+
+    eff_alloc_epoch = float(args.alloc_epoch_sec) if float(args.alloc_epoch_sec) > 0.0 else driver_start_epoch
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.work_dir / "driver.log"
@@ -1519,6 +2073,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 status_gcs_uris=status_uris,
                 stop_file=args.stop_file,
                 base_model=resolved_model,
+                round_id=args.round_id,
+                expected_recipe_ids=args.expected_recipe_ids,
+                baseline_recipe_id=args.baseline_recipe_id,
+                baseline_replica_recipe_id=args.baseline_replica_recipe_id,
                 fixed_steps=args.fixed_steps,
                 trial_deadline_sec=args.trial_deadline_sec,
                 idle_timeout_sec=args.idle_timeout_sec,
@@ -1527,7 +2085,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 graceful_stop_cu=args.graceful_stop_cu,
                 est_trial_cu=args.est_trial_cu,
                 stop_reserve_cu=args.stop_reserve_cu,
-                baseline_recipe_id=args.baseline_recipe_id,
+                alloc_epoch_sec=eff_alloc_epoch,
                 private_gcs_prefix=private_gcs,
                 hf_revision=args.hf_revision,
                 gpu_name=gpu_name,
@@ -1544,6 +2102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         err_payload = {
             "status": "FAILED",
             "exit_code": 1,
+            "round_id": args.round_id,
             "error": str(exc),
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }

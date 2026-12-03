@@ -66,7 +66,7 @@ from train import train_sft_qlora as sft
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_MODEL = PINNED_HF_MODEL_ID
 DEFAULT_FIXED_STEPS = 16  # Round 0 fixed optimizer-step horizon (~30 min on L4)
-DEFAULT_TRIAL_DEADLINE_SEC = 2700.0  # 45 min whole-trial deadline (train + eval + gen + score)
+DEFAULT_TRIAL_DEADLINE_SEC = 3000.0  # 50 min whole-trial deadline (train + eval + gen + score + upload)
 DEFAULT_BATCH_SIZE = 2
 DEFAULT_GRAD_ACCUM = 8  # batch_eff = 16 (matching v1-e2 L4 profile)
 DEFAULT_EVAL_BATCH_SIZE = 2
@@ -1160,7 +1160,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--trial-deadline-sec",
         type=float,
         default=DEFAULT_TRIAL_DEADLINE_SEC,
-        help=f"Whole-trial wall-clock deadline in seconds (default: {int(DEFAULT_TRIAL_DEADLINE_SEC)} = 45 min).",
+        help=f"Whole-trial wall-clock deadline in seconds (default: {int(DEFAULT_TRIAL_DEADLINE_SEC)} = 50 min).",
     )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--grad-accum", type=int, default=DEFAULT_GRAD_ACCUM)

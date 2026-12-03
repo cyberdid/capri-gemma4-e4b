@@ -1,6 +1,6 @@
 schema_version: 1
 recipe_id: "r0_00_baseline_v1_e2"
-description: "Round 0 baseline: exact SFT v1-e2 hyperparameters under fixed 16-step L4 horizon (~30 min train, 45 min trial deadline)."
+description: "Round 0 baseline: exact SFT v1-e2 hyperparameters under fixed 16-step L4 horizon (~30 min train, 50 min trial deadline)."
 hypothesis: "Reference anchor matching SFT v1-e2 (all-linear LM-only LoRA r=16/alpha=32, scale alpha/r=2.0, lr=1.5e-4, fixed 16-step cosine decay, uniform Stage B train subset, 256 samples seen)."
 lora:
   r: 16

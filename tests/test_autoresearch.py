@@ -646,6 +646,10 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
             str(LOCAL_STAGE_B_DIR / "train.jsonl"),
             "--val-jsonl",
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
+            "--round-id",
+            "round0",
+            "--expected-recipe-ids",
+            "r0_00_baseline_v1_e2,r0_01_lr_25e5,r0_05_baseline_replica",
             "--fixed-steps",
             "4",
             "--trial-deadline-sec",
@@ -675,7 +679,11 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     priv_gcs = fake_gcs / "bucket" / "capri-gemma4-e4b" / "autoresearch_private"
     status_obj = json.loads((ar_gcs / "driver_status.json").read_text(encoding="utf-8"))
     assert status_obj["status"] == "DONE"
+    assert status_obj["round_id"] == "round0"
     assert status_obj["baseline_verified"] is True
+    assert status_obj["replica_ok"] is True
+    assert status_obj["all_expected_present"] is True
+    assert status_obj["artifacts_verified"] is True
     assert status_obj["stop_reason"] == "idle_queue_timeout"
     assert status_obj["trials_completed"] == 3
     assert status_obj["trials_invalid"] == 3
@@ -688,11 +696,12 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     ]
     assert len(ledger_lines) == 6
     assert ledger_lines[0]["decision"] == "baseline"
+    assert ledger_lines[0]["round_id"] == "round0"
     assert ledger_lines[0]["score_formula_version"] == "v2"
     assert ledger_lines[0]["hf_model_revision"] == "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
     assert isinstance(ledger_lines[0]["code_manifest_sha256"], str) and len(ledger_lines[0]["code_manifest_sha256"]) == 64
     assert ledger_lines[1]["decision"] == "invalid_recipe"
-    assert ledger_lines[2]["decision"] in ("keep", "discard")
+    assert ledger_lines[2]["decision"] == "pending_replica_calibration"
     assert ledger_lines[3]["decision"] == "invalid_recipe"
     assert "duplicate_recipe_id" in ledger_lines[3]["reason"]
     assert ledger_lines[4]["decision"] == "invalid_recipe"
@@ -707,7 +716,8 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     assert (priv_gcs / "attempts" / base_attempt / "dev_predictions.json").is_file()
     assert (priv_gcs / "attempts" / base_attempt / "trial.log").is_file()
 
-    # Stop-file exit check: pre-create stop file -> exits cleanly because baseline already verified
+    # Stop-file exit check: pre-create stop file -> exits immediately without running trials;
+    # MUST NOT report DONE because 0 expected trials completed in this session!
     stop_f.write_text("stop\n", encoding="utf-8")
     proc2 = subprocess.run(
         [
@@ -724,6 +734,10 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
             str(LOCAL_STAGE_B_DIR / "train.jsonl"),
             "--val-jsonl",
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
+            "--round-id",
+            "round0",
+            "--expected-recipe-ids",
+            "r0_00_baseline_v1_e2,r0_05_baseline_replica",
             "--fixed-steps",
             "4",
             "--idle-timeout-sec",
@@ -738,11 +752,12 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
         text=True,
         timeout=30,
     )
-    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert proc2.returncode != 0
     status2 = json.loads((ar_gcs / "driver_status.json").read_text(encoding="utf-8"))
-    assert status2["stop_reason"] == "stop_file"
+    assert status2["status"] == "FAILED"
+    assert "incomplete_round_missing_recipes" in status2["stop_reason"]
 
-    # CU budget limit exit check: when budget_limit_cu < stop_reserve_cu -> exits cleanly
+    # CU budget limit exit check: when budget_limit_cu < stop_reserve_cu -> stops cleanly (non-DONE)
     stop_f.unlink()
     proc3 = subprocess.run(
         [
@@ -759,6 +774,10 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
             str(LOCAL_STAGE_B_DIR / "train.jsonl"),
             "--val-jsonl",
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
+            "--round-id",
+            "round0",
+            "--expected-recipe-ids",
+            "r0_00_baseline_v1_e2,r0_05_baseline_replica",
             "--fixed-steps",
             "4",
             "--idle-timeout-sec",
@@ -777,13 +796,20 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
         text=True,
         timeout=30,
     )
-    assert proc3.returncode == 0, proc3.stdout + proc3.stderr
+    assert proc3.returncode != 0
     status3 = json.loads((ar_gcs / "driver_status.json").read_text(encoding="utf-8"))
-    assert status3["stop_reason"] == "cu_budget_limit"
+    assert status3["status"] == "FAILED"
+    assert "exceeded ceiling" in proc3.stdout
 
 
+@pytest.mark.skipif(
+    not (LOCAL_STAGE_B_DIR / "train.jsonl").is_file(),
+    reason="Local Stage B data_B snapshot not present",
+)
 def test_run_autoresearch_launcher_uses_fail_closed_stage_c_wrapper(tmp_path: Path) -> None:
-    """`ar/run_autoresearch.sh` executes through `scripts/run_stage_C.sh` with provenance, CU & DONE checks."""
+    """`ar/run_autoresearch.sh` executes through `scripts/run_stage_C.sh` and verifies a REAL
+    `round_summary.json` produced by the REAL `colab_queue_driver.py --dry-run` (NO stub DONE!).
+    """
     fake_gcs = tmp_path / "fake_gcs"
     job_dir = tmp_path / "job"
     bin_dir = tmp_path / "bin"
@@ -794,8 +820,8 @@ def test_run_autoresearch_launcher_uses_fail_closed_stage_c_wrapper(tmp_path: Pa
     gcs_b.mkdir(parents=True)
     tr = gcs_b / "train.jsonl"
     va = gcs_b / "val.jsonl"
-    tr.write_text('{"id":"tr1"}\n', encoding="utf-8")
-    va.write_text('{"id":"va1"}\n', encoding="utf-8")
+    tr.write_bytes((LOCAL_STAGE_B_DIR / "train.jsonl").read_bytes())
+    va.write_bytes((LOCAL_STAGE_B_DIR / "val.jsonl").read_bytes())
     m_path = job_dir / "stage_B_manifest.json"
     m_path.write_text(
         json.dumps(
@@ -826,15 +852,20 @@ def test_run_autoresearch_launcher_uses_fail_closed_stage_c_wrapper(tmp_path: Pa
         ),
         encoding="utf-8",
     )
+    # Put real baseline + baseline_replica in fake GCS queue!
+    q_dir = fake_gcs / "bucket" / "capri-gemma4-e4b" / "autoresearch" / "queue"
+    q_dir.mkdir(parents=True)
+    (q_dir / "00_baseline_v1_e2.yaml").write_bytes((ROUND0_DIR / "00_baseline_v1_e2.yaml").read_bytes())
+    (q_dir / "05_baseline_replica.yaml").write_bytes((ROUND0_DIR / "05_baseline_replica.yaml").read_bytes())
 
     _make_fake_gcloud_bin(bin_dir, fake_gcs)
     captured_entry = tmp_path / "captured_ar_entry.py"
+    work_dir = tmp_path / "driver_work"
     colab_bin = bin_dir / "colab"
     colab_bin.write_text(
         f"""#!/usr/bin/env python3
-import json, re, sys
+import os, re, subprocess, sys
 from pathlib import Path
-ROOT = Path({str(fake_gcs)!r})
 CAP = Path({str(captured_entry)!r})
 args = sys.argv[1:]
 cmd = args[0] if args else ""
@@ -851,26 +882,31 @@ if cmd == "exec":
     f_idx = args.index("--file") + 1
     entry_txt = Path(args[f_idx]).read_text(encoding="utf-8")
     CAP.write_text(entry_txt, encoding="utf-8")
-    m = re.search(r'"--status-gcs-uri",\\s*\\x27([^\\x27]+)\\x27', entry_txt)
-    status_uri = m.group(1) if m else ""
-    done_payload = {{
-        "status": "DONE",
-        "exit_code": 0,
-        "baseline_recipe_id": "r0_00_baseline_v1_e2",
-        "baseline_verified": True,
-        "artifacts_verified": True,
-        "round_valid_trials": 1,
-    }}
-    for uri in (status_uri, "gs://bucket/capri-gemma4-e4b/autoresearch/driver_status.json"):
-        if uri.startswith("gs://"):
-            p = ROOT / uri[5:]
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(done_payload))
-    led_p = ROOT / "bucket" / "capri-gemma4-e4b" / "autoresearch" / "ledger.jsonl"
-    led_p.parent.mkdir(parents=True, exist_ok=True)
-    led_p.write_text(json.dumps({{"trial_index": 1, "status": "OK", "recipe_id": "r0_00_baseline_v1_e2"}}) + "\\n")
-    print("STAGE_C_STATUS=DONE STAGE_C_EXIT_CODE=0")
-    sys.exit(0)
+    m_st = re.search(r'"--status-gcs-uri",\\s*\\x27([^\\x27]+)\\x27', entry_txt)
+    status_uri = m_st.group(1) if m_st else ""
+    # Run the REAL colab_queue_driver --dry-run (NO stub DONE!)
+    real_cmd = [
+        {sys.executable!r},
+        "-m",
+        "ar.colab_queue_driver",
+        "--gcs-root", "gs://bucket/capri-gemma4-e4b",
+        "--status-gcs-uri", status_uri,
+        "--repo-dir", {str(PROJECT_ROOT)!r},
+        "--work-dir", {str(work_dir)!r},
+        "--train-jsonl", {str(tr)!r},
+        "--val-jsonl", {str(va)!r},
+        "--round-id", "round0",
+        "--expected-recipe-ids", "r0_00_baseline_v1_e2,r0_05_baseline_replica",
+        "--fixed-steps", "4",
+        "--trial-deadline-sec", "120",
+        "--idle-timeout-sec", "0.2",
+        "--poll-interval-sec", "0.1",
+        "--est-trial-cu", "0.1",
+        "--stop-reserve-cu", "0.1",
+        "--dry-run",
+    ]
+    r = subprocess.run(real_cmd, cwd={str(PROJECT_ROOT)!r})
+    sys.exit(r.returncode)
 sys.exit(0)
 """,
         encoding="utf-8",
@@ -888,16 +924,21 @@ sys.exit(0)
             "CAPRI_GCS_ROOT": "gs://bucket/capri-gemma4-e4b",
             "CAPRI_STAGE_B_MANIFEST": str(m_path),
             "CAPRI_CODE_BUNDLE_MANIFEST": str(bundle_p),
+            "CAPRI_AR_EXPECTED_RECIPE_IDS": "r0_00_baseline_v1_e2,r0_05_baseline_replica",
             "CAPRI_WATCHDOG_POLL_SEC": "1",
             "CAPRI_STOP_CONFIRM_WAIT_SEC": "0",
         },
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=90,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+    assert "[AR_DONE_VERIFIED]" in res.stdout
     entry = captured_entry.read_text(encoding="utf-8")
     assert "/content/colab_queue_driver.py" in entry
+    assert "--round-id" in entry
+    assert "--expected-recipe-ids" in entry
+    assert "--alloc-epoch-sec" in entry
     assert "--fixed-steps" in entry
     assert "--trial-deadline-sec" in entry
     assert "--graceful-stop-cu" in entry

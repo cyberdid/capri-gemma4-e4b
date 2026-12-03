@@ -56,8 +56,21 @@ def test_p0_1_bootstrap_uses_real_preflight_signature_and_pinned_hf_snapshot(
     monkeypatch.setattr(stage_c_driver, "should_install_torch", lambda **kw: False)
     monkeypatch.setattr(stage_c_driver, "verify_stage_b_dataset_hashes", lambda *a, **kw: {"verified": True})
 
-    # Stub subprocess.run only for pip/gcloud auth, and snapshot_download with signature capture
+    # 1. Verify stage_c_driver --run-preflight-only --require-4bit binds real signature require_4bit_override=True
+    rc_pf = stage_c_driver.main(["--run-preflight-only", "--require-4bit"])
+    assert rc_pf == 0
+    assert preflight_bound.get("require_4bit_override") is True
+
+    # 2. Stub subprocess.run for pip/gcloud auth and fresh-subprocess preflight, capturing exact invocation
+    seen_cmds: list[list[str]] = []
+
     def _fake_subproc_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        if any("stage_c_driver.py" in str(t) for t in cmd) and "--run-preflight-only" in cmd:
+            assert "--require-4bit" in cmd
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"passed": True, "gpu_name": "NVIDIA L4", "vram_gib": 22.03}), stderr=""
+            )
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(colab_queue_driver.subprocess, "run", _fake_subproc_run)
@@ -78,7 +91,9 @@ def test_p0_1_bootstrap_uses_real_preflight_signature_and_pinned_hf_snapshot(
     monkeypatch.setattr(
         colab_queue_driver,
         "_verify_pinned_snapshot_if_present",
-        lambda snap_dir, repo_dir: tok_verified.append(Path(snap_dir)),
+        lambda snap_dir, repo_dir: (
+            tok_verified.append(Path(snap_dir)) or {"verified": True, "processor_loaded": True, "model_loaded": True}
+        ),
     )
 
     repo_tar = tmp_path / "repo.tar.gz"
@@ -101,7 +116,10 @@ def test_p0_1_bootstrap_uses_real_preflight_signature_and_pinned_hf_snapshot(
         base_model="google/gemma-4-E4B-it",
         log_fh=io.StringIO(),
     )
-    assert preflight_bound.get("require_4bit_override") is True
+    assert any(
+        any("stage_c_driver.py" in str(t) for t in c) and "--run-preflight-only" in c and "--require-4bit" in c
+        for c in seen_cmds
+    )
     assert snap_calls and snap_calls[0].get("revision") == PINNED_HF_REV
     # Bootstrap must return the resolved local snapshot path for model+processor reuse
     assert len(out) >= 4 and str(out[3]) == str(local_snap)
