@@ -718,7 +718,7 @@ PY
   BUDGET_VERDICT="$(echo "${BUDGET_CHECK}" | awk '{print $3}')"
   REMAINING_GRACEFUL="$(echo "${BUDGET_CHECK}" | awk '{print $4}')"
   if [[ "${BUDGET_VERDICT}" != "OK" ]]; then
-    echo "ERROR: Insufficient CU budget for ${GPU_TYPE}: spent=${SPENT_SO_FAR}/${BUDGET_LIMIT_CU} CU, remaining=${REMAINING_BUDGET} CU < min_required=${MIN_REQUIRED_CU} CU (incl. reserve ${EXPORT_RESERVE} CU) — NOT allocating GPU!" >&2
+    echo "ERROR: Insufficient Stage C CU budget for ${GPU_TYPE}: spent=${SPENT_SO_FAR}/${BUDGET_LIMIT_CU} CU, remaining=${REMAINING_BUDGET} CU < min_required=${MIN_REQUIRED_CU} CU (incl. reserve ${EXPORT_RESERVE} CU) — NOT allocating GPU!" >&2
     FINAL_RC=1
     continue
   fi
