@@ -12,6 +12,7 @@ build/
 
 # Generated datasets, training outputs, checkpoints & model weights
 data/
+work/
 eval_runs/
 deploy/
 outputs/
