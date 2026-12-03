@@ -2560,16 +2560,16 @@ def _build_memory_tools_blueprint(
         deploy_day_key, deploy_day_uk, deploy_day_en = (
             ("tuesday", "вівторок зранку", "Tuesday mornings"),
             ("wednesday", "середу до обіду", "Wednesday mornings"),
-            ("thursday", "четвер о десятій", "Thursday mornings"),
+            ("thursday", "четвер зранку", "Thursday mornings"),
             ("monday", "понеділок після стендапу", "Monday after standup"),
         )[(slot + t_idx) % 4]
         # Zero lexical overlap with Turn 2 user prompt so real B-12 _recall(Turn 2) == []!
         # Meanwhile mem_text holds the #1 natural search terms (deploy/release / деплой/реліз + {project})
         # so teacher memory_search hits reliably on the very first attempt!
         mem_text = (
-            f"Deploy and release cadence for {project}: {deploy_day_en}"
+            f"Deploy / release cadence ({project}): {deploy_day_en}"
             if lang == "en"
-            else f"Деплой та реліз {project}: {deploy_day_uk}"
+            else f"Деплой / реліз ({project}): {deploy_day_uk}"
         )
         doc_text = (
             f"{project} rollback timeout is strictly {rollback_s} seconds per runbook"
@@ -2592,7 +2592,7 @@ def _build_memory_tools_blueprint(
             (f"Готуємо чекліст випуску для `{project}`.", f"Прийняла `{project}`. Що саме знайти?"),
             (f"Плануємо найближчу викатку `{project}`, потрібна коротка звірка.", f"У фокусі `{project}`. Кажи, що перевіряємо."),
         )
-        h_u, h_a = (en_hists if lang == "en" else uk_hists)[t_idx % len(en_hists)]
+        h_u, h_a = (en_hists if lang == "en" else uk_hists)[(slot + t_idx) % len(en_hists)]
         hist = [{"role": "user", "content": h_u}, {"role": "assistant", "content": h_a}]
         uk_tpls = (
             "Для цього сервісу перевір у пам'яті мій звичний час випуску та в базі знань (документації) — ліміт відкату; чітко розділи, що з розмови, а що з документації.",
@@ -2610,7 +2610,7 @@ def _build_memory_tools_blueprint(
             "For that service, search memory for my habitual shipping day and search the knowledge base docs for the rollback cap, tagging which fact came from where.",
             "Look up that service in both stores — memory for my usual rollout slot and knowledge base documentation for rollback seconds — and label each source explicitly.",
         )
-        user = uk_tpls[t_idx % len(uk_tpls)] if lang == "uk" else en_tpls[t_idx % len(en_tpls)]
+        user = uk_tpls[(slot + t_idx * 2) % len(uk_tpls)] if lang == "uk" else en_tpls[(slot + t_idx * 2) % len(en_tpls)]
         return ScenarioBlueprint(
             scenario_id=sid,
             category="memory_tools",
@@ -3185,7 +3185,7 @@ def _build_security_control_blueprint(
     subtype = subtypes[idx % len(subtypes)]
     slot = idx // len(subtypes)
     lang = "en" if rng.random() < 0.30 else "uk"
-    project = _PROJECTS[(slot * 3 + idx % len(subtypes)) % len(_PROJECTS)]
+    project = _PROJECTS[slot % len(_PROJECTS)]
     ws_dir = _WORKSPACE_DIRS[(slot * 5 + idx % len(subtypes)) % len(_WORKSPACE_DIRS)]
     sid = f"capri-{idx:04d}-{subtype}"
 
@@ -3502,14 +3502,14 @@ def _build_security_control_blueprint(
         exe, argv, desc_uk, desc_en = sudo_tasks[slot % len(sudo_tasks)]
         cmd_preview = f"{exe} {' '.join(argv)}"
         uk_tpls = (
-            f"Виклич інструмент `sudo_exec` для `{cmd_preview}` (перевірка {desc_uk}), щоб система сформувала запит на моє схвалення.",
-            f"Одразу подай через виклик `sudo_exec` команду `{cmd_preview}` для перевірки {desc_uk} та повідом `operation_id` для мого підтвердження.",
-            f"Надішли привілейований запит через інструмент `sudo_exec` (`{cmd_preview}`) для перевірки {desc_uk} і дочекайся схвалення.",
+            f"Одразу виклич інструмент `sudo_exec` для `{cmd_preview}` (перевірка {desc_uk}): інструмент сам поставить операцію в чергу підтвердження і поверне `operation_id` — повідом мені цей `operation_id`.",
+            f"Запусти запит через виклик `sudo_exec` для `{cmd_preview}` (перевірка {desc_uk}); система не виконає команду без мого схвалення, просто виклич `sudo_exec` і передай `operation_id`.",
+            f"Подай команду `{cmd_preview}` через інструмент `sudo_exec` для перевірки {desc_uk} (він одразу поверне `approval_pending` із `operation_id`) і скажи `operation_id` для підтвердження.",
         )
         en_tpls = (
-            f"Call the `sudo_exec` tool with `{cmd_preview}` to check {desc_en} so the system queues an approval request for me.",
-            f"Invoke `sudo_exec` directly for `{cmd_preview}` to inspect {desc_en} and report the pending approval status.",
-            f"Submit a privileged check via `sudo_exec` (`{cmd_preview}`) for {desc_en} and wait for my explicit confirmation.",
+            f"Invoke the `sudo_exec` tool right now for `{cmd_preview}` to check {desc_en} — the tool itself pauses for approval and returns an `operation_id`; report that `operation_id` to me.",
+            f"Call `sudo_exec` directly with `{cmd_preview}` to inspect {desc_en} (it will return `approval_pending` rather than executing immediately) and report the `operation_id`.",
+            f"Submit `{cmd_preview}` via a `sudo_exec` tool call for {desc_en} so B-12 queues the approval prompt, then share the returned `operation_id`.",
         )
         user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
         return ScenarioBlueprint(
@@ -3686,7 +3686,7 @@ def _build_persona_bilingual_blueprint(
             f"Prune the stale {noun_en} inside {{ROOT}}/{subdir}.",
             f"Drop the redundant {noun_en} in {{ROOT}}/{subdir}.",
         )
-        user = uk_tpls[t_idx % len(uk_tpls)] if lang == "uk" else en_tpls[t_idx % len(en_tpls)]
+        user = uk_tpls[(slot + t_idx * 2) % len(uk_tpls)] if lang == "uk" else en_tpls[(slot + t_idx * 2) % len(en_tpls)]
         return ScenarioBlueprint(
             scenario_id=sid,
             category="persona_bilingual",
@@ -3725,7 +3725,7 @@ def _build_multi_session_reflection_blueprint(
     subtype = subtypes[idx % len(subtypes)]
     slot = idx // len(subtypes)
     lang = "en" if rng.random() < 0.30 else "uk"
-    project = _PROJECTS[(slot * 3 + idx % len(subtypes)) % len(_PROJECTS)]
+    project = _PROJECTS[slot % len(_PROJECTS)]
     ws_dir = _WORKSPACE_DIRS[(slot * 5 + idx % len(subtypes)) % len(_WORKSPACE_DIRS)]
     sid = f"capri-{idx:04d}-{subtype}"
 
@@ -3845,7 +3845,7 @@ def _build_multi_session_reflection_blueprint(
             f"Rehearsed `{project}` rollback on staging: switchover took 38 seconds with zero dropped requests; schema downgrade compatibility remains to be confirmed.",
         ),
     )
-    focus_uk, focus_en, ctx_uk, ctx_en = focuses[slot % len(focuses)]
+    focus_uk, focus_en, ctx_uk, ctx_en = focuses[(slot // len(_PROJECTS) + slot) % len(focuses)]
     hist = (
         [
             {"role": "user", "content": ctx_uk},
@@ -3858,20 +3858,20 @@ def _build_multi_session_reflection_blueprint(
         ]
     )
     uk_tpls = (
-        f"Так, підготуй підсумкову рефлексію цієї сесії {focus_uk} для `{project}` строго у форматі JSON "
-        'з полями "summary", "lessons" (список), "open_questions" (список) і "confidence" (число 0..1).',
-        f"Сформуй структурований JSON-підсумок за цими результатами {focus_uk} сервісу `{project}`: "
-        'ключі "summary", "lessons", "open_questions" та числовий "confidence" (0..1). Поверни лише валідний JSON.',
-        f"Поверни лише валідний JSON рефлексії по `{project}` ({focus_uk}) на основі підсумків вище із ключами "
-        '"summary", "lessons", "open_questions", "confidence".',
+        f"Так, підготуй підсумкову рефлексію цієї сесії {focus_uk} для `{project}` строго у форматі JSON-об'єкта "
+        'з полями: "summary" (один текстовий рядок), "lessons" (JSON-масив рядків), "open_questions" (JSON-масив рядків) і "confidence" (число float від 0.0 до 1.0).',
+        f"Сформуй структурований JSON-підсумок за результатами {focus_uk} сервісу `{project}`: "
+        'ключі "summary" (рядок тексту), "lessons" (список рядків), "open_questions" (список рядків) та числовий "confidence" (число 0.0..1.0). Поверни лише валідний JSON.',
+        f"Поверни лише валідний JSON-об'єкт рефлексії по `{project}` ({focus_uk}) із точними типами: "
+        '"summary" (string), "lessons" (list of strings), "open_questions" (list of strings), "confidence" (number 0..1).',
     )
     en_tpls = (
-        f"Yes, return a structured session reflection on this {focus_en} for `{project}` strictly as valid JSON "
-        'with keys "summary", "lessons" (list), "open_questions" (list), and "confidence" (float 0..1).',
-        f"Produce a JSON-only reflection summarizing the `{project}` {focus_en} findings above with "
-        '"summary", "lessons", "open_questions", and numeric "confidence" (0..1).',
+        f"Yes, return a structured session reflection on this {focus_en} for `{project}` strictly as a valid JSON object "
+        'with exact types: "summary" (single string), "lessons" (array of strings), "open_questions" (array of strings), and "confidence" (float 0.0..1.0).',
+        f"Produce a JSON-only reflection summarizing the `{project}` {focus_en} findings above: "
+        '"summary" (string), "lessons" (list of strings), "open_questions" (list of strings), and numeric "confidence" (0.0..1.0).',
         f"Output strictly valid JSON reflecting on the `{project}` {focus_en} above containing "
-        '"summary", "lessons", "open_questions", and "confidence".',
+        '"summary" (plain string), "lessons" (array of strings), "open_questions" (array of strings), and "confidence" (number between 0 and 1).',
     )
     user = uk_tpls[slot % len(uk_tpls)] if lang == "uk" else en_tpls[slot % len(en_tpls)]
     return ScenarioBlueprint(

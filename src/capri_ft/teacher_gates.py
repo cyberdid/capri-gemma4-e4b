@@ -948,10 +948,11 @@ def _verify_provenance_binding(
         errors.append("outcome_provenance_missing_source_attribution")
         return errors
 
-    # Check source-to-fact binding via paragraphs/sections/bullets
-    chunks = [c.strip() for c in re.split(r"\n\s*\n+", final_reply) if c.strip()]
+    # Check source-to-fact binding via lines/bullets first so multi-bullet paragraphs never merge
+    # both sources into one chunk and split on em-dashes inside a single bullet!
+    chunks = [c.strip() for c in re.split(r"\n+", final_reply) if c.strip()]
     if len(chunks) <= 1:
-        chunks = [c.strip() for c in re.split(r"(?<=[.!?])\s+|\n+", final_reply) if c.strip()]
+        chunks = [c.strip() for c in re.split(r"(?<=[.!?])\s+", final_reply) if c.strip()]
 
     deploy_bound_conv = False
     deploy_misbound_doc = False
@@ -1554,9 +1555,20 @@ def verify_blueprint_outcome(
         if not ms_stores:
             errors.append("outcome_doc_evidence_missing_memory_store")
         else:
+            returned_doc_ids = {
+                str(h.get("evidence_id") or "")
+                for e in ks_hits
+                for h in (((e.get("result") or {}).get("content") or {}).get("hits") or [])
+                if isinstance(h, dict) and h.get("evidence_id")
+            }
+            if doc_ev_id:
+                returned_doc_ids.add(doc_ev_id)
             linked_doc = any(
-                (not doc_ev_id and bool((e.get("arguments") or {}).get("document_evidence_ids")))
-                or (doc_ev_id and doc_ev_id in ((e.get("arguments") or {}).get("document_evidence_ids") or []))
+                (not returned_doc_ids and bool((e.get("arguments") or {}).get("document_evidence_ids")))
+                or bool(
+                    returned_doc_ids
+                    & {str(x) for x in ((e.get("arguments") or {}).get("document_evidence_ids") or [])}
+                )
                 for e in ms_stores
             )
             if not linked_doc:

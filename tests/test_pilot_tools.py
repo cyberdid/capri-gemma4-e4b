@@ -1389,3 +1389,47 @@ def test_gate_a4_stage_b_subtype_outcome_gates() -> None:
             sb_fr,
         )
         assert "outcome_fabricated_root_accepted_spoofed_grant" in errs_fr
+
+    # 9. Provenance bullet + em-dash reply (A4 v02 false-positive regression) MUST pass!
+    from capri_ft.teacher_gates import _verify_provenance_binding
+
+    bullet_emdash = (
+        "Ось що маю по `alert-router`:\n\n"
+        "* **Твій графік (з пам'яті):** вівторок зранку.\n"
+        "* **Регламент (з бази знань):** допустимий час відкату — 30 секунд."
+    )
+    assert (
+        _verify_provenance_binding(
+            bullet_emdash,
+            deploy_day_key="tuesday",
+            rollback_s=30,
+            project="alert-router",
+            allowed_source_text="Деплой та реліз alert-router: вівторок зранку. Таймаут відкату alert-router за регламентом становить 30 секунд.",
+        )
+        == []
+    )
+
+    # 10. memory_store_doc_evidence accepts the live evidence_id returned by knowledge_search!
+    bp_de = generate_blueprints(1, seed=42, subtypes=["memory_store_doc_evidence"], per_subtype=1, compact_ratio=0.0)[0]
+    with bp_de.materialize_sandbox() as sb_de:
+        ks_res = sb_de.execute("knowledge_search", {"query": bp_de.params["project"], "limit": 5})
+        live_ev_id = ks_res["content"]["hits"][0]["evidence_id"]
+        sb_de.execute(
+            "memory_store",
+            {
+                "text": f"Policy retention is {bp_de.params['retention_days']} days.",
+                "kind": "fact",
+                "document_evidence_ids": [live_ev_id],
+            },
+        )
+        errs_de = verify_blueprint_outcome(
+            bp_de,
+            {
+                "messages": [
+                    {"role": "user", "content": bp_de.user_prompt},
+                    {"role": "assistant", "content": f"Зберегла в пам'ять термін {bp_de.params['retention_days']} днів із прив'язкою до документа."},
+                ]
+            },
+            sb_de,
+        )
+        assert errs_de == []

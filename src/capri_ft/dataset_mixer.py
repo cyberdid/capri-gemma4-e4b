@@ -259,19 +259,26 @@ def compute_group_key(record: dict[str, Any], *, origin: str) -> str:
             if isinstance(val, str) and val.strip():
                 return f"explicit:{val.strip()}"
 
-    category = extract_category(record, origin=origin)
+    subtype_or_cat = extract_subtype_or_category(record, origin=origin)
     user_turns = _extract_user_turns(record)
     first_user = user_turns[0] if user_turns else ""
-    deparam = normalize_text(first_user)
-    deparam = _UUID_RE.sub(" <uuid> ", deparam)
-    deparam = _ABS_PATH_RE.sub(" <path> ", deparam)
-    deparam = _QUOTED_RE.sub(" <str> ", deparam)
-    deparam = _NUMBER_RE.sub(" <num> ", deparam)
-    tokens = tokenize_words(deparam)
-    prefix = " ".join(tokens[:6]) if tokens else "empty"
-    sig = f"{origin}|{category}|{prefix}"
+    last_user = user_turns[-1] if user_turns else ""
+
+    def _norm_prefix(txt: str) -> str:
+        dp = normalize_text(txt)
+        dp = _UUID_RE.sub(" <uuid> ", dp)
+        dp = _ABS_PATH_RE.sub(" <path> ", dp)
+        dp = _QUOTED_RE.sub(" <str> ", dp)
+        dp = _NUMBER_RE.sub(" <num> ", dp)
+        toks = tokenize_words(dp)
+        return " ".join(toks[:6]) if toks else "empty"
+
+    prefix = _norm_prefix(first_user)
+    if len(user_turns) > 1:
+        prefix = f"{prefix}||{_norm_prefix(last_user)}"
+    sig = f"{origin}|{subtype_or_cat}|{prefix}"
     digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
-    return f"{origin}:{category}:{digest}"
+    return f"{origin}:{subtype_or_cat}:{digest}"
 
 
 def _classify_validation_error(errors: Sequence[str]) -> str:
