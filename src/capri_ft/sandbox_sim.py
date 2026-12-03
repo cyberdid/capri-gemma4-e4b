@@ -1276,11 +1276,27 @@ class CapriSandbox:
         ).fetchone()
         return row is not None
 
+    def _is_live_document(self, doc_evidence_id: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM knowledge WHERE evidence_id = ? AND actor_id = ?",
+            (doc_evidence_id, self.actor_id),
+        ).fetchone()
+        return row is not None
+
     def _tool_memory_store(self, args: MemoryStoreArgs) -> dict[str, Any]:
         if not self.consent or self.actor_id != "owner":
             return self._pack("denied", error_code="permission_denied")
         for old_id in args.supersedes:
             if not self._is_live_memory(old_id):
+                return self._pack("failed", error_code="unsupported")
+        # Mirror B-12 memory.py:504-523 + tools/memory.py:182: EVERY evidence_id must be a live
+        # active memory in this actor's namespace and EVERY document_evidence_id must be a live
+        # document evidence_id (never source_id or unknown UUID).
+        for ev_id in args.evidence_ids:
+            if not self._is_live_memory(ev_id):
+                return self._pack("failed", error_code="unsupported")
+        for doc_id in args.document_evidence_ids:
+            if not self._is_live_document(doc_id):
                 return self._pack("failed", error_code="unsupported")
 
         new_id = str(uuid4())

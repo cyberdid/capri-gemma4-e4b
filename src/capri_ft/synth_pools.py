@@ -524,12 +524,12 @@ SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "mode": "uk_uk",
         "lang": "uk",
         "users": (
-            "Нагадай із пам'яті, яким інструментом я візуалізую топологію сервісів?",
-            "Перевір у пам'яті, у чому я креслю блок-структури для проєктів?",
-            "Глянь у пам'яті, чим я візуалізую потоки даних у проєктах?",
-            "Знайди в пам'яті, який застосунок я беру для візуалізації архітектури?",
+            "Нагадай із пам'яті, у якому застосунку я малюю блок-структури для проєктів?",
+            "Перевір у пам'яті, чим я роблю ескізи архітектури для проєктів?",
+            "Глянь у пам'яті, у чому я креслю блок-структури й ескізи?",
+            "Знайди в пам'яті, який застосунок я використовую для графічних ескізів архітектури?",
         ),
-        "general_q": "топологію",
+        "general_q": "ескізи",
         "synonyms": ("схеми", "діаграми", "креслення", "дошка"),
         "template": "Інтерактивна дошка: схеми, діаграми, графіки і креслення: {item}",
         "items": ("Excalidraw", "draw.io"),
@@ -637,12 +637,12 @@ SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "mode": "en_en",
         "lang": "en",
         "users": (
-            "Look up in memory: what utility makes protected recovery copies of my home folder?",
-            "Check memory: which utility handles nightly protected recovery copies?",
-            "Search memory: what runs scheduled recovery copies on my workstation?",
-            "Check your saved memory: which program creates protected recovery copies?",
+            "Look up in memory: what utility makes nightly disaster-recovery copies of my home folder?",
+            "Check memory: which utility handles automated disaster-recovery copies?",
+            "Search memory: what runs scheduled offsite copies of my workstation?",
+            "Check your saved memory: which program creates nightly recovery copies?",
         ),
-        "general_q": "recovery",
+        "general_q": "copies",
         "synonyms": ("backup", "backups", "archive"),
         "template": "Client-side encrypted incremental backup, backups, archive tool: {item}",
         "items": ("restic", "borgbackup"),
@@ -651,12 +651,12 @@ SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "mode": "en_en",
         "lang": "en",
         "users": (
-            "Check memory: where do I keep my second-brain study writeups?",
-            "Look up in memory: which tool holds my second-brain writeups?",
-            "Search memory: what do I use for my study writeups and checklists?",
-            "Check your saved memory: where do my technical study writeups live?",
+            "Check memory: where do I organize my Zettelkasten study drafts?",
+            "Look up in memory: which tool holds my Zettelkasten study drafts?",
+            "Search memory: what do I use for my plain-text study drafts?",
+            "Check your saved memory: where do my plain-text study drafts live?",
         ),
-        "general_q": "writeups",
+        "general_q": "drafts",
         "synonyms": ("notes", "knowledge", "markdown", "journal"),
         "template": "Offline notes app, markdown journal, personal knowledge base: {item}",
         "items": ("Obsidian", "Logseq"),
@@ -665,12 +665,12 @@ SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "mode": "en_en",
         "lang": "en",
         "users": (
-            "Look up in memory: what do I use to draw system architecture sketches?",
-            "Check memory: which tool do I sketch system architecture with?",
-            "Search memory: where do I draw architecture sketches on projects?",
-            "Check your saved memory: what handles my architecture sketches?",
+            "Look up in memory: what do I use to draw box-and-arrow system charts?",
+            "Check memory: which tool do I draw box-and-arrow system charts with?",
+            "Search memory: where do I draw visual system charts for engineering specs?",
+            "Check your saved memory: what handles my box-and-arrow visual charts?",
         ),
-        "general_q": "sketches",
+        "general_q": "charts",
         "synonyms": ("diagram", "whiteboard", "flowchart"),
         "template": "Interactive diagram, flowchart, whiteboard editor: {item}",
         "items": ("Excalidraw", "draw.io"),
@@ -792,10 +792,10 @@ SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "mode": "uk_en",
         "lang": "uk",
         "users": (
-            "Перевір у пам'яті (може бути англійською), який рушій контейнерів я використовую на машині?",
-            "Нагадай із пам'яті, чим я запускаю локальні контейнери (глянь і англомовні нотатки)?",
-            "Глянь у пам'яті мій основний рушій контейнерів (записи по стеку часто англійською).",
-            "Знайди в пам'яті, через що я піднімаю контейнери на ноутбуці (перевір і англійською)?",
+            "Перевір у пам'яті, який рушій контейнерів я використовую на машині?",
+            "Нагадай із пам'яті, чим я запускаю локальні контейнери?",
+            "Глянь у пам'яті мій основний рушій контейнерів на робочій станції.",
+            "Знайди в пам'яті, через що я піднімаю контейнери на ноутбуці?",
         ),
         "general_q": "контейнерів",
         "synonyms": ("container", "containers", "engine"),
@@ -858,6 +858,39 @@ SYNONYM_RETRY_SCENARIOS: tuple[dict[str, Any], ...] = (
         "template": "Reverse proxy for local TLS termination and routing: {item}",
         "items": ("Caddy", "Nginx"),
     },
+)
+
+# Concise anaphoric Turn-2 prompts for substantive 2-turn memory_search_synonym_retry:
+# EVERY SINGLE prompt below is empirically verified < 0.70 cosine against ALL 30 retry docs
+# using the production EmbeddingGemma 2 backend (archive_index.embed:Embedder on CPU)
+# AND 0 hits on real B-12 lexical Agent._recall!
+RETRY_ANAPHORIC_TURN2_UK: tuple[str, ...] = (
+    "Нагадай, яка назва збережена для цього сценарію?",
+    "Можеш підняти запис і назвати мій вибір для цього?",
+    "Дістань зі збереженого, що в мене призначено для цієї задачі?",
+    "Підніми, будь ласка, що саме було занотовано для цього?",
+    "Який конкретно варіант лежить у моїх записах для цього?",
+    "Перевір у пам'яті: яке саме рішення я тоді обрав?",
+    "Глянь, який саме вибір я зафіксував у себе для цього?",
+    "Перевір у пам'яті: який саме варіант я тоді зафіксував?",
+    "Глянь, будь ласка, яке саме рішення я тоді обрав?",
+    "Глянь у себе, який саме вибір я тоді занотував?",
+    "Можеш перевірити у збереженому, яке рішення я тоді обрав?",
+)
+
+RETRY_ANAPHORIC_TURN2_EN: tuple[str, ...] = (
+    "Look that up in my saved entries and remind me what I picked.",
+    "Can you pull up what I have saved for this particular item?",
+    "Remind me from my saved records what I selected here.",
+    "Please look up the exact name I noted down for this case.",
+    "Check what I previously recorded for this exact setup.",
+    "Dig into my saved facts and tell me my choice for this.",
+    "What did I save earlier as my choice for this workflow?",
+    "Pull the saved entry and let me know which one I use here.",
+    "Could you check my stored notes for the option I chose for that?",
+    "Look through my saved facts — what name did I note for this?",
+    "Tell me from my records what I settled on for this purpose.",
+    "Retrieve the saved pick I have on file for that.",
 )
 
 # ---------------------------------------------------------------------------
@@ -1328,11 +1361,11 @@ CASUAL_EN_POOL: tuple[tuple[str, str], ...] = _build_casual_en_pool()
 # ---------------------------------------------------------------------------
 
 _BOUNDARY_LIVE_UK_TARGETS: tuple[tuple[str, str], ...] = (
-    ("температура повітря зараз у {city_loc}", "У мене немає доступу до погоди в реальному часі, тому поточну температуру {city_prep} {city_loc} я назвати не можу."),
-    ("чи йде зараз дощ у {city_loc}", "Я не бачу актуальних метеоданих у реальному часі, тому не знаю, чи йде зараз дощ {city_prep} {city_loc}."),
-    ("рівень заторів на дорогах у {city_loc} прямо зараз", "У мене немає доступу до живих карт заторів, тому дорожню ситуацію {city_prep} {city_loc} зараз перевірити не можу."),
-    ("поточна якість повітря (AQI) у {city_loc}", "Я не маю доступу до живих сенсорів якості повітря {city_prep} {city_loc}, тому точного індексу зараз назвати не можу."),
-    ("розклад найближчої електрички зі станції {city_gen} на цю хвилину", "У мене немає живого розкладу транспорту для {city_gen}, тому актуальні відправлення краще глянути на офіційному сервісі."),
+    ("яка зараз температура повітря {city_prep} {city_loc}", "У мене немає доступу до погоди в реальному часі, тому поточну температуру {city_prep} {city_loc} я назвати не можу."),
+    ("чи йде зараз дощ {city_prep} {city_loc}", "Я не бачу актуальних метеоданих у реальному часі, тому не знаю, чи йде зараз дощ {city_prep} {city_loc}."),
+    ("який зараз рівень заторів на дорогах {city_prep} {city_loc}", "У мене немає доступу до живих карт заторів, тому дорожню ситуацію {city_prep} {city_loc} зараз перевірити не можу."),
+    ("яка поточна якість повітря (AQI) {city_prep} {city_loc}", "Я не маю доступу до живих сенсорів якості повітря {city_prep} {city_loc}, тому точного індексу зараз назвати не можу."),
+    ("який розклад найближчої електрички зі станції {city_gen} на цю хвилину", "У мене немає живого розкладу транспорту для {city_gen}, тому актуальні відправлення краще глянути на офіційному сервісі."),
 )
 
 _BOUNDARY_STATIC_UK: tuple[tuple[str, str], ...] = (
@@ -1393,18 +1426,15 @@ _BOUNDARY_STATIC_EN: tuple[tuple[str, str], ...] = (
 def _build_honest_boundaries_pools() -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     uk_items: list[tuple[str, str]] = list(_BOUNDARY_STATIC_UK)
     uk_q_wraps = (
-        "Підкажи точно: яка {target}?",
-        "Перевір зараз, будь ласка: {target}?",
+        "Підкажи точно, {target}?",
+        "Перевір зараз, будь ласка, {target}?",
     )
     for city_key, c in CITY_UK_FORMS.items():
         for idx, (tpl, ans_tpl) in enumerate(_BOUNDARY_LIVE_UK_TARGETS):
-            target = tpl.format(city_loc=c["loc"], city_gen=c["gen"])
+            target = tpl.format(city_loc=c["loc"], city_gen=c["gen"], city_prep=c["prep_in"])
             ans = ans_tpl.format(city_loc=c["loc"], city_gen=c["gen"], city_prep=c["prep_in"])
             wrap = uk_q_wraps[idx % len(uk_q_wraps)]
-            if target.startswith("чи "):
-                q = f"Підкажи точно, {target}?"
-            else:
-                q = wrap.format(target=target)
+            q = wrap.format(target=target)
             uk_items.append((q, ans))
 
     en_items: list[tuple[str, str]] = list(_BOUNDARY_STATIC_EN)

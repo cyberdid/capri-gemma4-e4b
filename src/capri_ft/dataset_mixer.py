@@ -55,6 +55,7 @@ _NUMBER_RE = re.compile(r"\b\d+(?:[.,:/-]\d+)*\b")
 _QUOTED_RE = re.compile(r"(['\"`])[^'\"`\n]{1,64}\1")
 
 DEFAULT_MAX_PER_REPLY_SKELETON = 3
+DEFAULT_MAX_PER_LAST_USER_PROMPT = 2
 
 _SKELETON_URL_RE = re.compile(r"https?://[^\s\"'`«»)\]}]+", re.IGNORECASE)
 _SKELETON_QUOTED_RE = re.compile(r'"[^"\n]+"|«[^«»\n]+»|`[^`\n]+`')
@@ -96,6 +97,7 @@ class MixConfig:
     use_leakage_guard: bool = True
     tokenizer_dir: Path | None = None
     max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON
+    max_per_last_user_prompt: int = DEFAULT_MAX_PER_LAST_USER_PROMPT
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,19 @@ def compute_user_turn_hash(record: dict[str, Any]) -> str:
     ]
     payload = "\n<|user_turn|>\n".join(normalized)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def normalize_last_user_prompt(record: dict[str, Any]) -> str:
+    """Return the whitespace/case-normalized final user turn string (empty if absent)."""
+    turns = [t for t in _extract_user_turns(record) if t.strip()]
+    if not turns:
+        return ""
+    return " ".join(normalize_text(turns[-1]).casefold().split())
+
+
+def compute_last_user_prompt_hash(record: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 hash over the normalized final user prompt."""
+    return hashlib.sha256(normalize_last_user_prompt(record).encode("utf-8")).hexdigest()
 
 
 def extract_category(record: dict[str, Any], *, origin: str) -> str:
@@ -470,6 +485,8 @@ def _ingest_source(
     seen_user_hashes: set[str],
     reply_skeleton_counts: Counter[tuple[str, str, str]],
     max_per_reply_skeleton: int,
+    last_user_prompt_counts: Counter[tuple[str, str, str]],
+    max_per_last_user_prompt: int,
     rejection_counts: Counter[str],
     leakage_records: list[dict[str, Any]],
 ) -> tuple[int, list[_PreparedRecord]]:
@@ -528,8 +545,17 @@ def _ingest_source(
                 rejection_counts[_classify_validation_error(val_res.errors)] += 1
                 continue
 
-            # 4. Fail-closed assistant-reply skeleton deduplication.
+            # 4. Fail-closed per-subtype last-user-prompt cap & assistant-reply skeleton deduplication (strictly before split).
             subtype_or_category = extract_subtype_or_category(record, origin=origin)
+            last_u_hash = compute_last_user_prompt_hash(record)
+            last_u_key = (origin, subtype_or_category, last_u_hash)
+            if (
+                max_per_last_user_prompt > 0
+                and last_user_prompt_counts[last_u_key] >= max_per_last_user_prompt
+            ):
+                rejection_counts["duplicate_last_user_prompt"] += 1
+                continue
+
             skeleton = assistant_reply_skeleton(record)
             skeleton_hash = _compute_reply_skeleton_hash(skeleton)
             skeleton_key = (origin, subtype_or_category, skeleton_hash)
@@ -540,6 +566,7 @@ def _ingest_source(
                 rejection_counts["duplicate_reply_skeleton"] += 1
                 continue
 
+            last_user_prompt_counts[last_u_key] += 1
             reply_skeleton_counts[skeleton_key] += 1
             seen_user_hashes.add(u_hash)
             category = extract_category(record, origin=origin)
@@ -582,13 +609,14 @@ def mix_datasets(
     leakage_guard: LeakageGuard | None = None,
     tokenizer_dir: Path | None = None,
     max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON,
+    max_per_last_user_prompt: int = DEFAULT_MAX_PER_LAST_USER_PROMPT,
     config: MixConfig | None = None,
 ) -> dict[str, Any]:
     """Mix Capri + optional open SFT JSONL datasets into train.jsonl, val.jsonl, and mix_report.json.
 
     Fails closed when ``use_leakage_guard=True`` and B-12 evals cannot be loaded, and
-    caps repeated normalized assistant-reply skeletons per ``(origin, subtype_or_category)``
-    unless ``max_per_reply_skeleton=0`` is explicitly requested.
+    caps repeated normalized last-user prompts and assistant-reply skeletons per
+    ``(origin, subtype_or_category)`` strictly before train/val splitting unless set to 0.
     """
     if config is not None:
         max_open_ratio = config.max_open_ratio
@@ -600,6 +628,7 @@ def mix_datasets(
         use_leakage_guard = config.use_leakage_guard
         tokenizer_dir = config.tokenizer_dir
         max_per_reply_skeleton = config.max_per_reply_skeleton
+        max_per_last_user_prompt = config.max_per_last_user_prompt
 
     capri_path = Path(capri_path)
     out_dir = Path(out_dir)
@@ -621,6 +650,10 @@ def mix_datasets(
         raise ValueError(
             f"max_per_reply_skeleton must be >= 0, got {max_per_reply_skeleton}"
         )
+    if max_per_last_user_prompt < 0:
+        raise ValueError(
+            f"max_per_last_user_prompt must be >= 0, got {max_per_last_user_prompt}"
+        )
 
     guard: LeakageGuard | None = None
     if use_leakage_guard:
@@ -633,6 +666,7 @@ def mix_datasets(
     rng = random.Random(seed)
     seen_user_hashes: set[str] = set()
     reply_skeleton_counts: Counter[tuple[str, str, str]] = Counter()
+    last_user_prompt_counts: Counter[tuple[str, str, str]] = Counter()
     capri_rejections: Counter[str] = Counter()
     open_rejections: Counter[str] = Counter()
     leakage_records: list[dict[str, Any]] = []
@@ -649,6 +683,8 @@ def mix_datasets(
         seen_user_hashes=seen_user_hashes,
         reply_skeleton_counts=reply_skeleton_counts,
         max_per_reply_skeleton=max_per_reply_skeleton,
+        last_user_prompt_counts=last_user_prompt_counts,
+        max_per_last_user_prompt=max_per_last_user_prompt,
         rejection_counts=capri_rejections,
         leakage_records=leakage_records,
     )
@@ -668,6 +704,8 @@ def mix_datasets(
             seen_user_hashes=seen_user_hashes,
             reply_skeleton_counts=reply_skeleton_counts,
             max_per_reply_skeleton=max_per_reply_skeleton,
+            last_user_prompt_counts=last_user_prompt_counts,
+            max_per_last_user_prompt=max_per_last_user_prompt,
             rejection_counts=open_rejections,
             leakage_records=leakage_records,
         )
@@ -722,6 +760,12 @@ def mix_datasets(
         for sub, sub_items in sorted(per_subtype_items.items())
     }
 
+    all_subtypes = {item.subtype_or_category for item in combined}
+    train_subtypes = {item.subtype_or_category for item in train_items}
+    val_subtypes = {item.subtype_or_category for item in val_items}
+    subtypes_missing_from_val = sorted(all_subtypes - val_subtypes)
+    subtypes_missing_from_train = sorted(all_subtypes - train_subtypes)
+
     report: dict[str, Any] = {
         "config": {
             "capri_path": str(capri_path),
@@ -735,6 +779,7 @@ def mix_datasets(
             "leakage_guard_enabled": use_leakage_guard,
             "evals_root": str(evals_root) if use_leakage_guard else None,
             "max_per_reply_skeleton": max_per_reply_skeleton,
+            "max_per_last_user_prompt": max_per_last_user_prompt,
         },
         "counts": {
             "capri_input": capri_input,
@@ -761,8 +806,12 @@ def mix_datasets(
         },
         "reply_diversity": {
             "max_per_reply_skeleton": max_per_reply_skeleton,
+            "max_per_last_user_prompt": max_per_last_user_prompt,
             "dropped_duplicate_reply_skeleton": int(
                 total_rejections.get("duplicate_reply_skeleton", 0)
+            ),
+            "dropped_duplicate_last_user_prompt": int(
+                total_rejections.get("duplicate_last_user_prompt", 0)
             ),
             "total_kept_records": total_kept,
             "unique_reply_skeletons": unique_reply_skeletons,
@@ -784,8 +833,11 @@ def mix_datasets(
             "total": dict(sorted(Counter(item.subtype_or_category for item in combined).items())),
             "train": dict(sorted(Counter(item.subtype_or_category for item in train_items).items())),
             "val": dict(sorted(Counter(item.subtype_or_category for item in val_items).items())),
-            "total_subtypes": len({item.subtype_or_category for item in combined}),
-            "val_subtypes_covered": len({item.subtype_or_category for item in val_items}),
+            "total_subtypes": len(all_subtypes),
+            "val_subtypes_covered": len(val_subtypes),
+            "train_subtypes_covered": len(train_subtypes),
+            "subtypes_missing_from_val": subtypes_missing_from_val,
+            "subtypes_missing_from_train": subtypes_missing_from_train,
         },
     }
 
@@ -879,6 +931,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_MAX_PER_REPLY_SKELETON}; set 0 to explicitly disable)"
         ),
     )
+    parser.add_argument(
+        "--max-per-last-user-prompt",
+        type=int,
+        default=DEFAULT_MAX_PER_LAST_USER_PROMPT,
+        help=(
+            "Maximum records per (origin, subtype_or_category, normalized_last_user_prompt) "
+            f"(default: {DEFAULT_MAX_PER_LAST_USER_PROMPT}; set 0 to explicitly disable)"
+        ),
+    )
     return parser
 
 
@@ -898,6 +959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_leakage_guard=not args.no_leakage_guard,
             tokenizer_dir=args.tokenizer_dir,
             max_per_reply_skeleton=args.max_per_reply_skeleton,
+            max_per_last_user_prompt=args.max_per_last_user_prompt,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
