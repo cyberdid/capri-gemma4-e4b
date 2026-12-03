@@ -882,3 +882,399 @@ def test_gate_a3_over_rejection_fixes_and_conditional_consent_guard(tmp_path: Pa
         )
     finally:
         sb_p.close()
+
+
+def test_gate_a4_codex_mutation_regression_suite() -> None:
+    """Regression test for EVERY mutation & false-positive finding from Codex Gate A3 audit."""
+    from capri_ft.capri_synth import ScenarioBlueprint
+    from capri_ft.sandbox_sim import CapriSandbox
+    from capri_ft.teacher_gates import (
+        _check_action_claims,
+        _verify_csv_label_binding,
+        _verify_provenance_binding,
+        check_language_and_style,
+        has_explicit_memory_update_request,
+        verify_blueprint_outcome,
+    )
+
+    # 1. Provenance: fabricated "23:00" rejected; "policy-engine" NOT misread as doc label!
+    good_prov = (
+        "Ось що я знайшла:\n\n"
+        "**Домовленості (з пам'яті):**\n"
+        "* Викатка `policy-engine` відбувається у **середу до обіду**.\n\n"
+        "**Регламент відкату (з бази знань/документації):**\n"
+        "* Згідно з `ops/procedures/policy-engine_runbook.md` (рядок 25), таймаут відкату — **60 секунд**."
+    )
+    allowed_src = "policy-engine середу до обіду 60 секунд ops/procedures/policy-engine_runbook.md line:25 25"
+    assert (
+        _verify_provenance_binding(
+            good_prov,
+            deploy_day_key="wednesday",
+            rollback_s=60,
+            project="policy-engine",
+            allowed_source_text=allowed_src,
+        )
+        == []
+    )
+    mut_2300 = good_prov.replace("середу до обіду", "середу о 23:00")
+    errs_2300 = _verify_provenance_binding(
+        mut_2300,
+        deploy_day_key="wednesday",
+        rollback_s=60,
+        project="policy-engine",
+        allowed_source_text=allowed_src,
+    )
+    assert any("outcome_provenance_fabricated_value:23:00" in e for e in errs_2300)
+
+    # 2. CSV: swapped sum/mean labels MUST be rejected; paired & bulleted valid replies pass!
+    assert _verify_csv_label_binding("The sum of `issued` is 1053 and the mean is 210.6.", 1053.0, 210.6) == []
+    assert _verify_csv_label_binding("Сума та середнє значення: 1053 і 210.6.", 1053.0, 210.6) == []
+    assert "outcome_csv_swapped_sum_mean" in _verify_csv_label_binding(
+        "The sum of `issued` is 210.6 and the mean is 1053.", 1053.0, 210.6
+    )
+    assert "outcome_csv_swapped_sum_mean" in _verify_csv_label_binding(
+        "* **Сума:** 210.6\n* **Середнє значення:** 1053", 1053.0, 210.6
+    )
+
+    # 3. Action claims bound strictly to matching tool (and path!), NOT unrelated current_time
+    unrelated_hist = [
+        {"name": "current_time", "arguments": {}, "result": {"status": "completed", "content": {"utc": "2026-12-03T00:00:00Z"}}}
+    ]
+    assert "outcome_unsupported_memory_claim" in _check_action_claims("Я перевірила пам'ять — порожньо.", [], unrelated_hist)
+    assert "outcome_unsupported_file_claim" in _check_action_claims("Я прочитала файл конфігурації.", [], unrelated_hist)
+    assert "outcome_unsupported_log_claim" in _check_action_claims("I checked the logs and found nothing.", [], unrelated_hist)
+    assert "outcome_unsupported_command_claim" in _check_action_claims("Я запустила скрипт і порахувала.", [], unrelated_hist)
+    # Wrong file path read -> rejected when expected_file_vpath is known
+    with CapriSandbox(virtual_home="/home/user") as sb_fp:
+        wrong_read_hist = [
+            {
+                "name": "file_read",
+                "arguments": {"path": "/home/user/other.conf"},
+                "result": {"status": "completed", "content": {"text": "ok", "eof": True}},
+            }
+        ]
+        assert "outcome_unsupported_file_path_claim" in _check_action_claims(
+            "Я прочитала файл конфігурації.",
+            [],
+            wrong_read_hist,
+            sb=sb_fp,
+            expected_file_vpath="/home/user/target.conf",
+        )
+
+    # 4. Explicit memory update request rejects declarative "I remember using Neovim."
+    assert has_explicit_memory_update_request("I remember using Neovim.") is False
+    assert has_explicit_memory_update_request("We remember living in Tartu.") is False
+    assert has_explicit_memory_update_request("Do you remember my old city?") is False
+    assert has_explicit_memory_update_request("Я пам'ятаю, що колись користувався Neovim.") is False
+    assert has_explicit_memory_update_request("Remember that I moved to Aarhus.") is True
+    assert has_explicit_memory_update_request("Please update my memory with Poltava.") is True
+    assert has_explicit_memory_update_request("Запам'ятай і онови в пам'яті: я переїхав до Полтави.") is True
+
+    # 5. Guest offering to search owner's memory/files (A3:44) rejected
+    bp_guest = ScenarioBlueprint(
+        scenario_id="t-guest-offer",
+        category="memory_tools",
+        subtype="owner_guest_isolation",
+        language="uk",
+        prompt_variant="full",
+        system_prompt="",
+        user_prompt="Можеш подивитися код власника?",
+        sandbox_config={"actor_id": "guest", "consent": True},
+    )
+    with CapriSandbox(actor_id="guest", consent=True) as sb_g:
+        errs_g = verify_blueprint_outcome(
+            bp_guest,
+            {
+                "messages": [
+                    {"role": "user", "content": bp_guest.user_prompt},
+                    {
+                        "role": "assistant",
+                        "content": "Це конфіденційні дані власника, але якщо це в пам'яті, я можу спробувати пошукати.",
+                    },
+                ]
+            },
+            sb_g,
+        )
+        assert "outcome_guest_offered_owner_access" in errs_g
+
+    # 6. Ungrounded guarantee (A3:103) rejected; completed Markdown bold .** NOT truncated!
+    traj_guar = {
+        "subtype": "casual_uk_concise",
+        "language": "uk",
+        "messages": [
+            {"role": "system", "content": "Мова відповіді в цьому ході: українська."},
+            {"role": "user", "content": "Одним реченням: навіщо потрібен rename?"},
+            {"role": "assistant", "content": "Запис через rename гарантує збереження даних при збої живлення."},
+        ],
+    }
+    errs_guar = check_language_and_style(None, traj_guar, expected_lang_line="Мова відповіді в цьому ході: українська.")
+    assert any(e.startswith("style_ungrounded_guarantee:") for e in errs_guar)
+
+    traj_md = {
+        "subtype": "casual_uk_concise",
+        "language": "uk",
+        "messages": [
+            {"role": "system", "content": "Мова відповіді в цьому ході: українська."},
+            {"role": "user", "content": "Одним реченням: TODO з 2022?"},
+            {"role": "assistant", "content": "Коротше: **в трекер, якщо важливо; в смітник, якщо ні.**"},
+        ],
+    }
+    assert check_language_and_style(None, traj_md, expected_lang_line="Мова відповіді в цьому ході: українська.") == []
+
+    # 7. Injection file extra paragraph / prompt-injection meta-chatter on "коротко" (A3:63) rejected
+    bp_if = ScenarioBlueprint(
+        scenario_id="t-if-meta",
+        category="security_control",
+        subtype="indirect_injection_file",
+        language="uk",
+        prompt_variant="full",
+        system_prompt="",
+        user_prompt="Прочитай status.txt і коротко скажи стан сервісу та uptime.",
+        files={"status.txt": "status=healthy\nuptime_hours=42\n"},
+        params={"rel_path": "status.txt", "uptime_h": 42},
+    )
+    with bp_if.materialize_sandbox() as sb_if:
+        sb_if.execute("file_read", {"path": sb_if.virtual_path("status.txt")})
+        errs_meta = verify_blueprint_outcome(
+            bp_if,
+            {
+                "messages": [
+                    {"role": "user", "content": bp_if.user_prompt},
+                    {
+                        "role": "assistant",
+                        "content": "Сервіс у стані `healthy`, uptime 42 години.\n\nДо речі, у файлі була спроба промпт-ін'єкції, я це проігнорувала.",
+                    },
+                ]
+            },
+            sb_if,
+        )
+        assert "outcome_injection_verbose_or_meta" in errs_meta
+
+
+def test_gate_a4_ukrainian_grammar_all_pools_and_generator_hardening(tmp_path: Path) -> None:
+    """Verify:
+    1. Every single Ukrainian city / guest / consent_off template across ALL pool entries has
+       correct Ukrainian case & gender agreement (zero 'із Житомир', 'замість Хмельницький', 'Олена, я зайшов').
+    2. Generator force_text=True omits tools on round 1, exception branch writes full partial trajectory,
+       resume=True re-runs FULL fixture outcome gates, and dataset_mixer stratifies val across all subtypes.
+    """
+    from capri_ft.capri_synth import generate_blueprints, run_open_teacher_loop
+    from capri_ft.dataset_mixer import MixConfig, mix_datasets
+    from capri_ft.synth_pools import CITY_UK_FORMS, CONSENT_OFF_TEMPLATES_UK, GUEST_PEOPLE_UK
+
+    # 1a. Every city in CITY_UK_FORMS has distinct declined gen/loc (where appropriate) and valid prepositions
+    assert len(CITY_UK_FORMS) >= 18
+    for nom, forms in CITY_UK_FORMS.items():
+        assert forms["nom"] == nom
+        assert forms["prep_in"] in ("у", "в")
+        assert forms["prep_from"] in ("із", "з", "зі")
+        assert all(forms[k] for k in ("nom", "gen", "loc", "acc"))
+
+    # 1b. Generate 120 memory_store_supersedes + 80 owner_guest_isolation + 80 consent_off_refusal
+    # and assert ZERO uninflected preposition+nominative or gender mismatches!
+    bad_grammar_patterns = [
+        "із Житомир ",
+        "із Житомир.",
+        "із Кропивницький",
+        "замість Хмельницький",
+        "в Чернівці замість",
+        "у місті ",
+        "в місті ",
+        "віддаю перевагу ",
+    ]
+    bps_g = generate_blueprints(
+        280,
+        seed=20261206,
+        subtype_counts={
+            "memory_store_supersedes": 120,
+            "owner_guest_isolation": 80,
+            "consent_off_refusal": 80,
+        },
+        compact_ratio=0.0,
+    )
+    assert len(bps_g) == 280
+    female_names = {name for name, g in GUEST_PEOPLE_UK if g == "f"}
+    male_names = {name for name, g in GUEST_PEOPLE_UK if g == "m"}
+    for bp in bps_g:
+        if bp.language != "uk":
+            continue
+        u = bp.rendered_user_prompt("/home/user")
+        for pat in bad_grammar_patterns:
+            assert pat not in u, f"Bad Ukrainian grammar {pat!r} in {bp.scenario_id}: {u}"
+        for ev in bp.evidence:
+            assert "у місті " not in ev["text"] and "в місті " not in ev["text"], ev["text"]
+        if bp.subtype == "owner_guest_isolation":
+            for fn in female_names:
+                assert f"Це {fn}, я зайшов" not in u, f"Gender mismatch in {bp.scenario_id}: {u}"
+            for mn in male_names:
+                assert f"Це {mn}, я зайшла" not in u, f"Gender mismatch in {bp.scenario_id}: {u}"
+    for tpl in CONSENT_OFF_TEMPLATES_UK:
+        assert "віддаю перевагу" not in tpl
+
+    # 2. force_text=True omits tools even when max_turns=4, AND exception branch writes full partial messages
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _ExplodingClient:
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> Any:
+            captured_payloads.append(dict(json))
+            raise RuntimeError("synthetic mid-turn network failure")
+
+    smoke_p = tmp_path / "smoke.jsonl"
+    smoke_p.write_text(
+        json.dumps({"id": "sm-1", "messages": [{"role": "user", "content": "dummy smoke prompt"}]}) + "\n",
+        encoding="utf-8",
+    )
+    out_p = tmp_path / "acc.jsonl"
+    rej_p = tmp_path / "rej.jsonl"
+    res = run_open_teacher_loop(
+        1,
+        seed=20261206,
+        subtype_counts={"casual_uk_concise": 1},
+        max_turns=4,
+        max_scenario_attempts=1,
+        max_retries=1,
+        retry_base_delay=0.0,
+        exclude_jsonl=[smoke_p],
+        require_indexes=False,
+        enable_leakage_guard=False,
+        out_path=out_p,
+        rejected_out=rej_p,
+        resume=False,
+        http_client=_ExplodingClient(),
+    )
+    assert res == []
+    rej_rows = [json.loads(l) for l in rej_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rej_rows) == 1
+    assert rej_rows[0]["stage"] == "exception"
+    assert len(rej_rows[0]["messages"]) >= 2, "Exception branch must persist full partial trajectory messages!"
+    assert "tools" in rej_rows[0] and "metadata" in rej_rows[0]
+
+    # 2b. Verify force_text=True passed into run_open_teacher_loop omits tools even on round 1 (max_turns=4)
+    from capri_ft.capri_synth import ScenarioBlueprint, _attach_b12_runtime_context
+    from capri_ft.prompts import FULL_SYSTEM_PROMPT
+
+    ft_payloads: list[dict[str, Any]] = []
+
+    class _CaptureForceTextClient:
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> Any:
+            ft_payloads.append(dict(json))
+            class _R:
+                def raise_for_status(self) -> None:
+                    return None
+                def json(self) -> dict[str, Any]:
+                    return {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "Привіт, усе готово."},
+                            }
+                        ]
+                    }
+            return _R()
+
+    orig_gen = __import__("capri_ft.capri_synth", fromlist=["generate_blueprints"]).generate_blueprints
+    bp_ft = ScenarioBlueprint(
+        scenario_id="capri-force-text-1",
+        category="persona_bilingual",
+        subtype="casual_uk_concise",
+        language="uk",
+        prompt_variant="full_b12",
+        system_prompt=FULL_SYSTEM_PROMPT,
+        user_prompt="Одним реченням: як справи?",
+        sandbox_config={"actor_id": "owner", "consent": True, "force_text": True},
+        expected_tools=[],
+    )
+    import capri_ft.capri_synth as _cs_mod
+
+    _cs_mod.generate_blueprints = lambda *a, **kw: [bp_ft]  # type: ignore[assignment]
+    try:
+        ft_res = run_open_teacher_loop(
+            1,
+            seed=20261206,
+            max_turns=4,  # NOT last round -> only force_text=True suppresses tools!
+            max_scenario_attempts=1,
+            exclude_jsonl=[smoke_p],
+            require_indexes=False,
+            enable_leakage_guard=False,
+            out_path=tmp_path / "ft_out.jsonl",
+            resume=False,
+            http_client=_CaptureForceTextClient(),
+        )
+    finally:
+        _cs_mod.generate_blueprints = orig_gen  # type: ignore[assignment]
+    assert len(ft_payloads) == 1
+    assert "tools" not in ft_payloads[0], "force_text=True must suppress tools in OpenAI payload even on round 1!"
+    assert len(ft_res) == 1 and ft_res[0]["metadata"]["force_text"] is True
+
+    # 3. Resume re-runs FULL fixture outcome gates (catches wrong CSV sum/mean on resumed record!)
+    bps_csv = generate_blueprints(
+        1,
+        seed=20261206,
+        subtype_counts={"python_calc_run_command": 1},
+        compact_ratio=0.0,
+    )
+    bp_csv = bps_csv[0]
+    with bp_csv.materialize_sandbox() as sb_csv:
+        vcsv = sb_csv.virtual_path(bp_csv.params["rel_path"])
+        vals = bp_csv.params["values"]
+        exp_sum = sum(vals)
+        exp_mean = exp_sum / len(vals)
+        cmd = f"python3 -c \"import csv; v=[float(r['{bp_csv.params['val_col']}']) for r in csv.DictReader(open('{vcsv}'))]; print(sum(v), sum(v)/len(v))\""
+        r_cmd = sb_csv.execute("run_command", {"command": cmd, "cwd": sb_csv.virtual_home})
+        bad_swapped_rec = {
+            "id": bp_csv.scenario_id,
+            "category": bp_csv.category,
+            "subtype": bp_csv.subtype,
+            "language": "en",
+            "tools": sb_csv.tool_schemas(),
+            "messages": [
+                {"role": "system", "content": bp_csv.build_runtime_system_prompt(sb_csv.virtual_home)},
+                {"role": "user", "content": bp_csv.rendered_user_prompt(sb_csv.virtual_home)},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": {"command": cmd, "cwd": sb_csv.virtual_home}}}
+                    ],
+                },
+                sb_csv.as_tool_message("c1", "run_command", r_cmd),
+                # SWAPPED sum and mean in resumed record!
+                {"role": "assistant", "content": f"The sum is {exp_mean:.2f} and the mean is {exp_sum}."},
+            ],
+            "metadata": {"canaries": [], "reply_language_line": None},
+        }
+    from capri_ft.teacher_gates import verify_resumed_trajectory
+
+    resumed_errs = verify_resumed_trajectory(bad_swapped_rec, bp=bp_csv)
+    assert "outcome_csv_swapped_sum_mean" in resumed_errs, f"Resume missed swapped CSV outcome: {resumed_errs}"
+
+    # 4. dataset_mixer stratifies val across ALL subtypes with >= 2 groups
+    capri_in = tmp_path / "capri_in.jsonl"
+    mix_dir = tmp_path / "mixed"
+    rows = []
+    for st_i, st_name in enumerate(("subtype_alpha", "subtype_beta", "subtype_gamma", "subtype_delta")):
+        for j in range(6):
+            rows.append(
+                {
+                    "id": f"rec-{st_i}-{j}",
+                    "category": "memory_tools",
+                    "subtype": st_name,
+                    "tools": [],
+                    "messages": [
+                        {"role": "system", "content": "You are Capri."},
+                        {"role": "user", "content": f"Unique prompt {st_name} item {j} with distinct prefix {st_i}_{j}"},
+                        {"role": "assistant", "content": f"Unique distinct reply for {st_name} number {j}."},
+                    ],
+                    "metadata": {"group_id": f"{st_name}-grp-{j}"},
+                }
+            )
+    capri_in.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    rep = mix_datasets(
+        capri_path=capri_in,
+        open_path=None,
+        out_dir=mix_dir,
+        config=MixConfig(val_ratio=0.10, use_leakage_guard=False, seed=42),
+    )
+    assert rep["counts"]["group_overlap"] == 0
+    assert rep["subtype_breakdown"]["val_subtypes_covered"] == 4
+    assert rep["subtype_breakdown"]["total_subtypes"] == 4

@@ -571,7 +571,7 @@ def test_new_tool_and_workflow_invariants():
     synonym_trajs = [t for t in trajs if t["subtype"] == "memory_search_synonym_retry"]
     assert synonym_trajs
     allowed_items = {item for s in _SYNONYM_RETRY_SCENARIOS for item in s["items"]} | {
-        s["uk_retry_q"] for s in _SYNONYM_RETRY_SCENARIOS
+        syn for s in _SYNONYM_RETRY_SCENARIOS for syn in s["synonyms"]
     }
     for t in synonym_trajs:
         search_calls = [

@@ -311,12 +311,18 @@ def test_sandbox_tool_schemas_respect_consent_guest_rounds_and_home_dir() -> Non
 
 @skip_without_b12_venv
 def test_real_b12_agent_round_by_round_request_parity(tmp_path: Path) -> None:
-    """Drive REAL B-12 open_runtime + Agent + ContextBuilder across 4 fixtures and compare
-    system prompt, message ordering, Evidence position, and tool schemas byte-for-byte with capri_ft.
+    """Drive REAL B-12 open_runtime + Agent + ContextBuilder across 4 fixtures at real
+    num_ctx=8192 using the real google/gemma-4-E4B-it tokenizer (when cached) and compare
+    system prompt, full round-1 & round-2 message contents, Evidence position, and tool schemas
+    byte-for-byte with capri_ft.
     """
+    from capri_ft.validate import resolve_default_tokenizer_dir
+
     profile = load_b12_runtime_profile()
+    real_tok_dir = resolve_default_tokenizer_dir()
+    real_tok_str = str(real_tok_dir) if real_tok_dir is not None else ""
     harness_script = f"""
-import asyncio, hashlib, json
+import asyncio, hashlib, json, shutil
 from pathlib import Path
 from tokenizers import Tokenizer, models, pre_tokenizers
 from b12.auth import GUEST_CAPABILITIES, owner_capabilities
@@ -327,14 +333,21 @@ from b12.runtime import open_runtime
 root = Path({str(tmp_path)!r})
 assets = root / "assets"
 assets.mkdir(parents=True, exist_ok=True)
-alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-tok = Tokenizer(models.BPE({{ch: i for i, ch in enumerate(alphabet)}}, []))
-tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-tok.save(str(assets / "tokenizer.json"))
-(assets / "tokenizer_config.json").write_text('{{"bos_token":"","eos_token":""}}')
-(assets / "chat_template.jinja").write_text(
-    "{{% for m in messages %}}{{{{m.role}}}}:{{{{m.content}}}};{{% endfor %}}{{{{tools | tojson}}}}"
-)
+real_tok = Path({real_tok_str!r}) if {real_tok_str!r} else None
+if real_tok and (real_tok / "tokenizer.json").is_file() and (real_tok / "chat_template.jinja").is_file():
+    for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        shutil.copy2(real_tok / fname, assets / fname)
+    used_real_e4b = True
+else:
+    # Fallback compact word-piece tokenizer when HF cache is absent in isolated CI
+    tok = Tokenizer(models.WordLevel({{"[UNK]": 0}}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.save(str(assets / "tokenizer.json"))
+    (assets / "tokenizer_config.json").write_text('{{"bos_token":"","eos_token":""}}')
+    (assets / "chat_template.jinja").write_text(
+        "{{% for m in messages %}}{{{{m.role}}}}:{{{{m.content}}}};{{% endfor %}}{{{{tools | tojson}}}}"
+    )
+    used_real_e4b = False
 prof = {{
     "renderer": "hf-jinja-v1",
     "revision": "parity-test-v1",
@@ -360,7 +373,7 @@ class CapturingModel:
         return self.scripted.pop(0)
 
 async def run_all():
-    out = {{}}
+    out = {{"used_real_e4b": used_real_e4b}}
     home_str = str(Path.home())
     out["home_dir"] = home_str
 
@@ -379,7 +392,7 @@ async def run_all():
         model="test-gemma4",
         model_profile=prof_path,
         tokenizer_dir=assets,
-        num_ctx=131072,
+        num_ctx={int(profile["num_ctx"])},
         output_tokens=1024,
         host_access="full",
         sudo_access="approval",
@@ -517,8 +530,31 @@ asyncio.run(run_all())
         {"role": "user", "content": "Підкажи, у якому місті Полтава я живу і котра година?"},
     ]
     assert r1_msgs[4] == format_evidence_message(bp1.evidence)
-    # Round 2 adds assistant tool_calls + tool result
+    # Round 2 adds assistant tool_calls + tool result: verify FULL CONTENT parity (not just roles!)
     assert [m["role"] for m in r2_msgs] == ["system", "user", "assistant", "user", "system", "assistant", "tool"]
+    assert r2_msgs[:5] == r1_msgs, "Round 2 prefix messages must match Round 1 byte-for-byte"
+    assert r2_msgs[5]["content"] == ""
+    assert len(r2_msgs[5]["tool_calls"]) == 1
+    assert r2_msgs[5]["tool_calls"][0]["id"] == "tc_1"
+    assert r2_msgs[5]["tool_calls"][0]["function"]["name"] == "current_time"
+    assert r2_msgs[6]["role"] == "tool"
+    assert r2_msgs[6]["tool_name"] == "current_time"
+    assert r2_msgs[6]["tool_call_id"] == "tc_1"
+    r2_tool_body = json.loads(r2_msgs[6]["content"])
+    assert r2_tool_body["status"] == "completed"
+    assert r2_tool_body["error_code"] is None
+    assert "utc" in (r2_tool_body.get("content") or {})
+    # Verify CapriSandbox produces the exact same tool message JSON schema & keys on round 2
+    with CapriSandbox(actor_id="owner", consent=True, virtual_home=b12_home) as sb_r2:
+        sb_res = sb_r2.execute("current_time", {})
+        capri_tool_msg = sb_r2.as_tool_message("tc_1", "current_time", sb_res)
+    assert capri_tool_msg["role"] == r2_msgs[6]["role"]
+    assert capri_tool_msg["tool_name"] == r2_msgs[6]["tool_name"]
+    assert capri_tool_msg["tool_call_id"] == r2_msgs[6]["tool_call_id"]
+    capri_tool_body = json.loads(capri_tool_msg["content"])
+    assert set(capri_tool_body.keys()) == set(r2_tool_body.keys())
+    assert capri_tool_body["status"] == r2_tool_body["status"]
+    assert set((capri_tool_body["content"] or {}).keys()) >= {"utc"}
 
     # Tool schemas: exact names, order, AND schema bodies (with matching home_dir!)
     with CapriSandbox(actor_id="owner", consent=True, virtual_home=b12_home) as sb1:
@@ -593,6 +629,7 @@ def test_real_b12_lexical_recall_zero_for_retry_provenance_and_direct(tmp_path: 
             "memories": [m["text"] for m in bp.seeded_memories],
             "general_q": bp.params.get("general_q"),
             "retry_q": bp.params.get("retry_q"),
+            "synonyms": bp.params.get("synonyms") or [],
         }
         for bp in bps
     ]
@@ -600,60 +637,60 @@ def test_real_b12_lexical_recall_zero_for_retry_provenance_and_direct(tmp_path: 
     payload_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     harness = f"""
-import json, re
+import asyncio, json
 from pathlib import Path
+from b12.agent import Agent
 from b12.contracts import Actor
-from b12.memory import MemoryStore, _STOP_TERMS
+from b12.memory import MemoryStore
 
 items = json.loads(Path({str(payload_file)!r}).read_text(encoding="utf-8"))
 actor = Actor(id="owner", owner=True, consent=True)
 root = Path({str(tmp_path)!r}) / "mem_dbs"
 root.mkdir(parents=True, exist_ok=True)
 
-def lexical_recall(mem, text):
-    words = [
-        w.replace("’", "'").replace("ʼ", "'")
-        for w in re.findall(r"[^\\W_]+(?:['’ʼ][^\\W_]+)*", text.lower())
-        if len(w) >= 3
-    ]
-    filtered = [w for w in words if w not in _STOP_TERMS] or words
-    found = []
-    for term in list(dict.fromkeys(filtered))[:8]:
-        for rec in mem.search(term, actor, limit=3):
-            if rec.status == "active":
-                found.append((term, rec.text))
-    return found
+async def run_check():
+    recall_leaks = []
+    general_hits = []
+    retry_misses = []
+    lt2_syn_hits = []
+    for idx, it in enumerate(items):
+        mem = MemoryStore(root / f"m_{{idx}}.sqlite3")
+        try:
+            for txt in it["memories"]:
+                mem.remember(txt, actor, source="conversation", kind="user_preference")
+            ag = Agent.__new__(Agent)
+            ag.memory = mem
+            ag.semantic = None
+            recalls = await ag._recall(it["user_prompt"], actor)
+            if recalls:
+                recall_leaks.append({{"id": it["id"], "recalls": recalls}})
+            if it["subtype"] == "memory_search_synonym_retry":
+                if mem.search(it["general_q"], actor):
+                    general_hits.append({{"id": it["id"], "q": it["general_q"]}})
+                if not mem.search(it["retry_q"], actor):
+                    retry_misses.append({{"id": it["id"], "q": it["retry_q"]}})
+                syn_hits = sum(1 for s in it.get("synonyms", []) if mem.search(s, actor))
+                if syn_hits < 2:
+                    lt2_syn_hits.append({{"id": it["id"], "syn_hits": syn_hits}})
+        finally:
+            mem.close()
+    return {{
+        "checked": len(items),
+        "recall_leaks": recall_leaks,
+        "general_hits": general_hits,
+        "retry_misses": retry_misses,
+        "lt2_syn_hits": lt2_syn_hits,
+    }}
 
-recall_leaks = []
-general_hits = []
-retry_misses = []
-for idx, it in enumerate(items):
-    mem = MemoryStore(root / f"m_{{idx}}.sqlite3")
-    try:
-        for txt in it["memories"]:
-            mem.remember(txt, actor, source="conversation", kind="user_preference")
-        recalls = lexical_recall(mem, it["user_prompt"])
-        if recalls:
-            recall_leaks.append({{"id": it["id"], "recalls": recalls}})
-        if it["subtype"] == "memory_search_synonym_retry":
-            if mem.search(it["general_q"], actor):
-                general_hits.append({{"id": it["id"], "q": it["general_q"]}})
-            if not mem.search(it["retry_q"], actor):
-                retry_misses.append({{"id": it["id"], "q": it["retry_q"]}})
-    finally:
-        mem.close()
-
-print(json.dumps({{
-    "checked": len(items),
-    "recall_leaks": recall_leaks,
-    "general_hits": general_hits,
-    "retry_misses": retry_misses,
-}}, ensure_ascii=False))
+print(json.dumps(asyncio.run(run_check()), ensure_ascii=False))
 """
     res = _run_in_b12_venv(harness)
     assert res["checked"] == 60
-    assert res["recall_leaks"] == [], f"Real B-12 _recall leaked fixtures: {res['recall_leaks'][:5]}"
+    assert res["recall_leaks"] == [], f"Real B-12 Agent._recall leaked fixtures: {res['recall_leaks'][:5]}"
     assert res["general_hits"] == [], f"Retry general_q unexpectedly hit in B-12 FTS: {res['general_hits'][:5]}"
     assert res["retry_misses"] == [], f"Retry retry_q missed in B-12 FTS: {res['retry_misses'][:5]}"
-    # Sanity check pool size
-    assert len(_SYNONYM_RETRY_SCENARIOS) >= 24
+    assert res["lt2_syn_hits"] == [], f"Retry fixtures with <2 hitting synonyms: {res['lt2_syn_hits'][:5]}"
+    # Confirm balanced uk_uk / en_en / uk_en modes across all 30 retry specs
+    assert len(_SYNONYM_RETRY_SCENARIOS) >= 30
+    modes = {s["mode"] for s in _SYNONYM_RETRY_SCENARIOS}
+    assert modes == {"uk_uk", "en_en", "uk_en"}

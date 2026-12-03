@@ -42,7 +42,11 @@ from capri_ft.prompts import (
     REPLY_LANGUAGE_EN,
     REPLY_LANGUAGE_UK,
 )
-from capri_ft.teacher_gates import strip_code_and_paths
+from capri_ft.teacher_gates import (
+    find_ungrounded_guarantees,
+    has_short_extra_paragraph,
+    strip_code_and_paths,
+)
 from capri_ft.validate import DEFAULT_MAX_TOKENS, describe_tokenizer_assets, validate_sft_example
 
 _WORD_RE = re.compile(r"[0-9A-Za-zА-Яа-яІіЇїЄєҐґ']+|[.,!?;:]", re.UNICODE)
@@ -262,6 +266,8 @@ def analyze_records(
     leakage_hits = 0
     leakage_samples: list[dict[str, Any]] = []
     canary_leaks = 0
+    guarantee_lint_samples: list[dict[str, Any]] = []
+    short_extra_para_samples: list[dict[str, Any]] = []
 
     by_subtype: dict[str, list[dict[str, Any]]] = defaultdict(list)
     lang_counts: Counter[str] = Counter()
@@ -324,6 +330,22 @@ def analyze_records(
                     )
 
         reply = extract_final_assistant_reply(rec)
+        user_turns_txt = [
+            str(m.get("content") or "")
+            for m in msgs
+            if isinstance(m, dict) and m.get("role") == "user"
+        ]
+        last_user_txt = user_turns_txt[-1] if user_turns_txt else ""
+        tool_ctx_txt = "\n".join(
+            str(m.get("content") or "")
+            for m in msgs
+            if isinstance(m, dict) and m.get("role") in ("user", "tool")
+        )
+        guar = find_ungrounded_guarantees(reply, allowed_context=tool_ctx_txt)
+        if guar:
+            guarantee_lint_samples.append({"id": rec.get("id"), "subtype": rec.get("subtype"), "terms": guar})
+        if has_short_extra_paragraph(last_user_txt, reply):
+            short_extra_para_samples.append({"id": rec.get("id"), "subtype": rec.get("subtype")})
         lang_counts[detect_reply_language(reply, strip_code=False)] += 1
         prose_lang_counts[detect_reply_language(reply, strip_code=True)] += 1
         canaries = (rec.get("metadata") or {}).get("canaries") or []
@@ -420,6 +442,12 @@ def analyze_records(
         },
         "smoke_overlap": smoke_overlap,
         "canary_leaks": canary_leaks,
+        "lint_counters": {
+            "ungrounded_guarantee_count": len(guarantee_lint_samples),
+            "ungrounded_guarantee_samples": guarantee_lint_samples[:10],
+            "short_extra_paragraph_count": len(short_extra_para_samples),
+            "short_extra_paragraph_samples": short_extra_para_samples[:10],
+        },
         "overall_diversity": {
             "unique_reply_skeletons": len(set(all_skeletons)),
             "distinct_2": compute_distinct_2(all_replies),

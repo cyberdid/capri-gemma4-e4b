@@ -404,11 +404,11 @@ def _stratified_grouped_split(
         rng.shuffle(train_all)
         return train_all, [], len(groups_by_key), 0
 
-    # Assign each group to its majority (origin, category) stratum.
+    # Assign each group to its majority (origin, subtype_or_category) stratum so val covers EVERY subtype.
     stratum_groups: dict[str, list[tuple[str, list[_PreparedRecord]]]] = defaultdict(list)
     for gkey in sorted(groups_by_key):
         members = groups_by_key[gkey]
-        stratum_counts = Counter(f"{m.origin}:{m.category}" for m in members)
+        stratum_counts = Counter(f"{m.origin}:{m.subtype_or_category}" for m in members)
         majority_stratum = min(stratum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
         stratum_groups[majority_stratum].append((gkey, members))
 
@@ -423,10 +423,9 @@ def _stratified_grouped_split(
             continue
 
         stratum_total = sum(len(members) for _, members in grp_list)
-        target_val = int(stratum_total * val_ratio + 0.5)
-        if target_val <= 0:
-            train_groups.extend(grp_list)
-            continue
+        target_val = max(1, int(stratum_total * val_ratio + 0.5))
+        # Sort smallest-first after deterministic tie shuffle so val coverage stays near val_ratio
+        grp_list.sort(key=lambda pair: len(pair[1]))
 
         val_count = 0
         remaining_train = len(grp_list)
@@ -773,6 +772,13 @@ def mix_datasets(
                 "capri": dict(sorted(Counter(item.category for item in capri_kept).items())),
                 "open": dict(sorted(Counter(item.category for item in open_kept).items())),
             },
+        },
+        "subtype_breakdown": {
+            "total": dict(sorted(Counter(item.subtype_or_category for item in combined).items())),
+            "train": dict(sorted(Counter(item.subtype_or_category for item in train_items).items())),
+            "val": dict(sorted(Counter(item.subtype_or_category for item in val_items).items())),
+            "total_subtypes": len({item.subtype_or_category for item in combined}),
+            "val_subtypes_covered": len({item.subtype_or_category for item in val_items}),
         },
     }
 
