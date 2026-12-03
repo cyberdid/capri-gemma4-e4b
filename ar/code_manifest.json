@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "git_commit": "e12094d9d1a96d12bc5c79c33a18557f5985f6f8",
+  "hf_model_id": "google/gemma-4-E4B-it",
+  "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+  "tokenizer_sha256": {
+    "tokenizer.json": "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc",
+    "tokenizer_config.json": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+    "chat_template.jinja": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5"
+  },
+  "files": {
+    "ar/__init__.py": "eb00b1b15715780090bbd85e95372658c06a913e568075ffa159458beefedb35",
+    "ar/recipe_schema.py": "186d075871911641a08b6c666bdcf789a824a32ca04ad9a695ba7a0131a91011",
+    "ar/splits.py": "01b357d4466c0fa5ec4a09c3066add196d8e366062e48898f3be2f22b7d33165",
+    "ar/splits_manifest.json": "b29872c8d4a06582392b57fda755a4008ffc1f08bf5f9ac27c0f18392186d8df",
+    "ar/score.py": "73c3c4a609eeea9e1618d24752cef2251da784cfb76d8413c3c68b5752f5c467",
+    "ar/run_trial.py": "bc0d6a2e0ce9a06dd36665c11ab15acc8736a0c9785d2a9d708c58ec80f4c520",
+    "ar/colab_queue_driver.py": "08b9131b74ca53cb5e90f4d4db4aa7c415b4a130ce9377ed15376eb95a73f4cf",
+    "ar/run_autoresearch.sh": "6f8cec8136811a70f97096a00c14f8cdf945cc374ec5f585b5bb0f473bcbf644",
+    "ar/build_code_manifest.py": "cf9e50e5f3f0cf3e662db982b0ad57dcb1608a95fa00f732af531c5412a3e1b4",
+    "scripts/run_stage_C.sh": "ad4b29386299ba54562d371e07d0b01e08b6c23253c7fae063c28d48673d2ff6",
+    "train/train_sft_qlora.py": "6d7c4b54aa77047573a486e3f3eb22fff93472f3eda4d775388e0c416368159b",
+    "train/stage_c_driver.py": "6b773930647ca53ee340c42b4c72389ccbcaafd15061552e2f9e4360dc6e5ab8",
+    "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
+    "src/capri_ft/prompts.py": "3ceb08bb49532d9547456cd85a0c5a38cc6a1080ede761109ccf7155482cd201",
+    "src/capri_ft/teacher_gates.py": "0790a9208d725020e574370c43c05bc3788367c01836deebb5ea4b91fc82fe12",
+    "src/capri_ft/validate.py": "52256d4be007eb78fcf1e7d61f738f448c65bf95b70f7e228d8a685fff41d8f7",
+    "src/capri_ft/leakage.py": "55c5c6ffb697c4240eacb1f09a5f2c8eb14f6790db2d991adebb8fd0fbd2055b",
+    "contracts/b12_tools.json": "913687efeece22478deeef9ce34f48fde30116e23c2980912c7cd5b05f9e9d76",
+    "contracts/b12_runtime_strings.json": "f62376b2082d99eebe8b5d9e90db0173121ec872a368027377737ca5518bfa40",
+    "contracts/b12_system_prompt.txt": "4d496346311032b11b0d8713416e25f9045f3382086c45088573490964e65624",
+    "contracts/b12_persona_prompt.txt": "ca6a679239cc1d56a137b353b5ebf088b4da7fcff16f74a00b99b9669885dfc6",
+    "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
+    "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c"
+  },
+  "generated_utc": "2026-12-03T21:49:25Z"
+}
