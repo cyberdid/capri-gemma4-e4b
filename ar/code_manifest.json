@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "0723e22fc3576c0c9e9e507b83326f727e5e4693",
+  "git_commit": "d6c2d78104a0f477fdd367d5c59d4cc43a060da0",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -14,11 +14,11 @@
     "ar/splits.py": "01b357d4466c0fa5ec4a09c3066add196d8e366062e48898f3be2f22b7d33165",
     "ar/splits_manifest.json": "b29872c8d4a06582392b57fda755a4008ffc1f08bf5f9ac27c0f18392186d8df",
     "ar/score.py": "73c3c4a609eeea9e1618d24752cef2251da784cfb76d8413c3c68b5752f5c467",
-    "ar/run_trial.py": "bc0d6a2e0ce9a06dd36665c11ab15acc8736a0c9785d2a9d708c58ec80f4c520",
-    "ar/colab_queue_driver.py": "08b9131b74ca53cb5e90f4d4db4aa7c415b4a130ce9377ed15376eb95a73f4cf",
-    "ar/run_autoresearch.sh": "6f8cec8136811a70f97096a00c14f8cdf945cc374ec5f585b5bb0f473bcbf644",
+    "ar/run_trial.py": "0e818ae69999f0b3914ed0fd2847474452fc0032d80a8153f18cf3e59cd9f7c7",
+    "ar/colab_queue_driver.py": "4b5e38122a1fbf2949fdb59368e844d52d73d47842612f83fe476c7659ffb0ca",
+    "ar/run_autoresearch.sh": "cdbe99bee095e79d0e37e205aae9d066580a37073ea1ac0f59056008d3d4f7ab",
     "ar/build_code_manifest.py": "cf9e50e5f3f0cf3e662db982b0ad57dcb1608a95fa00f732af531c5412a3e1b4",
-    "scripts/run_stage_C.sh": "d247e65c8554e4e051ffe3f8a8fcccfd8beb2faea3947a34b187c17a30435e6d",
+    "scripts/run_stage_C.sh": "849c93349efb7cb097e8651456d8f3b94968daf28a671798ac088fa32359ff5f",
     "train/train_sft_qlora.py": "6d7c4b54aa77047573a486e3f3eb22fff93472f3eda4d775388e0c416368159b",
     "train/stage_c_driver.py": "6b773930647ca53ee340c42b4c72389ccbcaafd15061552e2f9e4360dc6e5ab8",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
@@ -33,5 +33,5 @@
     "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
     "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c"
   },
-  "generated_utc": "2026-12-03T21:51:29Z"
+  "generated_utc": "2026-12-03T22:22:27Z"
 }
