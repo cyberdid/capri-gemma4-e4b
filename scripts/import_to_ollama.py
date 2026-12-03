@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -88,6 +91,33 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def validate_loopback_ollama_url(url: str) -> str:
+    """Enforce that Ollama URL points strictly to a local loopback address (never remote)."""
+    raw = str(url or "").strip().rstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(
+            f"Ollama URL must use http/https loopback endpoint, got scheme {parsed.scheme!r} ({url!r})"
+        )
+    if parsed.username or parsed.password:
+        raise ValueError(f"Ollama loopback URL must not contain credentials: {url!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"Ollama URL missing loopback hostname: {url!r}")
+    if host.lower() != "localhost":
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing non-loopback Ollama host {host!r} (only localhost/127.0.0.0/8/::1 allowed)"
+            ) from exc
+        if not ip.is_loopback:
+            raise ValueError(
+                f"Refusing non-loopback Ollama IP {host!r} (only loopback addresses allowed)"
+            )
+    return raw
 
 
 def detect_channel_leaks(text: str) -> list[str]:
@@ -376,7 +406,8 @@ def run_smoke_tests(
         chat_msg = chat_body.get("message") or {}
         chat_content = str(chat_msg.get("content") or "")
         chat_leaks = detect_channel_leaks(chat_content)
-        chat_ok = bool(chat_content.strip()) and not chat_leaks
+        chat_has_cyrillic = any("\u0400" <= c <= "\u04ff" for c in chat_content)
+        chat_ok = bool(chat_content.strip()) and chat_has_cyrillic and not chat_leaks
 
         # 2. Tool call test + zero <|channel> leak check
         tool_payload = {
@@ -407,8 +438,15 @@ def run_smoke_tests(
             for tc in tool_calls
             if isinstance(tc, dict)
         ]
+        tool_args_ok = (
+            len(tool_calls) == 1
+            and isinstance(tool_calls[0], dict)
+            and isinstance(tool_calls[0].get("function"), dict)
+            and tool_calls[0]["function"].get("name") == "current_time"
+            and tool_calls[0]["function"].get("arguments", {}) == {}
+        )
         tool_leaks = detect_channel_leaks(tool_content)
-        tool_ok = ("current_time" in called_names) and not tool_leaks
+        tool_ok = tool_args_ok and not tool_leaks
 
         # 3. B-12 prompt token calibration check: prompt_eval_count <= local_rendered_count
         if tokenizer_dir is not None:
@@ -546,17 +584,37 @@ def stage_bundle(
     return gguf_local, tok_local
 
 
-def create_ollama_model(model: str, modelfile_content: str) -> None:
-    """Invoke ``ollama create <model> -f <modelfile>``."""
+def create_ollama_model(
+    model: str,
+    modelfile_content: str,
+    *,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+) -> None:
+    """Invoke ``ollama create <model> -f <modelfile>`` pinned to a validated loopback OLLAMA_HOST."""
+    validated_url = validate_loopback_ollama_url(ollama_url)
     if shutil.which("ollama") is None:
         raise RuntimeError("ollama CLI not found on PATH")
     with tempfile.NamedTemporaryFile("w", suffix=".Modelfile", encoding="utf-8", delete=False) as tmp:
         tmp.write(modelfile_content)
         tmp_path = Path(tmp.name)
     try:
-        subprocess.run(["ollama", "create", model, "-f", str(tmp_path)], check=True)
+        env = {**os.environ, "OLLAMA_HOST": validated_url}
+        subprocess.run(["ollama", "create", model, "-f", str(tmp_path)], env=env, check=True)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tf.write(data)
+        tf.flush()
+        os.fsync(tf.fileno())
+        tmp_p = Path(tf.name)
+    os.replace(tmp_p, path)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -672,9 +730,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"=== DRY RUN: Staged tokenizer dir: {asset_root / 'tokenizers' / f'{DEFAULT_MODEL_BASENAME}-{args.tag}'} ===")
         return 0
 
+    validated_ollama_url = validate_loopback_ollama_url(args.ollama_url)
     file_hashes = hash_tokenizer_assets(tok_local)
-    create_ollama_model(model, modelfile)
-    metadata = fetch_ollama_metadata(args.ollama_url, model)
+    create_ollama_model(model, modelfile, ollama_url=validated_ollama_url)
+    metadata = fetch_ollama_metadata(validated_ollama_url, model)
     revision = args.revision or sha256_file(gguf_local)
 
     profile = build_profile_dict(
@@ -688,18 +747,19 @@ def main(argv: list[str] | None = None) -> int:
         inline_reasoning=[],
     )
 
-    profile_out.parent.mkdir(parents=True, exist_ok=True)
-    profile_out.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote calibrated B-12 profile: {profile_out}")
-    print(f"Staged tokenizer bundle: {tok_local}")
-
     if not args.skip_smoke:
-        smoke = run_smoke_tests(args.ollama_url, model, tokenizer_dir=tok_local)
+        smoke = run_smoke_tests(validated_ollama_url, model, tokenizer_dir=tok_local)
         print(json.dumps(smoke, ensure_ascii=False, indent=2))
         if not smoke["passed"]:
-            print("ERROR: Ollama smoke tests failed!", file=sys.stderr)
+            print(
+                "ERROR: Ollama smoke tests failed; B-12 profile NOT published!",
+                file=sys.stderr,
+            )
             return 2
 
+    _atomic_write_json(profile_out, profile)
+    print(f"Wrote calibrated B-12 profile: {profile_out}")
+    print(f"Staged tokenizer bundle: {tok_local}")
     print(f"Successfully imported {model} and verified B-12 deployment profile.")
     return 0
 
