@@ -29,11 +29,11 @@ if [[ -f "${REPO_ROOT}/data/smoke_v01/val.jsonl" ]]; then
   EXTRA_EXCLUDES+=(--exclude-jsonl "${REPO_ROOT}/data/smoke_v01/val.jsonl")
 fi
 
+# Open anchor policy for v1: DO NOT auto-inject data/open_smoke.jsonl (100/100 rows overlap smoke_v01).
+# Default open anchor = 0 unless CAPRI_OPEN_ANCHOR_JSONL is explicitly set to a clean non-smoke source.
 OPEN_ARGS=()
 if [[ -n "${CAPRI_OPEN_ANCHOR_JSONL:-}" && -f "${CAPRI_OPEN_ANCHOR_JSONL}" ]]; then
   OPEN_ARGS+=(--open-jsonl "${CAPRI_OPEN_ANCHOR_JSONL}")
-elif [[ -f "${REPO_ROOT}/data/open_smoke.jsonl" ]]; then
-  OPEN_ARGS+=(--open-jsonl "${REPO_ROOT}/data/open_smoke.jsonl")
 fi
 
 MANIFEST_ARGS=()

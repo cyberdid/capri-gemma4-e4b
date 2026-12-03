@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -65,6 +66,8 @@ class ExportGGUFConfig:
     keep_intermediate_gguf: bool
     skip_gcs_upload: bool
     dry_run: bool
+    require_best_checkpoint: bool = True
+    device_map: str = "auto"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,6 +129,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate arguments and print planned export steps without GPU or llama.cpp.",
     )
+    parser.add_argument(
+        "--allow-unverified-checkpoint",
+        action="store_true",
+        help="Allow exporting an adapter without a confirmed best checkpoint & eval_loss in training_manifest.json.",
+    )
+    parser.add_argument(
+        "--device-map",
+        default="auto",
+        help="Transformers device_map for base model load (default: auto; use 'cpu' for CPU tests).",
+    )
     return parser
 
 
@@ -153,7 +166,52 @@ def parse_args(argv: Sequence[str] | None = None) -> ExportGGUFConfig:
         keep_intermediate_gguf=args.keep_intermediate_gguf,
         skip_gcs_upload=args.skip_gcs_upload,
         dry_run=args.dry_run,
+        require_best_checkpoint=not args.allow_unverified_checkpoint,
+        device_map=args.device_map,
     )
+
+
+def validate_adapter_for_export(
+    adapter_dir: Path,
+    *,
+    require_best_checkpoint: bool = True,
+    require_checkpoint_path_exists: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed gate verifying adapter directory + confirmed best checkpoint & eval_loss."""
+    manifest_path = adapter_dir / "training_manifest.json"
+    if not manifest_path.is_file():
+        if require_best_checkpoint:
+            raise ValueError(
+                f"Refusing to export adapter without training_manifest.json at {manifest_path}"
+            )
+        return {}
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    if require_best_checkpoint:
+        if not manifest.get("lm_only_lora_verified"):
+            errors.append("missing_lm_only_lora_verified")
+        best_ckpt = manifest.get("best_model_checkpoint")
+        if not isinstance(best_ckpt, str) or not best_ckpt.strip():
+            errors.append("missing_best_model_checkpoint")
+        elif require_checkpoint_path_exists and not Path(best_ckpt).exists():
+            errors.append(f"best_model_checkpoint_path_missing:{best_ckpt}")
+        best_eval = manifest.get("best_eval_loss")
+        if best_eval is None or isinstance(best_eval, bool):
+            errors.append("missing_best_eval_loss")
+        else:
+            try:
+                if not math.isfinite(float(best_eval)):
+                    errors.append("non_finite_best_eval_loss")
+            except (TypeError, ValueError):
+                errors.append("invalid_best_eval_loss")
+
+    if errors:
+        raise ValueError(
+            "Refusing to export unverified adapter checkpoint (fail-closed): "
+            + ", ".join(errors)
+        )
+    return manifest
 
 
 def gcs_cp(src: str, dst: str, recursive: bool = False) -> None:
@@ -310,7 +368,7 @@ def run_dry_run(cfg: ExportGGUFConfig) -> dict[str, Any]:
 def run_export(cfg: ExportGGUFConfig) -> Path:
     import torch
     from peft import PeftModel
-    from transformers import AutoModelForMultimodalLM, AutoProcessor
+    from transformers import AutoModelForMultimodalLM, AutoProcessor, AutoTokenizer
 
     t0 = time.monotonic()
     out_dir = Path(cfg.output_dir)
@@ -319,10 +377,12 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Resolve adapter locally (pull from GCS if needed)
+    # 1. Resolve adapter locally (pull from GCS if needed) and enforce confirmed best checkpoint
     adapter_local: Path | None = None
+    adapter_pulled_from_gcs = False
     if cfg.adapter_path:
         if cfg.adapter_path.startswith("gs://"):
+            adapter_pulled_from_gcs = True
             adapter_local = out_dir / "_adapter_download"
             adapter_local.mkdir(parents=True, exist_ok=True)
             gcs_cp(cfg.adapter_path.rstrip("/") + "/*", str(adapter_local), recursive=True)
@@ -330,13 +390,20 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
             adapter_local = Path(cfg.adapter_path)
             if not adapter_local.exists():
                 raise FileNotFoundError(f"Adapter path not found: {cfg.adapter_path}")
+        validate_adapter_for_export(
+            adapter_local,
+            require_best_checkpoint=cfg.require_best_checkpoint,
+            require_checkpoint_path_exists=not adapter_pulled_from_gcs,
+        )
 
     # 2. Load BF16 base (+ merge LoRA when adapter_path is provided)
-    print(f"[EXPORT] Loading BF16 base model: {cfg.base_model}")
+    print(f"[EXPORT] Loading BF16 base model: {cfg.base_model} (device_map={cfg.device_map})")
+    load_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
+    if cfg.device_map and cfg.device_map != "cpu":
+        load_kwargs["device_map"] = cfg.device_map
     base_model = AutoModelForMultimodalLM.from_pretrained(
         cfg.base_model,
-        dtype=torch.bfloat16,
-        device_map="auto",
+        **load_kwargs,
     )
     peft_model = None
     if adapter_local is not None:
@@ -350,12 +417,24 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
     merged_dir.mkdir(parents=True, exist_ok=True)
     merged_model.save_pretrained(str(merged_dir), safe_serialization=True)
 
-    processor = AutoProcessor.from_pretrained(
+    proc_src = (
         str(adapter_local)
         if adapter_local is not None and (adapter_local / "tokenizer.json").exists()
         else cfg.base_model
     )
+    try:
+        processor = AutoProcessor.from_pretrained(proc_src)
+    except OSError:
+        try:
+            processor = AutoProcessor.from_pretrained(cfg.base_model)
+        except OSError:
+            processor = AutoTokenizer.from_pretrained(proc_src)
     processor.save_pretrained(str(merged_dir))
+    # Preserve canonical chat_template.jinja if tokenizer.save_pretrained omits standalone file
+    for src_dir in (adapter_local, Path(cfg.base_model)):
+        if src_dir is not None and (src_dir / "chat_template.jinja").is_file() and not (merged_dir / "chat_template.jinja").is_file():
+            shutil.copy2(src_dir / "chat_template.jinja", merged_dir / "chat_template.jinja")
+            break
 
     # Free GPU RAM before running llama.cpp conversion/quantization
     del merged_model, peft_model, base_model

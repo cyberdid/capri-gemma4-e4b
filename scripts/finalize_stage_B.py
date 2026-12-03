@@ -141,10 +141,39 @@ def evaluate_post_filter_thresholds(
                 uk_count += 1
     uk_ratio = round(uk_count / n_capri, 4) if n_capri else 0.0
 
-    # 4. Separate train and val groups for EVERY subtype + zero group overlap
-    missing_val = list(mix_report.get("subtype_breakdown", {}).get("subtypes_missing_from_val") or [])
-    missing_train = list(mix_report.get("subtype_breakdown", {}).get("subtypes_missing_from_train") or [])
+    # 4. Separate train and val groups for every INCLUDED subtype + zero group overlap.
+    # Active subtypes with < 2 groups are excluded from SFT v1 and recorded in excluded_subtypes
+    # (they do NOT hard-block publishing the dataset; only leakage, UK outside 65-75%,
+    # context-dep multi-turn < 35%, and split integrity violations hard-block).
+    sb_info = mix_report.get("subtype_breakdown") or {}
+    excluded_subtypes = dict(
+        mix_report.get("excluded_subtypes")
+        or sb_info.get("excluded_subtypes")
+        or {}
+    )
+    expected_active_count = int(
+        sb_info.get("expected_active_subtypes_count")
+        or sb_info.get("total_subtypes")
+        or 0
+    )
+    included_active_count = int(
+        sb_info.get("included_active_subtypes_count")
+        or sb_info.get("total_subtypes")
+        or 0
+    )
+    missing_val = [
+        s for s in (sb_info.get("subtypes_missing_from_val") or []) if s not in excluded_subtypes
+    ]
+    missing_train = [
+        s for s in (sb_info.get("subtypes_missing_from_train") or []) if s not in excluded_subtypes
+    ]
     group_overlap = int(mix_report.get("counts", {}).get("group_overlap") or 0)
+
+    # Also check ALL final records (including any open anchor) against exclude_jsonl (smoke)!
+    if exclude_jsonl:
+        si_all = SmokeOverlapIndex(exclude_jsonl)
+        if si_all.record_count > 0:
+            final_smoke_hits = sum(1 for r in all_final if si_all.overlaps_record(r))
 
     failures: list[str] = []
     if final_evals_hits > 0:
@@ -169,10 +198,13 @@ def evaluate_post_filter_thresholds(
         failures.append(f"subtypes_missing_from_val={missing_val}")
     if missing_train:
         failures.append(f"subtypes_missing_from_train={missing_train}")
+    if n_capri == 0:
+        failures.append("zero_capri_final_records")
 
     return {
         "passed": len(failures) == 0,
         "failures": failures,
+        "excluded_subtypes": excluded_subtypes,
         "observed": {
             "total_final_records": len(all_final),
             "capri_final_records": n_capri,
@@ -184,6 +216,9 @@ def evaluate_post_filter_thresholds(
             "uk_count": uk_count,
             "uk_ratio": uk_ratio,
             "group_overlap": group_overlap,
+            "expected_active_subtypes_count": expected_active_count,
+            "included_active_subtypes_count": included_active_count,
+            "excluded_subtypes_count": len(excluded_subtypes),
             "subtypes_missing_from_val": missing_val,
             "subtypes_missing_from_train": missing_train,
         },
@@ -193,7 +228,7 @@ def evaluate_post_filter_thresholds(
             "max_smoke_overlap_hits": 0,
             "min_context_dep_ratio": min_context_dep_ratio,
             "uk_ratio_range": [min_uk_ratio, max_uk_ratio],
-            "require_every_subtype_in_train_and_val": True,
+            "exclude_subtypes_below_2_groups_instead_of_blocking": True,
         },
     }
 
@@ -235,10 +270,10 @@ def finalize_stage_b(
     work_dir.mkdir(parents=True, exist_ok=True)
     overseer_out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve blueprint reconstruction parameters from quotas JSON if provided
+    # Resolve blueprint reconstruction parameters & active Stage B quotas (>0) from quotas JSON / manifest
     subtype_counts: dict[str, int] | None = None
     resolved_seed = seed if seed is not None else 20261210
-    if quotas_json is not None:
+    if quotas_json is not None and Path(quotas_json).is_file():
         raw_q = json.loads(Path(quotas_json).read_text(encoding="utf-8"))
         if isinstance(raw_q, dict) and isinstance(raw_q.get("subtype_counts"), dict):
             subtype_counts = {str(k): int(v) for k, v in raw_q["subtype_counts"].items()}
@@ -246,6 +281,18 @@ def finalize_stage_b(
                 resolved_seed = int(raw_q["seed"])
         elif isinstance(raw_q, dict):
             subtype_counts = {str(k): int(v) for k, v in raw_q.items()}
+    if subtype_counts is None and run_manifest_path is not None and Path(run_manifest_path).is_file():
+        raw_rm = json.loads(Path(run_manifest_path).read_text(encoding="utf-8"))
+        if isinstance(raw_rm, dict) and isinstance(raw_rm.get("ordered_subtype_counts"), list):
+            subtype_counts = {str(k): int(v) for k, v in raw_rm["ordered_subtype_counts"]}
+            if seed is None and "seed" in raw_rm:
+                resolved_seed = int(raw_rm["seed"])
+
+    active_subtypes: list[str] | None = None
+    if subtype_counts is not None:
+        active_subtypes = sorted(k for k, v in subtype_counts.items() if int(v) > 0)
+    elif subtypes is not None:
+        active_subtypes = sorted({str(s) for s in subtypes if str(s).strip()})
 
     # 1. Fetch Stage B artifacts from GCS (or copy local substitutes for offline CPU tests)
     raw_path = work_dir / "stage_B_raw.jsonl"
@@ -294,7 +341,9 @@ def finalize_stage_b(
         max_per_last_user_prompt=max_per_last_user_prompt,
     )
 
-    # 3. Mix with optional open anchor, pre-split skeleton + last-user-prompt dedup, grouped split
+    # 3. Mix with optional open anchor, pre-split skeleton + last-user-prompt dedup, grouped split.
+    # Subtype coverage is evaluated against ACTIVE Stage B quotas (all subtypes with quota > 0);
+    # any active subtype with < 2 distinct groups is excluded cleanly into excluded_subtypes.
     mixed_dir = work_dir / "mixed"
     mix_report = mix_datasets(
         capri_path=regated_path,
@@ -309,6 +358,8 @@ def finalize_stage_b(
         use_leakage_guard=use_leakage_guard,
         max_per_reply_skeleton=max_per_reply_skeleton,
         max_per_last_user_prompt=max_per_last_user_prompt,
+        active_subtypes=active_subtypes,
+        exclude_underrepresented_subtypes=True,
     )
 
     # 3b. Diversity analysis (skeletons, distinct-2, median 5-gram Jaccard, <5 skeleton subtypes)
@@ -375,21 +426,8 @@ def finalize_stage_b(
     for src_p, dst_name in local_deliverables:
         shutil.copy2(src_p, overseer_out_dir / dst_name)
 
-    # 5. Upload final train/val/reports to GCS .../data/stage_B/final/
-    gcs_final_prefix = f"{gcs_stage_b.rstrip('/')}/final"
-    uploaded_files: list[str] = []
-    if not skip_gcs_upload:
-        for src_p, dst_name in (
-            (mixed_dir / "train.jsonl", "train.jsonl"),
-            (mixed_dir / "val.jsonl", "val.jsonl"),
-            (mixed_dir / "mix_report.json", "mix_report.json"),
-            (regate_report_path, "stage_B_regate_report.json"),
-            (analysis_report_path, "stage_B_analysis.json"),
-        ):
-            gcs_cp(str(src_p), f"{gcs_final_prefix}/{dst_name}")
-            uploaded_files.append(dst_name)
-
     # 5b. Emit git-safe SHA-256 hash manifest (NO dataset rows, NO private paths or IDs)
+    # Write manifest BEFORE GCS upload so Stage C can also bind to the exact GCS copy.
     file_hashes: dict[str, dict[str, Any]] = {}
     for key_name, p in (
         ("stage_B_raw.jsonl", raw_path),
@@ -400,6 +438,7 @@ def finalize_stage_b(
         ("mix_report.json", mixed_dir / "mix_report.json"),
         ("stage_B_regate_report.json", regate_report_path),
         ("stage_B_analysis.json", analysis_report_path),
+        ("stage_B_threshold_report.json", threshold_report_path),
     ):
         if p.is_file():
             entry: dict[str, Any] = {
@@ -410,9 +449,17 @@ def finalize_stage_b(
                 entry["lines"] = count_jsonl_lines(p)
             file_hashes[key_name] = entry
 
+    gcs_final_prefix = f"{gcs_stage_b.rstrip('/')}/final"
+    uploaded_files: list[str] = []
     manifest: dict[str, Any] = {
         "stage": "stage_B_final",
         "seed": resolved_seed,
+        "open_anchor_policy": (
+            "explicit_open_jsonl"
+            if open_jsonl is not None
+            else "zero_for_v1_no_clean_non_smoke_local_source"
+        ),
+        "excluded_subtypes": mix_report.get("excluded_subtypes") or {},
         "regate": {
             "total_input": regate_report["total_input"],
             "kept": regate_report["kept"],
@@ -422,6 +469,7 @@ def finalize_stage_b(
         },
         "mix": {
             "counts": mix_report["counts"],
+            "excluded_subtypes": mix_report.get("excluded_subtypes") or {},
             "rejection_reasons": mix_report["rejection_reasons"]["total"],
             "reply_diversity": {
                 "max_per_reply_skeleton": mix_report["reply_diversity"]["max_per_reply_skeleton"],
@@ -431,6 +479,16 @@ def finalize_stage_b(
             },
             "token_distribution": mix_report["token_distribution"],
             "subtype_breakdown": {
+                "expected_active_subtypes_count": mix_report["subtype_breakdown"].get(
+                    "expected_active_subtypes_count",
+                    mix_report["subtype_breakdown"]["total_subtypes"],
+                ),
+                "included_active_subtypes_count": mix_report["subtype_breakdown"].get(
+                    "included_active_subtypes_count",
+                    mix_report["subtype_breakdown"]["total_subtypes"],
+                ),
+                "excluded_subtypes": mix_report["subtype_breakdown"].get("excluded_subtypes") or {},
+                "excluded_subtypes_count": mix_report["subtype_breakdown"].get("excluded_subtypes_count", 0),
                 "total_subtypes": mix_report["subtype_breakdown"]["total_subtypes"],
                 "train_subtypes_covered": mix_report["subtype_breakdown"]["train_subtypes_covered"],
                 "val_subtypes_covered": mix_report["subtype_breakdown"]["val_subtypes_covered"],
@@ -454,6 +512,24 @@ def finalize_stage_b(
     }
     manifest_out.parent.mkdir(parents=True, exist_ok=True)
     manifest_out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    shutil.copy2(manifest_out, overseer_out_dir / "stage_B_manifest.json")
+
+    if not skip_gcs_upload:
+        for src_p, dst_name in (
+            (mixed_dir / "train.jsonl", "train.jsonl"),
+            (mixed_dir / "val.jsonl", "val.jsonl"),
+            (mixed_dir / "mix_report.json", "mix_report.json"),
+            (regate_report_path, "stage_B_regate_report.json"),
+            (analysis_report_path, "stage_B_analysis.json"),
+            (threshold_report_path, "stage_B_threshold_report.json"),
+            (manifest_out, "stage_B_manifest.json"),
+        ):
+            gcs_cp(str(src_p), f"{gcs_final_prefix}/{dst_name}")
+            uploaded_files.append(dst_name)
+        manifest["gcs_uploaded"] = uploaded_files
+        manifest_out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        shutil.copy2(manifest_out, overseer_out_dir / "stage_B_manifest.json")
+
     return manifest
 
 

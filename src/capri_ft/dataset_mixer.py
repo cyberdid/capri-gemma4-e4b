@@ -610,6 +610,8 @@ def mix_datasets(
     tokenizer_dir: Path | None = None,
     max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON,
     max_per_last_user_prompt: int = DEFAULT_MAX_PER_LAST_USER_PROMPT,
+    active_subtypes: Sequence[str] | None = None,
+    exclude_underrepresented_subtypes: bool = False,
     config: MixConfig | None = None,
 ) -> dict[str, Any]:
     """Mix Capri + optional open SFT JSONL datasets into train.jsonl, val.jsonl, and mix_report.json.
@@ -721,6 +723,38 @@ def mix_datasets(
     open_kept = _stratified_downsample(open_eligible, open_limit, rng)
     open_downsampled = len(open_eligible) - len(open_kept)
 
+    # 3b. Evaluate subtype coverage against active Stage B quotas (if provided) and optionally
+    # exclude active subtypes with < 2 distinct groups instead of blocking the entire publish.
+    expected_active_subtypes: list[str] = (
+        sorted({str(s) for s in active_subtypes if str(s).strip()})
+        if active_subtypes is not None
+        else sorted({item.subtype_or_category for item in capri_kept})
+    )
+    capri_by_subtype: dict[str, list[_PreparedRecord]] = defaultdict(list)
+    for item in capri_kept:
+        capri_by_subtype[item.subtype_or_category].append(item)
+
+    excluded_subtypes: dict[str, dict[str, Any]] = {}
+    if exclude_underrepresented_subtypes:
+        check_pool = sorted(set(expected_active_subtypes) | set(capri_by_subtype.keys()))
+        for st in check_pool:
+            st_items = capri_by_subtype.get(st, [])
+            distinct_groups = len({it.group_key for it in st_items})
+            if distinct_groups < 2:
+                excluded_subtypes[st] = {
+                    "reason": (
+                        "zero_surviving_rows_after_regate_and_dedup"
+                        if len(st_items) == 0
+                        else "fewer_than_2_distinct_groups_for_train_val_split"
+                    ),
+                    "surviving_rows": len(st_items),
+                    "distinct_groups": distinct_groups,
+                }
+        if excluded_subtypes:
+            capri_kept = [
+                item for item in capri_kept if item.subtype_or_category not in excluded_subtypes
+            ]
+
     combined = [*capri_kept, *open_kept]
 
     # 4. Stratified grouped train/val split.
@@ -760,7 +794,11 @@ def mix_datasets(
         for sub, sub_items in sorted(per_subtype_items.items())
     }
 
-    all_subtypes = {item.subtype_or_category for item in combined}
+    included_active_subtypes = [
+        s for s in expected_active_subtypes if s not in excluded_subtypes
+    ]
+    # Denominator ALWAYS honors expected active subtypes (never silently drops a 0-row subtype!)
+    all_subtypes = set(included_active_subtypes) | {item.subtype_or_category for item in combined}
     train_subtypes = {item.subtype_or_category for item in train_items}
     val_subtypes = {item.subtype_or_category for item in val_items}
     subtypes_missing_from_val = sorted(all_subtypes - val_subtypes)
@@ -780,10 +818,15 @@ def mix_datasets(
             "evals_root": str(evals_root) if use_leakage_guard else None,
             "max_per_reply_skeleton": max_per_reply_skeleton,
             "max_per_last_user_prompt": max_per_last_user_prompt,
+            "active_subtypes_count": len(expected_active_subtypes),
+            "exclude_underrepresented_subtypes": exclude_underrepresented_subtypes,
         },
         "counts": {
             "capri_input": capri_input,
             "capri_kept": len(capri_kept),
+            "capri_excluded_underrepresented": sum(
+                v["surviving_rows"] for v in excluded_subtypes.values()
+            ),
             "capri_rejected": sum(capri_rejections.values()),
             "open_input": open_input,
             "open_eligible": len(open_eligible),
@@ -799,6 +842,7 @@ def mix_datasets(
             "val_groups": val_group_count,
             "group_overlap": group_overlap,
         },
+        "excluded_subtypes": excluded_subtypes,
         "rejection_reasons": {
             "capri": dict(sorted(capri_rejections.items())),
             "open": dict(sorted(open_rejections.items())),
@@ -833,6 +877,11 @@ def mix_datasets(
             "total": dict(sorted(Counter(item.subtype_or_category for item in combined).items())),
             "train": dict(sorted(Counter(item.subtype_or_category for item in train_items).items())),
             "val": dict(sorted(Counter(item.subtype_or_category for item in val_items).items())),
+            "expected_active_subtypes": expected_active_subtypes,
+            "expected_active_subtypes_count": len(expected_active_subtypes),
+            "included_active_subtypes_count": len(included_active_subtypes),
+            "excluded_subtypes": excluded_subtypes,
+            "excluded_subtypes_count": len(excluded_subtypes),
             "total_subtypes": len(all_subtypes),
             "val_subtypes_covered": len(val_subtypes),
             "train_subtypes_covered": len(train_subtypes),

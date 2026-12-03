@@ -878,7 +878,10 @@ def test_transformers_v5_trl_1x_and_no_kbit_upcast_invariants() -> None:
         assert "enable_input_require_grads()" in src, f"Missing enable_input_require_grads() in {name}"
         assert "warmup_ratio=cfg.warmup_ratio" not in src, f"Removed warmup_ratio= passed to TRL config in {name}"
 
-    assert "warmup_steps=cfg.warmup_ratio" in sft_src
+    assert (
+        "warmup_steps=cfg.warmup_ratio" in sft_src
+        or '"warmup_steps": cfg.warmup_ratio' in sft_src
+    )
     assert "warmup_steps=cfg.warmup_ratio" in dpo_src
 
     assert '"skip_prepare_dataset": True' in sft_src

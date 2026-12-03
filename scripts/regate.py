@@ -104,6 +104,7 @@ def build_run_manifest(
             "language": fp["language"],
             "history_turns_count": fp["history_turns_count"],
             "user_turns_count": fp["user_turns_count"],
+            "system_sha256": fp["system_sha256"],
             "history_sha256": fp["history_sha256"],
             "user_turns_sha256": fp["user_turns_sha256"],
         }
@@ -263,7 +264,17 @@ def regate_jsonl(
                 if bp is None:
                     raise ValueError(f"Manifest blueprint ID missing from reconstructed set: {sid}")
                 actual_fp = compute_blueprint_fingerprint(bp)
-                if actual_fp["user_turns_sha256"] != mfp.get("user_turns_sha256"):
+                if (
+                    actual_fp["user_turns_sha256"] != mfp.get("user_turns_sha256")
+                    or (
+                        "history_sha256" in mfp
+                        and actual_fp["history_sha256"] != mfp.get("history_sha256")
+                    )
+                    or (
+                        "system_sha256" in mfp
+                        and actual_fp["system_sha256"] != mfp.get("system_sha256")
+                    )
+                ):
                     raise ValueError(
                         f"Reconstructed blueprint drift detected for {sid}: "
                         f"expected user_turns_sha256={mfp.get('user_turns_sha256')}, "
@@ -319,10 +330,21 @@ def regate_jsonl(
                 if mfp is None:
                     errs.append("manifest_unknown_scenario_id")
                 else:
-                    rfp = compute_record_prompt_fingerprint(rec)
+                    h_cnt = int(mfp.get("history_turns_count") or 0)
+                    rfp = compute_record_prompt_fingerprint(
+                        rec, history_turns_count=h_cnt
+                    )
                     if (
                         rfp["subtype"] != mfp.get("subtype")
                         or rfp["user_turns_sha256"] != mfp.get("user_turns_sha256")
+                        or (
+                            "history_sha256" in mfp
+                            and rfp["history_sha256"] != mfp.get("history_sha256")
+                        )
+                        or (
+                            "system_sha256" in mfp
+                            and rfp["system_sha256"] != mfp.get("system_sha256")
+                        )
                     ):
                         errs.append("regate_blueprint_fingerprint_mismatch")
             if smoke_index.record_count > 0 and smoke_index.overlaps_record(rec):

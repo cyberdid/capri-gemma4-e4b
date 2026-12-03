@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from capri_ft.capri_synth import generate_blueprints
+from capri_ft.capri_synth import generate_blueprints, verify_trajectory
 from capri_ft.contracts import load_b12_system_prompt, load_b12_tools
 from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard
 from capri_ft.teacher_gates import (
@@ -70,7 +70,7 @@ def _make_valid_retry_record(bp: Any) -> dict[str, Any]:
                     }
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_r1", "name": "memory_search", "content": json.dumps(r1, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "call_r1", "tool_name": "memory_search", "name": "memory_search", "content": json.dumps(r1, ensure_ascii=False)},
             {
                 "role": "assistant",
                 "content": "",
@@ -82,7 +82,7 @@ def _make_valid_retry_record(bp: Any) -> dict[str, Any]:
                     }
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_r2", "name": "memory_search", "content": json.dumps(r2, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "call_r2", "tool_name": "memory_search", "name": "memory_search", "content": json.dumps(r2, ensure_ascii=False)},
             {"role": "assistant", "content": reply},
         ],
         "metadata": {
@@ -113,6 +113,7 @@ def test_mutation_1_retry_manifest_exclusion_and_presearch_gold(tmp_path: Path) 
     )
     bp = bps[0]
     clean_rec = _make_valid_retry_record(bp)
+    assert verify_trajectory(clean_rec, validate_sft=True, leakage_guard=None) == []
     assert verify_resumed_trajectory(clean_rec, bp=bp) == []
 
     # Mutation 1a: gold item leaked in Turn 1 assistant reply before first memory_search
@@ -332,8 +333,8 @@ def test_mutation_3_sandbox_replay_and_doc_evidence() -> None:
                     {"id": "c2", "type": "function", "function": {"name": "memory_search", "arguments": {"query": project}}},
                 ],
             },
-            {"role": "tool", "tool_call_id": "c1", "name": "knowledge_search", "content": json.dumps(r_ks, ensure_ascii=False)},
-            {"role": "tool", "tool_call_id": "c2", "name": "memory_search", "content": json.dumps(r_ms, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "c1", "tool_name": "knowledge_search", "name": "knowledge_search", "content": json.dumps(r_ks, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "c2", "tool_name": "memory_search", "name": "memory_search", "content": json.dumps(r_ms, ensure_ascii=False)},
             {
                 "role": "assistant",
                 "content": "",
@@ -353,7 +354,7 @@ def test_mutation_3_sandbox_replay_and_doc_evidence() -> None:
                     }
                 ],
             },
-            {"role": "tool", "tool_call_id": "c3", "name": "memory_store", "content": json.dumps(r_store, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "c3", "tool_name": "memory_store", "name": "memory_store", "content": json.dumps(r_store, ensure_ascii=False)},
             {
                 "role": "assistant",
                 "content": (

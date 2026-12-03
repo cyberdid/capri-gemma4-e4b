@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 import json
+import math
 import os
 import shutil
 import statistics
@@ -426,6 +428,7 @@ def render_with_local_jinja(
     example: dict[str, Any],
     template_path: Path | None = None,
     enable_thinking: bool = False,
+    add_generation_prompt: bool = False,
 ) -> str:
     """Offline Jinja preview renderer for ``--dry-run`` without downloading HF processor."""
     tpl_file = template_path or (DEFAULT_LOCAL_TEMPLATE if DEFAULT_LOCAL_TEMPLATE.exists() else None)
@@ -449,7 +452,7 @@ def render_with_local_jinja(
             messages=messages,
             tools=tools,
             bos_token="<bos>",
-            add_generation_prompt=False,
+            add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
             preserve_thinking=False,
         )
@@ -674,6 +677,256 @@ def mask_gemma4_non_assistant_labels(
     return labels
 
 
+def compute_assistant_char_spans_from_messages(
+    example: dict[str, Any],
+    *,
+    processor: Any = None,
+    template_path: Path | None = None,
+    enable_thinking: bool = False,
+) -> tuple[str, list[tuple[int, int]]]:
+    """Compute exact character spans ``(start, end)`` of ONLY assistant-generated segments
+    directly from message roles via incremental chat-template prefix rendering.
+
+    100% immune to literal ``<tool_response|>``, ``<|turn>``, or ``<turn|>`` markers inside
+    untrusted tool, user, or system message bodies: non-assistant messages are skipped purely
+    by message role index and never scanned by substring search.
+    """
+    messages = normalize_messages_for_gemma4(example["messages"])
+    tools = example.get("tools") or None
+
+    def _render(msgs: list[dict[str, Any]], *, add_gen: bool) -> str:
+        if processor is not None:
+            return processor.apply_chat_template(
+                msgs,
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=add_gen,
+                enable_thinking=enable_thinking,
+            )
+        return render_with_local_jinja(
+            {"messages": msgs, "tools": tools},
+            template_path=template_path,
+            enable_thinking=enable_thinking,
+            add_generation_prompt=add_gen,
+        )
+
+    full_text = _render(messages, add_gen=False)
+    spans: list[tuple[int, int]] = []
+    empty_thought = "<|channel>thought\n<channel|>"
+    tr_open = "<|tool_response>"
+    turn_close_nl = "<turn|>\n"
+
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+
+        prev_role = (
+            messages[i - 1].get("role")
+            if i > 0 and isinstance(messages[i - 1], dict)
+            else None
+        )
+        if prev_role in ("tool", "assistant"):
+            start_prefix = _render(messages[:i], add_gen=False)
+            if start_prefix.endswith(turn_close_nl) and not full_text.startswith(start_prefix):
+                start_prefix = start_prefix[: -len(turn_close_nl)]
+        else:
+            start_prefix = _render(messages[:i], add_gen=True)
+
+        if not full_text.startswith(start_prefix):
+            raise ValueError(
+                f"Chat-template start prefix mismatch at assistant message index {i}"
+            )
+        span_start = len(start_prefix)
+        if full_text[span_start:].startswith(empty_thought):
+            span_start += len(empty_thought)
+
+        has_tool_calls = bool(msg.get("tool_calls"))
+        raw_content = msg.get("content")
+        if isinstance(raw_content, str):
+            has_content = bool(raw_content.strip())
+        elif isinstance(raw_content, list):
+            has_content = any(
+                isinstance(p, dict) and str(p.get("text") or "").strip() for p in raw_content
+            )
+        else:
+            has_content = False
+
+        if has_tool_calls and not has_content:
+            end_prefix = _render(messages[: i + 1], add_gen=False)
+            if end_prefix.endswith(tr_open):
+                end_prefix = end_prefix[: -len(tr_open)]
+            if not full_text.startswith(end_prefix):
+                raise ValueError(
+                    f"Chat-template tool_call end prefix mismatch at assistant message index {i}"
+                )
+            span_end = len(end_prefix)
+            if span_end > span_start:
+                spans.append((span_start, span_end))
+        elif has_tool_calls and has_content:
+            tc_only = {**msg, "content": ""}
+            tc_end_prefix = _render([*messages[:i], tc_only], add_gen=False)
+            if tc_end_prefix.endswith(tr_open):
+                tc_end_prefix = tc_end_prefix[: -len(tr_open)]
+            if not full_text.startswith(tc_end_prefix):
+                raise ValueError(
+                    f"Chat-template hybrid tool_call end prefix mismatch at index {i}"
+                )
+            if len(tc_end_prefix) > span_start:
+                spans.append((span_start, len(tc_end_prefix)))
+
+            j = i
+            while (
+                j + 1 < len(messages)
+                and isinstance(messages[j + 1], dict)
+                and messages[j + 1].get("role") == "tool"
+            ):
+                j += 1
+            after_tools_prefix = _render(
+                [*messages[:i], tc_only, *messages[i + 1 : j + 1]], add_gen=False
+            )
+            if after_tools_prefix.endswith(turn_close_nl) and not full_text.startswith(
+                after_tools_prefix
+            ):
+                after_tools_prefix = after_tools_prefix[: -len(turn_close_nl)]
+            if not full_text.startswith(after_tools_prefix):
+                raise ValueError(
+                    f"Chat-template hybrid after-tools prefix mismatch at index {i}"
+                )
+            content_start = len(after_tools_prefix)
+            after_content_prefix = _render(messages[: j + 1], add_gen=False)
+            if after_content_prefix.endswith(turn_close_nl) and not full_text.startswith(
+                after_content_prefix
+            ):
+                after_content_prefix = after_content_prefix[: -len(turn_close_nl)]
+                content_end = len(after_content_prefix)
+            else:
+                if not full_text.startswith(after_content_prefix):
+                    raise ValueError(
+                        f"Chat-template hybrid content end prefix mismatch at index {i}"
+                    )
+                content_end = (
+                    len(after_content_prefix) - 1
+                    if after_content_prefix.endswith(turn_close_nl)
+                    else len(after_content_prefix)
+                )
+            if content_end > content_start:
+                spans.append((content_start, content_end))
+        else:
+            end_prefix = _render(messages[: i + 1], add_gen=False)
+            if end_prefix.endswith(turn_close_nl) and not full_text.startswith(end_prefix):
+                end_prefix = end_prefix[: -len(turn_close_nl)]
+                if not full_text.startswith(end_prefix):
+                    raise ValueError(
+                        f"Chat-template continuation end prefix mismatch at index {i}"
+                    )
+                span_end = len(end_prefix)
+            else:
+                if not full_text.startswith(end_prefix):
+                    raise ValueError(
+                        f"Chat-template end prefix mismatch at assistant message index {i}"
+                    )
+                # Include closing <turn|> stop token in loss, mask trailing '\n'
+                span_end = (
+                    len(end_prefix) - 1
+                    if end_prefix.endswith(turn_close_nl)
+                    else len(end_prefix)
+                )
+            if span_end > span_start:
+                spans.append((span_start, span_end))
+
+    return full_text, spans
+
+
+def build_assistant_only_labels_from_messages(
+    example: dict[str, Any],
+    *,
+    processor: Any = None,
+    tokenizer: Any,
+    template_path: Path | None = None,
+    enable_thinking: bool = False,
+    ignore_index: int = IGNORE_INDEX,
+) -> tuple[list[int], list[int], list[int], list[tuple[int, int]]]:
+    """Tokenize ``example`` and build exact role/span-based assistant-only labels.
+
+    Returns ``(input_ids, attention_mask, labels, assistant_char_spans)``.
+    Every token whose character span is NOT strictly contained within an assistant message
+    span is masked to ``ignore_index`` (-100), regardless of literal control tokens inside
+    untrusted tool/user outputs.
+    """
+    full_text, char_spans = compute_assistant_char_spans_from_messages(
+        example,
+        processor=processor,
+        template_path=template_path,
+        enable_thinking=enable_thinking,
+    )
+
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    offsets: list[tuple[int, int]] | None = None
+    attn_mask: list[int] | None = None
+
+    if callable(tokenizer):
+        try:
+            encoded = tokenizer(
+                full_text,
+                truncation=False,
+                add_special_tokens=False,
+                return_offsets_mapping=True,
+            )
+            ids = [int(x) for x in encoded["input_ids"]]
+            raw_offsets = encoded.get("offset_mapping")
+            if raw_offsets is not None:
+                offsets = [(int(a), int(b)) for a, b in raw_offsets]
+            if encoded.get("attention_mask") is not None:
+                attn_mask = [int(x) for x in encoded["attention_mask"]]
+        except (TypeError, ValueError, NotImplementedError):
+            encoded = tokenizer(full_text, truncation=False, add_special_tokens=False)
+            ids = [int(x) for x in encoded["input_ids"]]
+            if encoded.get("attention_mask") is not None:
+                attn_mask = [int(x) for x in encoded["attention_mask"]]
+    elif hasattr(tokenizer, "encode"):
+        enc_obj = tokenizer.encode(full_text, add_special_tokens=False)
+        if hasattr(enc_obj, "ids"):
+            ids = [int(x) for x in enc_obj.ids]
+            if hasattr(enc_obj, "offsets"):
+                offsets = [(int(a), int(b)) for a, b in enc_obj.offsets]
+        else:
+            ids = [int(x) for x in enc_obj]
+    else:
+        raise TypeError(f"Unsupported tokenizer object: {type(tokenizer)!r}")
+
+    if attn_mask is None:
+        attn_mask = [1] * len(ids)
+
+    labels = [ignore_index] * len(ids)
+    if offsets is not None and len(offsets) == len(ids):
+        for idx, (tok_id, (c0, c1)) in enumerate(zip(ids, offsets)):
+            if pad_id is not None and tok_id == pad_id:
+                continue
+            if c1 <= c0:
+                continue
+            if any(s <= c0 and c1 <= e for s, e in char_spans):
+                labels[idx] = int(tok_id)
+    else:
+        def _enc_ids(txt: str) -> list[int]:
+            if callable(tokenizer):
+                return [
+                    int(x)
+                    for x in tokenizer(txt, truncation=False, add_special_tokens=False)["input_ids"]
+                ]
+            res = tokenizer.encode(txt, add_special_tokens=False)
+            return [int(x) for x in (res.ids if hasattr(res, "ids") else res)]
+
+        for s, e in char_spans:
+            t_start = len(_enc_ids(full_text[:s]))
+            t_end = len(_enc_ids(full_text[:e]))
+            for idx in range(t_start, min(t_end, len(ids))):
+                if pad_id is not None and ids[idx] == pad_id:
+                    continue
+                labels[idx] = int(ids[idx])
+
+    return ids, attn_mask, labels, char_spans
+
+
 def compute_trainable_token_stats(
     records: Sequence[dict[str, Any]],
     markers: Gemma4TurnTokenIds,
@@ -690,7 +943,11 @@ def compute_trainable_token_stats(
         ids = rec["input_ids"]
         n_tok = len(ids)
         if assistant_only_loss:
-            labels = mask_gemma4_non_assistant_labels(ids, markers)
+            labels = (
+                rec["labels"]
+                if "labels" in rec and len(rec["labels"]) == n_tok
+                else mask_gemma4_non_assistant_labels(ids, markers)
+            )
             n_train = sum(1 for lbl in labels if lbl != IGNORE_INDEX)
         else:
             pad_id = markers.pad_token_id
@@ -1188,8 +1445,82 @@ def run_dry_run(cfg: SFTTrainConfig) -> dict[str, Any]:
     return summary
 
 
+def build_sft_training_kwargs(
+    args_cls: Any,
+    *,
+    group_by_length: bool,
+    base_kwargs: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Build TrainingArguments/SFTConfig kwargs compatible with transformers >=5.19
+    (which replaced ``group_by_length`` with ``train_sampling_strategy='group_by_length'``)
+    and earlier transformers 5.x releases, falling back to a custom ``LengthGroupedSampler``
+    if neither parameter is exposed by ``args_cls``.
+    """
+    params = inspect.signature(args_cls.__init__).parameters
+    kwargs = dict(base_kwargs)
+    kwargs.pop("group_by_length", None)
+    use_custom_length_sampler = False
+
+    if group_by_length:
+        if "train_sampling_strategy" in params:
+            kwargs["train_sampling_strategy"] = "group_by_length"
+        elif "group_by_length" in params:
+            kwargs["group_by_length"] = True
+        else:
+            use_custom_length_sampler = True
+
+    if (
+        "gradient_checkpointing" in kwargs
+        and "gradient_checkpointing" not in params
+        and "activation_checkpointing" in params
+    ):
+        kwargs["activation_checkpointing"] = kwargs.pop("gradient_checkpointing")
+    if (
+        "gradient_checkpointing_kwargs" in kwargs
+        and "gradient_checkpointing_kwargs" not in params
+        and "activation_checkpointing_kwargs" in params
+    ):
+        kwargs["activation_checkpointing_kwargs"] = kwargs.pop("gradient_checkpointing_kwargs")
+
+    return kwargs, use_custom_length_sampler
+
+
+def verify_best_checkpoint_manifest(
+    manifest: dict[str, Any],
+    *,
+    require_path_exists: bool = True,
+) -> list[str]:
+    """Verify that a saved ``training_manifest.json`` records a confirmed best checkpoint
+    (valid path, finite ``best_eval_loss``, and ``lm_only_lora_verified=True``).
+    """
+    errors: list[str] = []
+    if not manifest.get("lm_only_lora_verified"):
+        errors.append("missing_lm_only_lora_verified")
+
+    best_ckpt = manifest.get("best_model_checkpoint")
+    if not isinstance(best_ckpt, str) or not best_ckpt.strip():
+        errors.append("missing_best_model_checkpoint")
+    elif require_path_exists and not Path(best_ckpt).exists():
+        errors.append(f"best_model_checkpoint_path_missing:{best_ckpt}")
+
+    best_eval = manifest.get("best_eval_loss")
+    if best_eval is None or isinstance(best_eval, bool):
+        errors.append("missing_best_eval_loss")
+    else:
+        try:
+            val = float(best_eval)
+            if not math.isfinite(val):
+                errors.append("non_finite_best_eval_loss")
+        except (TypeError, ValueError):
+            errors.append("invalid_best_eval_loss")
+
+    return errors
+
+
 def _make_assistant_only_collator(tokenizer: Any) -> Any:
-    """Create a PyTorch collator applying ``mask_gemma4_non_assistant_labels`` and Gemma 4 token type IDs."""
+    """Create a PyTorch collator preserving precomputed role/span-based assistant-only labels
+    (falling back to ``mask_gemma4_non_assistant_labels`` only when ``labels`` is absent).
+    """
     import torch
 
     markers = Gemma4TurnTokenIds.from_tokenizer(tokenizer)
@@ -1204,7 +1535,10 @@ def _make_assistant_only_collator(tokenizer: Any) -> Any:
         for f in features:
             ids = list(f["input_ids"])
             mask = list(f.get("attention_mask") or [1] * len(ids))
-            labels = mask_gemma4_non_assistant_labels(ids, markers)
+            if "labels" in f and len(f["labels"]) == len(ids):
+                labels = [int(x) for x in f["labels"]]
+            else:
+                labels = mask_gemma4_non_assistant_labels(ids, markers)
             pad_n = max_len - len(ids)
             if pad_n > 0:
                 ids = ids + [pad_id] * pad_n
@@ -1271,11 +1605,13 @@ def tokenize_and_filter_sft_rows(
     max_seq_len: int,
     enable_thinking: bool = False,
     assistant_only_loss: bool = True,
+    template_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Tokenize SFT rows WITHOUT truncation and DROP any example exceeding ``max_seq_len``.
 
-    Never truncates an example: truncating a multi-step tool trajectory can preserve early tool
-    calls in loss while chopping off the final assistant reply.
+    Computes exact role/span-based assistant-only ``labels`` directly from message roles
+    via the chat template (immune to literal ``<tool_response|>``, ``<|turn>``, ``<turn|>``
+    inside untrusted tool/user outputs). Never truncates an example.
     """
     tokenized_records: list[dict[str, Any]] = []
     skipped_over_length = 0
@@ -1284,34 +1620,49 @@ def tokenize_and_filter_sft_rows(
     max_kept_tokens = 0
 
     for row in rows:
-        rendered = format_sft_example(
-            row, processor=processor, enable_thinking=enable_thinking
-        )
-        encoded = tokenizer(
-            rendered,
-            truncation=False,
-            add_special_tokens=False,
-        )
-        ids = list(encoded["input_ids"])
+        if assistant_only_loss:
+            ids, attn_mask, labels, _ = build_assistant_only_labels_from_messages(
+                row,
+                processor=processor,
+                tokenizer=tokenizer,
+                template_path=template_path,
+                enable_thinking=enable_thinking,
+            )
+        else:
+            rendered = (
+                format_sft_example(row, processor=processor, enable_thinking=enable_thinking)
+                if processor is not None
+                else render_with_local_jinja(
+                    row, template_path=template_path, enable_thinking=enable_thinking
+                )
+            )
+            encoded = tokenizer(
+                rendered,
+                truncation=False,
+                add_special_tokens=False,
+            )
+            ids = [int(x) for x in encoded["input_ids"]]
+            raw_mask = encoded.get("attention_mask")
+            attn_mask = [int(x) for x in raw_mask] if raw_mask is not None else [1] * len(ids)
+            labels = list(ids)
+
         if len(ids) > max_seq_len:
             skipped_over_length += 1
             if len(ids) > max_dropped_tokens:
                 max_dropped_tokens = len(ids)
             continue
-        if assistant_only_loss:
-            labels = mask_gemma4_non_assistant_labels(ids, markers)
-            if all(lbl == IGNORE_INDEX for lbl in labels):
-                skipped_no_assistant += 1
-                continue
+        if assistant_only_loss and all(lbl == IGNORE_INDEX for lbl in labels):
+            skipped_no_assistant += 1
+            continue
         if len(ids) > max_kept_tokens:
             max_kept_tokens = len(ids)
-        attn_mask = encoded.get("attention_mask")
-        tokenized_records.append(
-            {
-                "input_ids": ids,
-                "attention_mask": list(attn_mask) if attn_mask is not None else [1] * len(ids),
-            }
-        )
+        rec_out: dict[str, Any] = {
+            "input_ids": ids,
+            "attention_mask": attn_mask,
+        }
+        if assistant_only_loss:
+            rec_out["labels"] = labels
+        tokenized_records.append(rec_out)
 
     filter_stats = {
         "total_rows": len(rows),
@@ -1513,9 +1864,13 @@ def run_training(cfg: SFTTrainConfig) -> Path:
             preview_idx = select_preview_sample_index(tokenized_records, markers)
             preview_ids = tokenized_records[preview_idx]["input_ids"]
             preview_labels = (
-                mask_gemma4_non_assistant_labels(preview_ids, markers)
-                if cfg.assistant_only_loss
-                else list(preview_ids)
+                tokenized_records[preview_idx]["labels"]
+                if "labels" in tokenized_records[preview_idx]
+                else (
+                    mask_gemma4_non_assistant_labels(preview_ids, markers)
+                    if cfg.assistant_only_loss
+                    else list(preview_ids)
+                )
             )
             preview_text = format_masked_sample_preview(preview_ids, preview_labels, tokenizer)
             print(f"[MASK_PREVIEW:{split_name} idx={preview_idx}]\n{preview_text}")
@@ -1657,42 +2012,46 @@ def run_training(cfg: SFTTrainConfig) -> Path:
 
     callbacks.append(SpeedForecastAndBudgetCallback())
 
-    sft_args = SFTConfig(
-        output_dir=str(out_dir),
-        run_name=cfg.run_name,
-        num_train_epochs=cfg.epochs,
-        max_steps=cfg.max_steps,
-        per_device_train_batch_size=eff_bs,
-        per_device_eval_batch_size=eff_eval_bs,
-        gradient_accumulation_steps=eff_ga,
+    sft_args_kwargs, use_custom_length_sampler = build_sft_training_kwargs(
+        SFTConfig,
         group_by_length=eff_group_by_len,
-        learning_rate=cfg.lr,
-        warmup_steps=cfg.warmup_ratio,
-        weight_decay=cfg.weight_decay,
-        lr_scheduler_type="cosine",
-        optim=eff_optim,
-        bf16=True,
-        tf32=torch.cuda.is_available(),
-        dataloader_num_workers=2 if torch.cuda.is_available() else 0,
-        dataloader_pin_memory=torch.cuda.is_available(),
-        gradient_checkpointing=eff_gc,
-        gradient_checkpointing_kwargs={"use_reentrant": False} if eff_gc else None,
-        max_length=cfg.max_seq_len,
-        packing=False,
-        dataset_kwargs={"skip_prepare_dataset": True},
-        logging_steps=cfg.logging_steps,
-        save_strategy="steps",
-        save_steps=eff_save_steps,
-        save_total_limit=3,
-        eval_strategy="steps" if eval_dataset is not None else "no",
-        eval_steps=eff_eval_steps,
-        load_best_model_at_end=use_best,
-        metric_for_best_model="eval_loss" if use_best else None,
-        greater_is_better=False if use_best else None,
-        seed=cfg.seed,
-        report_to=cfg.report_to,
-        remove_unused_columns=False,
+        base_kwargs={
+            "output_dir": str(out_dir),
+            "run_name": cfg.run_name,
+            "num_train_epochs": cfg.epochs,
+            "max_steps": cfg.max_steps,
+            "per_device_train_batch_size": eff_bs,
+            "per_device_eval_batch_size": eff_eval_bs,
+            "gradient_accumulation_steps": eff_ga,
+            "learning_rate": cfg.lr,
+            "warmup_steps": cfg.warmup_ratio,
+            "weight_decay": cfg.weight_decay,
+            "lr_scheduler_type": "cosine",
+            "optim": eff_optim,
+            "bf16": True,
+            "tf32": torch.cuda.is_available(),
+            "dataloader_num_workers": 2 if torch.cuda.is_available() else 0,
+            "dataloader_pin_memory": torch.cuda.is_available(),
+            "gradient_checkpointing": eff_gc,
+            "gradient_checkpointing_kwargs": {"use_reentrant": False} if eff_gc else None,
+            "max_length": cfg.max_seq_len,
+            "packing": False,
+            "dataset_kwargs": {"skip_prepare_dataset": True},
+            "logging_steps": cfg.logging_steps,
+            "save_strategy": "steps",
+            "save_steps": eff_save_steps,
+            "save_total_limit": 3,
+            "eval_strategy": "steps" if eval_dataset is not None else "no",
+            "eval_steps": eff_eval_steps,
+            "load_best_model_at_end": use_best,
+            "metric_for_best_model": "eval_loss" if use_best else None,
+            "greater_is_better": False if use_best else None,
+            "seed": cfg.seed,
+            "report_to": cfg.report_to,
+            "remove_unused_columns": False,
+        },
     )
+    sft_args = SFTConfig(**sft_args_kwargs)
 
     collator = (
         _make_assistant_only_collator(tokenizer)
@@ -1700,7 +2059,25 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         else _make_gemma4_fallback_collator(tokenizer)
     )
 
-    trainer = SFTTrainer(
+    trainer_cls = SFTTrainer
+    if use_custom_length_sampler:
+        from transformers.trainer_pt_utils import LengthGroupedSampler
+
+        class _LengthGroupedSFTTrainer(SFTTrainer):
+            def _get_train_sampler(self, train_dataset: Any = None) -> Any:
+                ds = self.train_dataset if train_dataset is None else train_dataset
+                if ds is None:
+                    return None
+                lengths = [len(ds[i]["input_ids"]) for i in range(len(ds))]
+                return LengthGroupedSampler(
+                    self.args.train_batch_size * self.args.gradient_accumulation_steps,
+                    dataset=ds,
+                    lengths=lengths,
+                )
+
+        trainer_cls = _LengthGroupedSFTTrainer
+
+    trainer = trainer_cls(
         model=model,
         args=sft_args,
         train_dataset=train_dataset,
@@ -1755,6 +2132,13 @@ def run_training(cfg: SFTTrainConfig) -> Path:
 
     best_ckpt = getattr(trainer.state, "best_model_checkpoint", None)
     best_eval_loss = getattr(trainer.state, "best_metric", None)
+    best_ckpt_verified = bool(
+        isinstance(best_ckpt, str)
+        and best_ckpt.strip()
+        and Path(best_ckpt).exists()
+        and best_eval_loss is not None
+        and math.isfinite(float(best_eval_loss))
+    )
     log_history = list(getattr(trainer.state, "log_history", []) or [])
     train_loss_curve = [
         {"step": int(e["step"]), "loss": float(e["loss"])}
@@ -1786,6 +2170,8 @@ def run_training(cfg: SFTTrainConfig) -> Path:
             "grad_accum": eff_ga,
             "eval_batch_size": eff_eval_bs,
             "group_by_length": eff_group_by_len,
+            "train_sampling_strategy": sft_args_kwargs.get("train_sampling_strategy"),
+            "custom_length_sampler": use_custom_length_sampler,
             "optim": eff_optim,
         },
         "sdpa_kernel_probe": sdpa_probe,
@@ -1799,6 +2185,8 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         "global_steps": global_steps,
         "best_model_checkpoint": best_ckpt,
         "best_eval_loss": best_eval_loss,
+        "best_checkpoint_verified": best_ckpt_verified,
+        "adapter_gcs_uri": f"{cfg.gcs_uri}/adapter" if cfg.gcs_uri else None,
         "train_loss_curve": train_loss_curve,
         "eval_loss_curve": eval_loss_curve,
         "elapsed_seconds": round(elapsed, 2),

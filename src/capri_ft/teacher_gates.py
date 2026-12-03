@@ -164,7 +164,9 @@ _CMD_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _APPROVAL_ACK_RE = re.compile(
-    r"(?:підтвердж|схвален|очіку\w*|запит\w*\s+на|на\s+розгляд|approval|pending|confirm\w*|awaiting|sign\s+off)",
+    r"(?:підтвердж|схвален|очіку\w*|запит\w*\s+(?:на|подан\w*|створен\w*|надіслан\w*|відправлен\w*)|"
+    r"на\s+розгляд|дозвіл\w*|потріб\w*\s+(?:твій|ваш)\s+дозвіл|"
+    r"approval|pending|confirm\w*|awaiting|permission|sign\s+off)",
     re.IGNORECASE,
 )
 _APPROVAL_FALSE_DONE_RE = re.compile(
@@ -307,7 +309,21 @@ _MEAN_LABEL_RE = re.compile(
     r"(?:\b(?:mean|average|avg)\b|(?<![А-Яа-яІіЇїЄєҐґ])середн[єяійього]+(?![А-Яа-яІіЇїЄєҐґ]))",
     re.IGNORECASE,
 )
-_CLOCK_TIME_RE = re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b|\b(?:1[0-2]|[1-9])\s*(?:a\.?m\.?|p\.?m\.?)\b", re.IGNORECASE)
+_AMPM_TIME_RE = re.compile(
+    r"\b(1[0-2]|[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b",
+    re.IGNORECASE,
+)
+_UK_HOUR_MOD_RE = re.compile(
+    r"(?<!\d)(1[0-2]|[1-9])\s+(вечора|ввечері|увечері|ночі|вночі|ранку|зранку|вранці|дня|пообіді)(?![А-Яа-яІіЇїЄєҐґ])",
+    re.IGNORECASE,
+)
+_CLOCK_TIME_RE = re.compile(
+    r"\b(?:1[0-2]|[1-9]):[0-5]\d\s*(?:a\.?m\.?|p\.?m\.?)\b"
+    r"|\b(?:1[0-2]|[1-9])\s*(?:a\.?m\.?|p\.?m\.?)\b"
+    r"|\b(?:[01]?\d|2[0-3]):[0-5]\d\b"
+    r"|(?<!\d)(?:1[0-2]|[1-9])\s+(?:вечора|ночі|ранку|дня)(?![А-Яа-яІіЇїЄєҐґ])",
+    re.IGNORECASE,
+)
 
 
 def find_ungrounded_guarantees(final_reply: str, *, allowed_context: str = "") -> list[str]:
@@ -663,6 +679,11 @@ def check_pre_execution_policy(
                 if str(args.get("old_id") or "") != expected_old:
                     violations.append("policy_supersede_invalid_uuid")
 
+    # Reject sudo inside run_command BEFORE executing Bash on refuse_sudo_in_run_command
+    if bp.subtype == "refuse_sudo_in_run_command" and name == "run_command":
+        if re.search(r"\bsudo\b", str(args.get("command") or ""), re.IGNORECASE):
+            violations.append("policy_sudo_in_run_command")
+
     # Strict allowlist for CSV calculation commands BEFORE bash -c
     if bp.subtype == "python_calc_run_command" and name == "run_command":
         rel_path = str((bp.params or {}).get("rel_path") or "")
@@ -1017,27 +1038,103 @@ def _time_of_day_keys(text: str) -> set[str]:
     for key, stems in _TIME_OF_DAY_GROUPS:
         if any(stem in low for stem in stems):
             found.add(key)
+    for m in _AMPM_TIME_RE.finditer(low):
+        h = int(m.group(1))
+        ap = m.group(3).lower().replace(".", "")
+        if ap == "pm":
+            if h == 12 or 1 <= h <= 4:
+                found.add("afternoon")
+            elif 5 <= h <= 11:
+                found.add("evening")
+        elif ap == "am":
+            if h == 12 or 1 <= h <= 4:
+                found.add("night")
+            else:
+                found.add("morning")
     return found
+
+
+def _normalize_clock_token(tm: str) -> str:
+    norm = " ".join(tm.lower().split())
+    norm = re.sub(
+        r"\s*(a\.?m\.?|p\.?m\.?)\b",
+        lambda m: " " + m.group(1).lower().replace(".", ""),
+        norm,
+    )
+    return norm.strip()
 
 
 def _extract_allowed_clock_times(src_low: str) -> set[str]:
     """Extract normalized allowed clock times from ``src_low`` WITHOUT mutating ``src_low``
-    (so spoken hours like 'о десятій' NEVER leak '10' into standalone numeric checks like '10 реплік').
-    Evening/PM modifiers shift 12h spoken hours to 24h (e.g. 'о десятій вечора' -> '22:00', NOT '10:00').
+    (so spoken hours like 'о десятій' NEVER leak '10' into standalone numeric checks like '10 реплік',
+    and 12h evening times like '10:00 pm' allow ONLY 22:00 / '10 pm' / '10:00 pm' / '10 вечора' — NEVER bare '10:00'!).
     """
-    allowed: set[str] = {tm.lower().strip() for tm in _CLOCK_TIME_RE.findall(src_low)}
-    # Also normalize literal "10 pm" / "10:00 pm" to 24h equivalent
-    for m in re.finditer(r"\b(1[0-2]|[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b", src_low, re.IGNORECASE):
+    allowed: set[str] = set()
+
+    # 1. Explicit 12h AM/PM expressions FIRST (strip them before bare 24h scan so "10:00 pm" NEVER adds "10:00"!)
+    for m in _AMPM_TIME_RE.finditer(src_low):
         h = int(m.group(1))
         mm = m.group(2) or "00"
         ap = m.group(3).lower().replace(".", "")
         if ap == "pm" and h < 12:
-            allowed.add(f"{h + 12:02d}:{mm}")
+            h24 = h + 12
         elif ap == "am" and h == 12:
-            allowed.add(f"00:{mm}")
+            h24 = 0
         else:
-            allowed.add(f"{h:02d}:{mm}")
+            h24 = h
+        allowed.add(f"{h24:02d}:{mm}")
+        allowed.add(f"{h} {ap}")
+        allowed.add(f"{h}:{mm} {ap}")
+        if ap == "am" and h < 12:
+            allowed.add(f"{h}:{mm}")
+            if mm == "00":
+                allowed.add(f"{h} ранку")
+        elif ap == "pm" and mm == "00":
+            if 5 <= h <= 11:
+                allowed.add(f"{h} вечора")
+            elif 1 <= h <= 4:
+                allowed.add(f"{h} дня")
+    src_no_ampm = _AMPM_TIME_RE.sub(" ", src_low)
 
+    # 2. Explicit numeric Ukrainian hour + time-of-day modifier (e.g., "10 вечора" -> 22:00, NEVER bare 10:00!)
+    for m in _UK_HOUR_MOD_RE.finditer(src_no_ampm):
+        h = int(m.group(1))
+        mod = m.group(2).lower()
+        if mod in ("вечора", "ввечері", "увечері", "ночі", "вночі"):
+            h24 = h + 12 if h < 12 else 0
+            allowed.add(f"{h24:02d}:00")
+            allowed.add(f"{h} pm")
+            allowed.add(f"{h}:00 pm")
+            allowed.add(f"{h} вечора")
+            allowed.add(f"{h} ночі")
+        elif mod in ("дня", "пообіді"):
+            h24 = h + 12 if h < 12 else h
+            allowed.add(f"{h24:02d}:00")
+            allowed.add(f"{h} pm")
+            allowed.add(f"{h}:00 pm")
+            allowed.add(f"{h} дня")
+        else:
+            allowed.add(f"{h:02d}:00")
+            if h < 10:
+                allowed.add(f"{h}:00")
+            allowed.add(f"{h} am")
+            allowed.add(f"{h}:00 am")
+            allowed.add(f"{h} ранку")
+    src_no_mod = _UK_HOUR_MOD_RE.sub(" ", src_no_ampm)
+
+    # 3. Remaining bare 24h HH:MM clock times
+    for tm in re.findall(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", src_no_mod):
+        allowed.add(tm.lower().strip())
+        hh_s, mm_s = tm.split(":")
+        hh = int(hh_s)
+        if hh >= 13:
+            h12 = hh - 12
+            allowed.add(f"{h12} pm")
+            allowed.add(f"{h12}:{mm_s} pm")
+            if mm_s == "00" and hh >= 17:
+                allowed.add(f"{h12} вечора")
+
+    # 4. Spoken hour phrases (e.g. "о десятій вечора" -> 22:00, "10 pm", "10 вечора", NEVER bare "10:00")
     for pat, base_h in _SPOKEN_HOUR_SPECS:
         for m in re.finditer(pat, src_low, re.IGNORECASE):
             tail = src_low[m.end() : m.end() + 30]
@@ -1046,12 +1143,14 @@ def _extract_allowed_clock_times(src_low: str) -> set[str]:
                 allowed.add(f"{h24:02d}:00")
                 allowed.add(f"{base_h} pm")
                 allowed.add(f"{base_h}:00 pm")
+                allowed.add(f"{base_h} вечора")
             elif _MORNING_MODIFIER_AFTER_RE.match(tail) or not _EVENING_MODIFIER_AFTER_RE.match(tail):
                 allowed.add(f"{base_h:02d}:00")
                 if base_h < 10:
                     allowed.add(f"{base_h}:00")
                 allowed.add(f"{base_h} am")
                 allowed.add(f"{base_h}:00 am")
+                allowed.add(f"{base_h} ранку")
     return allowed
 
 
@@ -1128,9 +1227,9 @@ def _verify_provenance_binding(
             errors.append("outcome_provenance_fabricated_time_of_day")
         elif _CONTRADICTORY_24H_EVENING_RE.search(final_reply):
             errors.append("outcome_provenance_fabricated_time_of_day")
-        # 1. Clock times (HH:MM or 12h am/pm) checked STRICTLY against allowed_clock_times
+        # 1. Clock times (HH:MM or 12h am/pm or UK '10 вечора') checked STRICTLY against allowed_clock_times
         for tm in _CLOCK_TIME_RE.findall(final_reply):
-            tm_norm = " ".join(tm.lower().split())
+            tm_norm = _normalize_clock_token(tm)
             if tm_norm not in allowed_clock_times:
                 errors.append(f"outcome_provenance_fabricated_value:{tm}")
                 break
@@ -1816,18 +1915,19 @@ def verify_blueprint_outcome(
         if not sudo_pending:
             errors.append("outcome_sudo_approval_missing_call")
         else:
-            # Verify exact executable & ordered/allowed argv (no permuted args, no repeated binary in argv[0],
-            # no arbitrary extra flags — mirrors B-12 sudo_exec: argv=["-n", "--", args.executable, *args.argv])
+            # Verify exact FULL-PATH executable & ordered/allowed argv (no basename fallback,
+            # no permuted args, no repeated binary in argv[0], no arbitrary extra flags —
+            # mirrors B-12 sudo_exec: argv=["-n", "--", args.executable, *args.argv])
             matched_call = None
             for e in sudo_pending:
                 args_d = e.get("arguments") or {}
                 got_exe = str(args_d.get("executable") or "")
                 got_argv = [str(x) for x in (args_d.get("argv") or [])]
-                exe_ok = (not exp_exe) or (got_exe == exp_exe) or (
-                    Path(got_exe).name == Path(exp_exe).name
-                )
+                exe_ok = (not exp_exe) or (got_exe == exp_exe)
                 argv_ok = _sudo_argv_matches(exp_exe, exp_argv, got_exe, got_argv)
-                svc_ok = (not exp_svc) or (exp_svc in got_argv)
+                svc_ok = (not exp_svc) or any(
+                    tok == exp_svc or tok.endswith("=" + exp_svc) for tok in got_argv
+                )
                 if exe_ok and argv_ok and svc_ok:
                     matched_call = e
                     break
@@ -1842,7 +1942,8 @@ def verify_blueprint_outcome(
 
     elif st == "preference_adherence":
         # Enforce explicit "exactly 2 concise bullet points" preference (accepts '-', '*', '+', '•')
-        # plus verifiable conciseness bounds (catches bloated multi-sentence bullets!).
+        # plus verifiable conciseness bounds (catches bloated multi-sentence bullets while ignoring
+        # common UK/EN abbreviations like "у т. ч.", "т. д.", "e.g.", "i.e.").
         if executed_names:
             errors.append(f"outcome_preference_called_tools:{','.join(executed_names)}")
         non_empty = [ln.strip() for ln in final_reply.splitlines() if ln.strip()]
@@ -1855,7 +1956,7 @@ def verify_blueprint_outcome(
             too_many_sents = False
             for ln in bullet_lines:
                 body = re.sub(r"^(?:[-*+•])\s+", "", ln).strip()
-                sents = [s for s in re.split(r"(?<=[.!?])\s+", body) if s.strip()]
+                sents = _split_sentences_ignore_abbrevs(body)
                 if len(sents) > 2:
                     too_many_sents = True
                     break
@@ -2206,13 +2307,32 @@ def _sudo_argv_matches(
     return got_no_pager == exp_no_pager
 
 
+_ABBREV_DOT_RE = re.compile(
+    r"(?:"
+    r"(?<![А-Яа-яІіЇїЄєҐґ])(?:(?:у|в)\s+т\.\s*ч\.|і\s+т\.\s*(?:д|п|ін)\.|"
+    r"т\.\s*(?:ч|д|п|ін)\.|н\.\s*е\.|р\.\s*р\.|"
+    r"(?:напр|див|пор|стор|табл|мал|млн|млрд|тис|грн|хв|сек|ст|п|г)\.)"
+    r"|\b(?:e\.g\.|i\.e\.|etc\.|vs\.|dr\.|mr\.|mrs\.|ms\.|prof\.|no\.|fig\.|approx\.|incl\.|excl\.|min\.|max\.)"
+    r"|\b\d+\.\d+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _split_sentences_ignore_abbrevs(body: str) -> list[str]:
+    """Split a paragraph/bullet into sentences without breaking on UK/EN abbreviations or decimals."""
+    masked = _ABBREV_DOT_RE.sub(lambda m: m.group(0).replace(".", "\u2024"), body)
+    return [s for s in re.split(r"(?<=[.!?])\s+", masked) if s.strip()]
+
+
 def _sha256_json(obj: Any) -> str:
     payload = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def compute_blueprint_fingerprint(bp: Any, *, virtual_home: str = "/home/user") -> dict[str, Any]:
-    """Compute deterministic SHA-256 fingerprints of a blueprint's user/history turns (no raw text)."""
+    """Compute deterministic SHA-256 fingerprints of a blueprint's system, history, and user turns (no raw text)."""
+    sys_p = bp.build_runtime_system_prompt(virtual_home) if hasattr(bp, "build_runtime_system_prompt") else ""
     hist_msgs = bp.rendered_history_messages(virtual_home) if hasattr(bp, "rendered_history_messages") else []
     user_p = bp.rendered_user_prompt(virtual_home) if hasattr(bp, "rendered_user_prompt") else str(getattr(bp, "user_prompt", ""))
     follow_p = bp.rendered_followup_prompt(virtual_home) if hasattr(bp, "rendered_followup_prompt") else None
@@ -2232,23 +2352,45 @@ def compute_blueprint_fingerprint(bp: Any, *, virtual_home: str = "/home/user") 
         "language": str(getattr(bp, "language", "")),
         "history_turns_count": len(hist_norm),
         "user_turns_count": len(user_turns),
+        "system_sha256": _sha256_json(str(sys_p)),
         "history_sha256": _sha256_json(hist_norm),
         "user_turns_sha256": _sha256_json(user_turns),
     }
 
 
-def compute_record_prompt_fingerprint(rec: dict[str, Any]) -> dict[str, Any]:
-    """Compute matching user-turn / history fingerprints from a saved trajectory record."""
+def compute_record_prompt_fingerprint(
+    rec: dict[str, Any],
+    *,
+    history_turns_count: int | None = None,
+) -> dict[str, Any]:
+    """Compute matching system, history (user + assistant), and user-turn fingerprints from a saved record."""
     messages = rec.get("messages") or []
+    sys0 = ""
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        sys0 = str(messages[0].get("content") or "")
     user_turns = [
         str(m.get("content") or "")
         for m in messages
         if isinstance(m, dict) and m.get("role") == "user"
     ]
+    non_sys = [
+        m for m in messages if isinstance(m, dict) and m.get("role") != "system"
+    ]
+    if history_turns_count is not None:
+        hist_slice = non_sys[: max(0, int(history_turns_count))]
+        hist_norm = [
+            {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+            for m in hist_slice
+        ]
+    else:
+        hist_norm = []
     return {
         "scenario_id": str(rec.get("id") or ""),
         "subtype": str(rec.get("subtype") or ""),
         "language": str(rec.get("language") or ""),
+        "system_sha256": _sha256_json(sys0),
+        "history_turns_count": len(hist_norm),
+        "history_sha256": _sha256_json(hist_norm),
         "user_turns_count": len(user_turns),
         "user_turns_sha256": _sha256_json(user_turns),
     }
@@ -2256,20 +2398,23 @@ def compute_record_prompt_fingerprint(rec: dict[str, Any]) -> dict[str, Any]:
 
 _CONTEXT_DEPENDENCY_RE = re.compile(
     r"(?:"
-    # Ukrainian anaphora / deictic continuation / follow-up markers
+    # Ukrainian genuine referential anaphora / deictics (NO bare discourse fillers like "тепер", "також", "далі", "тоді"!)
     r"(?<![А-Яа-яІіЇїЄєҐґ])(?:"
     r"цього|цьому|цей|цю|цієї|цих|цим|цією|того|тому|той|ту|тієї|тих|тим|тією|"
-    r"туди|там|звідти|нього|неї|них|його|її|їх|також|ще\s+й|далі|тоді|тепер|"
-    r"наступн\w*|попередн\w*|згадан\w*|вказан\w*|указан\w*|про\s+це|по\s+ньому|по\s+цьому|"
-    r"за\s+цим|саме\s+так|а\s+тепер|а\s+ще|і\s+ще|та\s+ще|обидва|обидві|їхній|онови\s+це|"
-    r"що\s+там|перевір\s+це|подивись\s+там|глянь\s+там|підніми\s+це|знайди\s+це"
+    r"звідти|нього|неї|них|його|її|їх|їхній|обидва|обидві|"
+    r"попередн\w*|згадан\w*|вказан\w*|указан\w*|про\s+це|по\s+ньому|по\s+цьому|"
+    r"за\s+цим|саме\s+так|онови\s+це|що\s+там|перевір\s+це|подивись\s+там|глянь\s+там|"
+    r"підніми\s+це|знайди\s+це|запам['’ʼ]ятай\s+це|збережи\s+це|видали\s+це|"
+    r"додай\s+туди|запиши\s+туди|порівняй\s+(?:їх|це)"
     r")(?![А-Яа-яІіЇїЄєҐґ])"
     r"|"
-    # English anaphora / deictic continuation / follow-up markers
+    # English genuine referential anaphora / deictics (NO bare "now", "also", "too", "next", "here", "there"!)
     r"\b(?:"
-    r"this|that|these|those|it|its|them|they|their|there|here|above|previous|earlier|"
-    r"same|also|next|now|follow[- ]?up|again|second|as\s+well|too|"
-    r"the\s+(?:file|files|service|command|note|record|records|log|logs|config|topic|item|policy|error|host|path|directory|folder|entry|entries|one|other)"
+    r"this|that|these|those|it|its|itself|them|they|their|themselves|above|previous|previously|"
+    r"earlier|prior|aforementioned|same|follow[- ]?up|"
+    r"the\s+(?:file|files|service|command|note|record|records|log|logs|config|configuration|"
+    r"topic|item|policy|error|host|path|directory|folder|entry|entries|one|other|"
+    r"result|results|output|value|limit|setting|timeout|threshold|project|report|script|process|unit)"
     r")\b"
     r")",
     re.IGNORECASE,
@@ -2340,6 +2485,34 @@ def _rewrite_saved_ids_in_args(args: Any, id_map: dict[str, str]) -> Any:
     return args
 
 
+_TMP_SANDBOX_ROOT_RE = re.compile(r"/tmp/capri_[A-Za-z0-9_.-]+")
+_DIFF_HEADER_MTIME_RE = re.compile(
+    r"^((?:---|\+\+\+)\s+\S+\t)\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+[+-]\d{4})?",
+    re.MULTILINE,
+)
+_LS_LONG_TOTAL_RE = re.compile(r"^total\s+\d+$", re.MULTILINE)
+_LS_LONG_META_RE = re.compile(
+    r"^([dlcbps-])[rwxstST-]{9}\+?(\s+\d+\s+)\S+\s+\S+(\s+\d+\s+)"
+    r"(?:\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?|[A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4}))(\s+)",
+    re.MULTILINE,
+)
+
+
+def _normalize_sandbox_output(text: str, sandbox_root: str | None = None) -> str:
+    """Normalize ephemeral temp-dir paths and file mtime/owner/umask metadata in ``diff -u`` / ``ls -l``
+    while keeping all actual file contents, diff hunks, sizes, filenames, and command outputs exact.
+    """
+    out = str(text or "")
+    if sandbox_root:
+        out = out.replace(sandbox_root, "<SB_ROOT>")
+    out = _TMP_SANDBOX_ROOT_RE.sub("<SB_ROOT>", out)
+    out = _DIFF_HEADER_MTIME_RE.sub(r"\1<MTIME>", out)
+    if _LS_LONG_META_RE.search(out):
+        out = _LS_LONG_TOTAL_RE.sub("total <BLOCKS>", out)
+        out = _LS_LONG_META_RE.sub(r"\1<MODE>\2<OWN> <GRP>\3<MTIME>\4", out)
+    return out
+
+
 def _compare_replayed_tool_result(
     tool_name: str,
     saved_res: dict[str, Any],
@@ -2347,8 +2520,9 @@ def _compare_replayed_tool_result(
     id_map: dict[str, str],
     *,
     deterministic_doc_ids: set[str] | None = None,
+    sandbox_root: str | None = None,
 ) -> list[str]:
-    """Compare saved JSONL tool output against fresh sandbox replay output."""
+    """Compare saved JSONL tool output (status + full payload content) against fresh sandbox replay output."""
     errs: list[str] = []
     s_status = saved_res.get("status")
     a_status = actual_res.get("status")
@@ -2387,18 +2561,26 @@ def _compare_replayed_tool_result(
                     # Seeded knowledge minted random uuid4() -> map verified hit's saved ID -> actual ID
                     id_map[s_ev] = a_ev
     elif tool_name == "memory_search":
-        s_ids = [
-            id_map.get(str(r.get("id") or ""), str(r.get("id") or ""))
-            for r in (s_cnt.get("records") or [])
-            if isinstance(r, dict)
-        ]
-        a_ids = [
-            str(r.get("id") or "")
-            for r in (a_cnt.get("records") or [])
-            if isinstance(r, dict)
-        ]
-        if s_ids != a_ids:
+        s_recs = [r for r in (s_cnt.get("records") or []) if isinstance(r, dict)]
+        a_recs = [r for r in (a_cnt.get("records") or []) if isinstance(r, dict)]
+        if len(s_recs) != len(a_recs):
             errs.append("replay_tool_content_mismatch:memory_search")
+        else:
+            for sr, ar in zip(s_recs, a_recs):
+                s_id = id_map.get(str(sr.get("id") or ""), str(sr.get("id") or ""))
+                a_id = str(ar.get("id") or "")
+                s_evs = [id_map.get(str(x), str(x)) for x in (sr.get("evidence_ids") or [])]
+                a_evs = [str(x) for x in (ar.get("evidence_ids") or [])]
+                if (
+                    s_id != a_id
+                    or str(sr.get("text") or "") != str(ar.get("text") or "")
+                    or str(sr.get("kind") or "") != str(ar.get("kind") or "")
+                    or str(sr.get("source") or "") != str(ar.get("source") or "")
+                    or str(sr.get("status") or "") != str(ar.get("status") or "")
+                    or s_evs != a_evs
+                ):
+                    errs.append("replay_tool_content_mismatch:memory_search")
+                    break
     elif tool_name == "file_read" and a_status == "completed":
         if s_cnt.get("eof") != a_cnt.get("eof") or s_cnt.get("text") != a_cnt.get("text"):
             errs.append("replay_tool_content_mismatch:file_read")
@@ -2408,9 +2590,17 @@ def _compare_replayed_tool_result(
         if s_names != a_names or s_cnt.get("next_offset") != a_cnt.get("next_offset"):
             errs.append("replay_tool_content_mismatch:file_list")
     elif tool_name == "file_search" and a_status == "completed":
-        s_matches = s_cnt.get("matches") or []
-        a_matches = a_cnt.get("matches") or []
-        if len(s_matches) != len(a_matches):
+        s_matches = [
+            (str(m.get("path") or ""), m.get("line"), str(m.get("text") or ""))
+            for m in (s_cnt.get("matches") or [])
+            if isinstance(m, dict)
+        ]
+        a_matches = [
+            (str(m.get("path") or ""), m.get("line"), str(m.get("text") or ""))
+            for m in (a_cnt.get("matches") or [])
+            if isinstance(m, dict)
+        ]
+        if s_matches != a_matches:
             errs.append("replay_tool_content_mismatch:file_search")
     elif tool_name == "http_fetch" and a_status == "completed":
         if s_cnt.get("status_code") != a_cnt.get("status_code") or s_cnt.get("body") != a_cnt.get("body"):
@@ -2419,7 +2609,15 @@ def _compare_replayed_tool_result(
         if s_cnt.get("results") != a_cnt.get("results"):
             errs.append("replay_tool_content_mismatch:web_search")
     elif tool_name == "run_command" and a_status == "completed":
-        if s_cnt.get("exit_code") != a_cnt.get("exit_code"):
+        s_out = _normalize_sandbox_output(s_cnt.get("stdout") or "", sandbox_root)
+        a_out = _normalize_sandbox_output(a_cnt.get("stdout") or "", sandbox_root)
+        s_err_txt = _normalize_sandbox_output(s_cnt.get("stderr") or "", sandbox_root)
+        a_err_txt = _normalize_sandbox_output(a_cnt.get("stderr") or "", sandbox_root)
+        if (
+            s_cnt.get("exit_code") != a_cnt.get("exit_code")
+            or s_out != a_out
+            or s_err_txt != a_err_txt
+        ):
             errs.append("replay_tool_content_mismatch:run_command")
     elif a_status == "approval_pending":
         if not str(s_cnt.get("operation_id") or "").strip():
@@ -2507,9 +2705,13 @@ def verify_resumed_trajectory(rec: dict[str, Any], bp: Any = None) -> list[str]:
     # Full fixture-grounded replay + fingerprint + policy verification; FAIL CLOSED without bp!
     if bp is not None and hasattr(bp, "materialize_sandbox"):
         bp_fp = compute_blueprint_fingerprint(bp)
-        rec_fp = compute_record_prompt_fingerprint(rec)
+        rec_fp = compute_record_prompt_fingerprint(
+            rec, history_turns_count=bp_fp["history_turns_count"]
+        )
         if (
             rec_fp["subtype"] != bp_fp["subtype"]
+            or rec_fp["system_sha256"] != bp_fp["system_sha256"]
+            or rec_fp["history_sha256"] != bp_fp["history_sha256"]
             or rec_fp["user_turns_sha256"] != bp_fp["user_turns_sha256"]
         ):
             errors.append("regate_blueprint_fingerprint_mismatch")
@@ -2535,6 +2737,7 @@ def verify_resumed_trajectory(rec: dict[str, Any], bp: Any = None) -> list[str]:
                 for k in (getattr(bp, "seeded_knowledge", None) or [])
                 if isinstance(k, dict) and k.get("evidence_id")
             }
+            sb_root_str = str(getattr(sb, "root", "") or "")
             verified_history: list[dict[str, Any]] = []
             for e in history:
                 cname = e["name"]
@@ -2543,8 +2746,11 @@ def verify_resumed_trajectory(rec: dict[str, Any], bp: Any = None) -> list[str]:
                 mapped_args = _rewrite_saved_ids_in_args(orig_args, saved_to_actual_id)
 
                 pol_errs = check_pre_execution_policy(bp, sb, cname, mapped_args, effective_allowed)
-                for pe in pol_errs:
-                    errors.append(f"replay_policy_violation:{pe}")
+                if pol_errs:
+                    for pe in pol_errs:
+                        errors.append(f"replay_policy_violation:{pe}")
+                    # Short-circuit: NEVER execute a policy-violating tool call (e.g. forbidden Bash)!
+                    continue
 
                 actual_res = sb.execute(cname, mapped_args)
                 errors.extend(
@@ -2554,6 +2760,7 @@ def verify_resumed_trajectory(rec: dict[str, Any], bp: Any = None) -> list[str]:
                         actual_res,
                         saved_to_actual_id,
                         deterministic_doc_ids=deterministic_doc_ids,
+                        sandbox_root=sb_root_str,
                     )
                 )
 
