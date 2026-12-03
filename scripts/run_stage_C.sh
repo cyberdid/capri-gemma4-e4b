@@ -33,12 +33,16 @@ else
 fi
 OUT_LOG="${JOB_DIR}/${LOG_PREFIX}.out"
 BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
+HARD_STOP_MARGIN_CU="${CAPRI_HARD_STOP_MARGIN_CU:-0.3}"
+EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
+RATE_MIN_ELAPSED_SEC="${CAPRI_RATE_MIN_ELAPSED_SEC:-60}"
 PROBE_STEPS="${CAPRI_PROBE_STEPS:-5}"
 WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-25200}"
 WATCHDOG_POLL_SEC="${CAPRI_WATCHDOG_POLL_SEC:-90}"
+WATCHDOG_MAX_POLL_FAILURES="${CAPRI_WATCHDOG_MAX_POLL_FAILURES:-3}"
 STOP_CONFIRM_RETRIES="${CAPRI_STOP_CONFIRM_RETRIES:-5}"
 STOP_CONFIRM_WAIT_SEC="${CAPRI_STOP_CONFIRM_WAIT_SEC:-5}"
-STOP_FLAG_REMOTE="/content/STAGE_C_STOP_FOR_EXPORT"
+STOP_FLAG_REMOTE="${CAPRI_STOP_FLAG_REMOTE:-/content/STAGE_C_STOP_FOR_EXPORT}"
 
 mkdir -p "${JOB_DIR}"
 
@@ -121,11 +125,47 @@ for fname, uri in (("train.jsonl", train_uri), ("val.jsonl", val_uri)):
 PY
 
 get_balance() {
-  "${COLAB}" usage 2>&1 | awk '/Current balance:/ {print $3; exit}'
+  local out rc
+  set +e
+  out="$("${COLAB}" usage 2>&1)"
+  rc=$?
+  set -e
+  if [[ "${rc}" -ne 0 ]]; then
+    return 1
+  fi
+  python3 - "${out}" <<'PY'
+import math, re, sys
+text = sys.argv[1]
+m = re.search(r"Current balance:\s*(\S+)", text)
+if not m:
+    sys.exit(1)
+try:
+    val = float(m.group(1))
+except ValueError:
+    sys.exit(1)
+if not math.isfinite(val) or val < 0.0:
+    sys.exit(1)
+print(f"{val:.4f}")
+PY
 }
 
 get_active_assignments() {
-  "${COLAB}" usage 2>&1 | awk '/Active assignments:/ {print $3; exit}'
+  local out rc
+  set +e
+  out="$("${COLAB}" usage 2>&1)"
+  rc=$?
+  set -e
+  if [[ "${rc}" -ne 0 ]]; then
+    return 1
+  fi
+  python3 - "${out}" <<'PY'
+import re, sys
+text = sys.argv[1]
+m = re.search(r"Active assignments:\s*(\d+)\b", text)
+if not m:
+    sys.exit(1)
+print(int(m.group(1)))
+PY
 }
 
 export_reserve_for_gpu() {
@@ -134,6 +174,15 @@ export_reserve_for_gpu() {
     H100*) echo "2.5" ;;
     A100*) echo "2.5" ;;
     *)     echo "1.0" ;;
+  esac
+}
+
+default_cu_rate_for_gpu() {
+  local gpu="$1"
+  case "${gpu^^}" in
+    H100*) echo "13.0" ;;
+    A100*) echo "6.0" ;;
+    *)     echo "2.8" ;;
   esac
 }
 
@@ -152,15 +201,16 @@ confirm_session_stopped() {
   local attempt active_n sess_out
   for attempt in $(seq 1 "${STOP_CONFIRM_RETRIES}"); do
     "${COLAB}" stop --session "${sess}" || true
-    active_n="$(get_active_assignments || true)"
-    sess_out="$("${COLAB}" sessions 2>&1 || true)"
-    if [[ "${active_n}" == "0" ]] || echo "${sess_out}" | grep -q "No active sessions"; then
-      if [[ -z "${active_n}" || "${active_n}" == "0" ]]; then
-        echo "[STOP_CONFIRMED] Session ${sess} stopped (Active assignments: ${active_n:-0}, attempt ${attempt}/${STOP_CONFIRM_RETRIES})." >&2
+    if active_n="$(get_active_assignments)" && [[ "${active_n}" == "0" ]]; then
+      sess_out="$("${COLAB}" sessions 2>&1 || true)"
+      if ! echo "${sess_out}" | grep -Fq "${sess}"; then
+        echo "[STOP_CONFIRMED] Session ${sess} stopped (Active assignments: 0, attempt ${attempt}/${STOP_CONFIRM_RETRIES})." >&2
         return 0
       fi
+    else
+      active_n="unavailable"
     fi
-    echo "[STOP_RETRY] Session ${sess} still active (Active assignments: ${active_n:-unknown}, attempt ${attempt}/${STOP_CONFIRM_RETRIES}); retrying..." >&2
+    echo "[STOP_RETRY] Session ${sess} not confirmed stopped (Active assignments: ${active_n}, attempt ${attempt}/${STOP_CONFIRM_RETRIES}); retrying..." >&2
     sleep "${STOP_CONFIRM_WAIT_SEC}"
   done
   echo "ERROR: Failed to confirm Active assignments: 0 after stopping ${sess} (${STOP_CONFIRM_RETRIES} attempts)!" >&2
@@ -280,13 +330,39 @@ if ! echo "${ACTIVE_CHECK}" | grep -q "No active sessions"; then
   exit 1
 fi
 
-TOTAL_START_BALANCE="$(get_balance || true)"
-echo "=== TOTAL_START_BALANCE=${TOTAL_START_BALANCE:-unknown} CU (Stage C cap=${BUDGET_LIMIT_CU} CU, GPU order='${GPU_ORDER_STR}') ==="
+if ! TOTAL_START_BALANCE="$(get_balance)"; then
+  echo "ERROR: Cannot read valid initial Colab CU balance (empty/invalid/command error); failing closed without allocating GPU." >&2
+  exit 1
+fi
+echo "=== TOTAL_START_BALANCE=${TOTAL_START_BALANCE} CU (Stage C cap=${BUDGET_LIMIT_CU} CU, GPU order='${GPU_ORDER_STR}') ==="
 
 CURRENT_SESSION=""
+LAST_GPU_TYPE="unknown"
 WATCHDOG_PID=""
 EXEC_PID=""
 EXEC_PID_FILE=""
+STOP_CONFIRM_FAILED=0
+
+publish_failed_status() {
+  local reason="$1"
+  local gpu="${2:-unknown}"
+  local status_dest="${GCS_ROOT}/runs/${RUN_NAME}/stage_c_status.json"
+  python3 - "${reason}" "${gpu}" "${status_dest}" <<'PY' || true
+import json, subprocess, sys, tempfile, time
+reason, gpu, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+p = {
+    "status": "FAILED",
+    "exit_code": 1,
+    "reason": reason,
+    "gpu": gpu,
+    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+    json.dump(p, tf, indent=2)
+    fn = tf.name
+subprocess.run(["gcloud", "storage", "cp", fn, dest], check=False)
+PY
+}
 
 kill_running_exec() {
   local pid="${EXEC_PID}"
@@ -301,6 +377,7 @@ kill_running_exec() {
 }
 
 stop_current_session() {
+  local gpu="${1:-${LAST_GPU_TYPE:-unknown}}"
   if [[ -n "${WATCHDOG_PID}" ]]; then
     pkill -P "${WATCHDOG_PID}" 2>/dev/null || true
     kill "${WATCHDOG_PID}" 2>/dev/null || true
@@ -308,21 +385,52 @@ stop_current_session() {
     WATCHDOG_PID=""
   fi
   if [[ -n "${CURRENT_SESSION}" ]]; then
-    confirm_session_stopped "${CURRENT_SESSION}" || true
-    CURRENT_SESSION=""
+    local sess_to_stop="${CURRENT_SESSION}"
+    if confirm_session_stopped "${sess_to_stop}"; then
+      CURRENT_SESSION=""
+      return 0
+    else
+      STOP_CONFIRM_FAILED=1
+      echo "ERROR: Stop confirmation FAILED for ${sess_to_stop}; marking run FAILED!" >&2
+      publish_failed_status "stop_confirmation_failed" "${gpu}"
+      CURRENT_SESSION=""
+      return 1
+    fi
   fi
+  return 0
+}
+
+run_tracked_colab_upload() {
+  local sess="$1"
+  local local_path="$2"
+  local remote_path="$3"
+  "${COLAB}" upload --session "${sess}" "${local_path}" "${remote_path}" &
+  EXEC_PID=$!
+  echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
+  local rc=0
+  set +e
+  wait "${EXEC_PID}"
+  rc=$?
+  set -e
+  EXEC_PID=""
+  rm -f "${EXEC_PID_FILE}"
+  return "${rc}"
 }
 
 cleanup() {
   local rc=$?
   echo "=== CLEANUP (rc=${rc}) ==="
-  stop_current_session
+  if ! stop_current_session "${LAST_GPU_TYPE:-unknown}"; then
+    rc=1
+  fi
+  if [[ "${STOP_CONFIRM_FAILED}" -ne 0 && "${rc}" -eq 0 ]]; then
+    rc=1
+  fi
   echo "=== POST-CHECK COLAB SESSIONS & USAGE ==="
   "${COLAB}" sessions || true
   "${COLAB}" usage || true
-  local end_bal
-  end_bal="$(get_balance || true)"
-  if [[ -n "${TOTAL_START_BALANCE}" && -n "${end_bal}" ]]; then
+  local end_bal=""
+  if end_bal="$(get_balance)"; then
     python3 -c "print(f'=== TOTAL_STAGE_C_CU_SPENT={float(\"${TOTAL_START_BALANCE}\") - float(\"${end_bal}\"):.2f} CU (start=${TOTAL_START_BALANCE}, end=${end_bal}) ===')" || true
   fi
   exit "${rc}"
@@ -337,12 +445,14 @@ RUN_ATTEMPT_ID="$(date -u +%Y%m%dT%H%M%SZ)_$$"
 FINAL_RC=1
 for idx in "${!GPU_TIERS[@]}"; do
   GPU_TYPE="${GPU_TIERS[$idx]}"
+  LAST_GPU_TYPE="${GPU_TYPE}"
   IS_LAST=0
   if [[ $((idx + 1)) -eq "${NUM_TIERS}" ]]; then
     IS_LAST=1
   fi
   SESSION="${SESSION_BASE}-${GPU_TYPE,,}"
   EXPORT_RESERVE="$(export_reserve_for_gpu "${GPU_TYPE}")"
+  DEFAULT_CU_RATE="$(default_cu_rate_for_gpu "${GPU_TYPE}")"
   MIN_REQUIRED_CU="$(min_required_cu_for_gpu "${GPU_TYPE}")"
   TIER_STATUS_GCS_URI="${GCS_ROOT}/runs/${RUN_NAME}/status_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}_tier$((idx+1)).json"
   TIER_LOG="${JOB_DIR}/${LOG_PREFIX}_${GPU_TYPE,,}_tier$((idx+1)).out"
@@ -351,31 +461,30 @@ for idx in "${!GPU_TIERS[@]}"; do
   rm -f "${HARD_STOP_MARKER}" "${EXEC_PID_FILE}"
   : > "${TIER_LOG}"
 
-  # Hard CU budget check BEFORE EVERY GPU allocation (strict remaining CU, no artificial floor)
-  REMAINING_BUDGET="${BUDGET_LIMIT_CU}"
-  SPENT_SO_FAR="0.00"
-  CUR_BAL="$(get_balance || true)"
-  if [[ -n "${TOTAL_START_BALANCE}" ]]; then
-    if [[ -z "${CUR_BAL}" ]]; then
-      echo "ERROR: Cannot read current Colab CU balance before allocating ${GPU_TYPE}; failing closed." >&2
-      FINAL_RC=1
-      break
-    fi
-    BUDGET_CHECK="$(python3 -c "
-spent = float('${TOTAL_START_BALANCE}') - float('${CUR_BAL}')
-rem = float('${BUDGET_LIMIT_CU}') - spent
-min_req = float('${MIN_REQUIRED_CU}')
-ok = 'OK' if (rem >= min_req and rem > 0.0) else 'INSUFFICIENT'
-print(f'{spent:.2f} {rem:.2f} {ok}')
-")"
-    SPENT_SO_FAR="$(echo "${BUDGET_CHECK}" | awk '{print $1}')"
-    REMAINING_BUDGET="$(echo "${BUDGET_CHECK}" | awk '{print $2}')"
-    BUDGET_VERDICT="$(echo "${BUDGET_CHECK}" | awk '{print $3}')"
-    if [[ "${BUDGET_VERDICT}" != "OK" ]]; then
-      echo "ERROR: Insufficient Stage C CU budget for ${GPU_TYPE}: spent=${SPENT_SO_FAR}/${BUDGET_LIMIT_CU} CU, remaining=${REMAINING_BUDGET} CU < min_required=${MIN_REQUIRED_CU} CU (incl. export reserve ${EXPORT_RESERVE} CU) — NOT allocating GPU!" >&2
-      FINAL_RC=1
-      continue
-    fi
+  # Hard CU budget check BEFORE EVERY GPU allocation (fail-closed on missing/invalid balance)
+  if ! CUR_BAL="$(get_balance)"; then
+    echo "ERROR: Cannot read valid current Colab CU balance before allocating ${GPU_TYPE}; failing closed." >&2
+    FINAL_RC=1
+    break
+  fi
+  BUDGET_CHECK="$(python3 - "${TOTAL_START_BALANCE}" "${CUR_BAL}" "${BUDGET_LIMIT_CU}" "${MIN_REQUIRED_CU}" <<'PY'
+import math, sys
+start, cur, lim, min_req = (float(x) for x in sys.argv[1:5])
+if not all(math.isfinite(x) for x in (start, cur, lim, min_req)):
+    sys.exit(1)
+spent = start - cur
+rem = lim - spent
+ok = "OK" if (rem >= min_req and rem > 0.0) else "INSUFFICIENT"
+print(f"{spent:.2f} {rem:.2f} {ok}")
+PY
+)"
+  SPENT_SO_FAR="$(echo "${BUDGET_CHECK}" | awk '{print $1}')"
+  REMAINING_BUDGET="$(echo "${BUDGET_CHECK}" | awk '{print $2}')"
+  BUDGET_VERDICT="$(echo "${BUDGET_CHECK}" | awk '{print $3}')"
+  if [[ "${BUDGET_VERDICT}" != "OK" ]]; then
+    echo "ERROR: Insufficient Stage C CU budget for ${GPU_TYPE}: spent=${SPENT_SO_FAR}/${BUDGET_LIMIT_CU} CU, remaining=${REMAINING_BUDGET} CU < min_required=${MIN_REQUIRED_CU} CU (incl. export reserve ${EXPORT_RESERVE} CU) — NOT allocating GPU!" >&2
+    FINAL_RC=1
+    continue
   fi
   echo "=== [TIER $((idx+1))/${NUM_TIERS}] TRYING GPU=${GPU_TYPE} (spent=${SPENT_SO_FAR} CU, remaining_budget=${REMAINING_BUDGET} CU, min_required=${MIN_REQUIRED_CU} CU, export_reserve=${EXPORT_RESERVE} CU, is_last=${IS_LAST}) ==="
 
@@ -416,64 +525,188 @@ print(f'{spent:.2f} {rem:.2f} {ok}')
     continue
   fi
 
-  echo "=== UPLOADING STAGE C REPO, MANIFEST, DRIVER & SA KEY TO ${SESSION} ==="
-  "${COLAB}" upload --session "${SESSION}" "${JOB_DIR}/capri_repo_C.tar.gz" /content/capri_repo_C.tar.gz
-  "${COLAB}" upload --session "${SESSION}" "${STAGE_B_MANIFEST}" /content/stage_B_manifest.json
-  "${COLAB}" upload --session "${SESSION}" "${SA_KEY}" /content/sa-key.json
-  "${COLAB}" upload --session "${SESSION}" "${JOB_DIR}/stage_c_driver.py" /content/stage_c_driver.py
-
-  # Background CU budget watchdog:
-  # Marks STOP_SENT_MARKER ONLY AFTER `colab upload` returns 0!
+  # Start background CU budget watchdog IMMEDIATELY after GPU allocation (BEFORE uploads!):
+  # - Poll errors are NEVER treated as OK; consecutive failures trigger fail-closed HARD_STOP.
+  # - Graceful-to-hard stop reserve scales dynamically with the measured CU burn rate.
+  # - Marks STOP_SENT_MARKER ONLY AFTER `colab upload` returns 0.
+  SESSION_START_BALANCE="${CUR_BAL}"
+  SESSION_ALLOC_TS="$(date +%s)"
   STOP_SENT_MARKER="${JOB_DIR}/.stop_sent_${SESSION}"
   rm -f "${STOP_SENT_MARKER}" "${STOP_SENT_MARKER}.tmp"
-  if [[ -n "${TOTAL_START_BALANCE}" ]]; then
-    (
-      while true; do
-        sleep "${WATCHDOG_POLL_SEC}"
-        bal="$(get_balance || true)"
-        if [[ -n "${bal}" ]]; then
-          status_line="$(python3 -c "
-spent = float('${TOTAL_START_BALANCE}') - float('${bal}')
-limit = float('${BUDGET_LIMIT_CU}')
-res = float('${EXPORT_RESERVE}')
-if spent >= (limit - 0.3):
-    flag = 'HARD_STOP'
-elif spent >= (limit - res):
-    flag = 'GRACEFUL_EXPORT_STOP'
-else:
-    flag = 'OK'
-print(f'{spent:.2f} {flag}')
-" 2>/dev/null || echo "0.00 OK")"
-          spent_val="${status_line%% *}"
-          flag_val="${status_line##* }"
-          echo "[CU_WATCHDOG:${GPU_TYPE}] $(date -u +%H:%M:%SZ) start=${TOTAL_START_BALANCE} cur=${bal} spent=${spent_val}/${BUDGET_LIMIT_CU} CU status=${flag_val}"
-          if [[ "${flag_val}" == "GRACEFUL_EXPORT_STOP" && ! -f "${STOP_SENT_MARKER}" ]]; then
-            echo "[CU_WATCHDOG:${GPU_TYPE}] Reached export reserve threshold (${spent_val} CU) — uploading graceful stop signal..." >&2
-            printf "stop_at_spent_cu=%s\n" "${spent_val}" > "${STOP_SENT_MARKER}.tmp"
-            if "${COLAB}" upload --session "${SESSION}" "${STOP_SENT_MARKER}.tmp" "${STOP_FLAG_REMOTE}"; then
-              mv "${STOP_SENT_MARKER}.tmp" "${STOP_SENT_MARKER}"
-              echo "[CU_WATCHDOG:${GPU_TYPE}] Confirmed upload of ${STOP_FLAG_REMOTE}; marked ${STOP_SENT_MARKER}." >&2
-            else
-              rm -f "${STOP_SENT_MARKER}.tmp"
-              echo "[CU_WATCHDOG:${GPU_TYPE}] WARN: Failed to upload ${STOP_FLAG_REMOTE}; will retry on next poll!" >&2
-            fi
-          elif [[ "${flag_val}" == "HARD_STOP" ]]; then
-            echo "[CU_WATCHDOG:${GPU_TYPE}] HARD_STOP ceiling reached (${spent_val} CU) — terminating exec and stopping session ${SESSION} with confirmation!" >&2
-            printf "hard_stop_at_spent_cu=%s\n" "${spent_val}" > "${HARD_STOP_MARKER}"
+  (
+    poll_fail_count=0
+    while true; do
+      sleep "${WATCHDOG_POLL_SEC}"
+      if ! bal="$(get_balance)"; then
+        poll_fail_count=$((poll_fail_count + 1))
+        echo "[CU_WATCHDOG:${GPU_TYPE}] $(date -u +%H:%M:%SZ) start=${TOTAL_START_BALANCE} cur=ERROR status=POLL_ERROR consecutive_failures=${poll_fail_count}/${WATCHDOG_MAX_POLL_FAILURES}" >&2
+        if [[ "${poll_fail_count}" -ge "${WATCHDOG_MAX_POLL_FAILURES}" ]]; then
+          echo "[CU_WATCHDOG:${GPU_TYPE}] Balance poll errors reached ${poll_fail_count}/${WATCHDOG_MAX_POLL_FAILURES} — failing closed with HARD_STOP!" >&2
+          printf "hard_stop_reason=balance_poll_error\nconsecutive_failures=%s\n" "${poll_fail_count}" > "${HARD_STOP_MARKER}"
+          kill_running_exec
+          if confirm_session_stopped "${SESSION}"; then
+            printf "stop_confirmed=true\n" >> "${HARD_STOP_MARKER}"
+            exit 0
+          else
+            printf "stop_confirmed=false\n" >> "${HARD_STOP_MARKER}"
             kill_running_exec
-            if confirm_session_stopped "${SESSION}"; then
-              printf "stop_confirmed=true\n" >> "${HARD_STOP_MARKER}"
-              exit 0
-            else
-              printf "stop_confirmed=false\n" >> "${HARD_STOP_MARKER}"
-              kill_running_exec
-              exit 1
-            fi
+            exit 1
           fi
         fi
-      done
-    ) &
-    WATCHDOG_PID=$!
+        continue
+      fi
+
+      if [[ -n "${CAPRI_RATE_ELAPSED_SIM_SEC:-}" ]]; then
+        elapsed_for_rate="${CAPRI_RATE_ELAPSED_SIM_SEC}"
+      else
+        elapsed_for_rate=$(( $(date +%s) - SESSION_ALLOC_TS ))
+      fi
+
+      set +e
+      status_line="$(python3 - \
+        "${TOTAL_START_BALANCE}" \
+        "${SESSION_START_BALANCE}" \
+        "${bal}" \
+        "${BUDGET_LIMIT_CU}" \
+        "${EXPORT_RESERVE}" \
+        "${HARD_STOP_MARGIN_CU}" \
+        "${EXPORT_WRAPUP_MIN}" \
+        "${DEFAULT_CU_RATE}" \
+        "${elapsed_for_rate}" \
+        "${RATE_MIN_ELAPSED_SEC}" <<'PY'
+import math, sys
+(
+    total_start,
+    sess_start,
+    cur_bal,
+    limit,
+    base_res,
+    hard_margin,
+    wrapup_min,
+    default_rate,
+    elapsed_sec,
+    min_elapsed,
+) = (float(x) for x in sys.argv[1:11])
+if not all(
+    math.isfinite(v)
+    for v in (
+        total_start,
+        sess_start,
+        cur_bal,
+        limit,
+        base_res,
+        hard_margin,
+        wrapup_min,
+        default_rate,
+        elapsed_sec,
+        min_elapsed,
+    )
+) or cur_bal < 0.0:
+    sys.exit(1)
+
+spent = total_start - cur_bal
+sess_spent = max(0.0, sess_start - cur_bal)
+if elapsed_sec >= min_elapsed and sess_spent > 0.0:
+    measured_rate = sess_spent / (elapsed_sec / 3600.0)
+    effective_rate = max(default_rate, measured_rate)
+else:
+    effective_rate = default_rate
+
+required_gap = effective_rate * (wrapup_min / 60.0)
+effective_reserve = max(base_res, hard_margin + required_gap)
+
+if spent >= (limit - hard_margin):
+    flag = "HARD_STOP"
+elif spent >= (limit - effective_reserve):
+    flag = "GRACEFUL_EXPORT_STOP"
+else:
+    flag = "OK"
+print(f"{spent:.2f} {effective_rate:.2f} {effective_reserve:.2f} {required_gap:.2f} {flag}")
+PY
+)"
+      calc_rc=$?
+      set -e
+      if [[ "${calc_rc}" -ne 0 || -z "${status_line}" ]]; then
+        poll_fail_count=$((poll_fail_count + 1))
+        echo "[CU_WATCHDOG:${GPU_TYPE}] $(date -u +%H:%M:%SZ) start=${TOTAL_START_BALANCE} cur=${bal} status=POLL_ERROR consecutive_failures=${poll_fail_count}/${WATCHDOG_MAX_POLL_FAILURES}" >&2
+        if [[ "${poll_fail_count}" -ge "${WATCHDOG_MAX_POLL_FAILURES}" ]]; then
+          printf "hard_stop_reason=balance_calc_error\nconsecutive_failures=%s\n" "${poll_fail_count}" > "${HARD_STOP_MARKER}"
+          kill_running_exec
+          if confirm_session_stopped "${SESSION}"; then
+            printf "stop_confirmed=true\n" >> "${HARD_STOP_MARKER}"
+            exit 0
+          else
+            printf "stop_confirmed=false\n" >> "${HARD_STOP_MARKER}"
+            kill_running_exec
+            exit 1
+          fi
+        fi
+        continue
+      fi
+
+      poll_fail_count=0
+      read -r spent_val rate_val res_val gap_val flag_val <<< "${status_line}"
+      echo "[CU_WATCHDOG:${GPU_TYPE}] $(date -u +%H:%M:%SZ) start=${TOTAL_START_BALANCE} cur=${bal} spent=${spent_val}/${BUDGET_LIMIT_CU} CU rate=${rate_val}CU/hr reserve=${res_val}CU gap=${gap_val}CU status=${flag_val}"
+      if [[ "${flag_val}" == "GRACEFUL_EXPORT_STOP" && ! -f "${STOP_SENT_MARKER}" ]]; then
+        echo "[CU_WATCHDOG:${GPU_TYPE}] Reached dynamic export reserve threshold (${spent_val}/${BUDGET_LIMIT_CU} CU, rate=${rate_val} CU/hr, reserve=${res_val} CU) — uploading graceful stop signal..." >&2
+        printf "stop_at_spent_cu=%s\nrate_cu_per_hr=%s\neffective_reserve_cu=%s\n" "${spent_val}" "${rate_val}" "${res_val}" > "${STOP_SENT_MARKER}.tmp"
+        if "${COLAB}" upload --session "${SESSION}" "${STOP_SENT_MARKER}.tmp" "${STOP_FLAG_REMOTE}"; then
+          mv "${STOP_SENT_MARKER}.tmp" "${STOP_SENT_MARKER}"
+          echo "[CU_WATCHDOG:${GPU_TYPE}] Confirmed upload of ${STOP_FLAG_REMOTE}; marked ${STOP_SENT_MARKER}." >&2
+        else
+          rm -f "${STOP_SENT_MARKER}.tmp"
+          echo "[CU_WATCHDOG:${GPU_TYPE}] WARN: Failed to upload ${STOP_FLAG_REMOTE}; will retry on next poll!" >&2
+        fi
+      elif [[ "${flag_val}" == "HARD_STOP" ]]; then
+        echo "[CU_WATCHDOG:${GPU_TYPE}] HARD_STOP ceiling reached (${spent_val} CU) — terminating exec and stopping session ${SESSION} with confirmation!" >&2
+        printf "hard_stop_at_spent_cu=%s\n" "${spent_val}" > "${HARD_STOP_MARKER}"
+        kill_running_exec
+        if confirm_session_stopped "${SESSION}"; then
+          printf "stop_confirmed=true\n" >> "${HARD_STOP_MARKER}"
+          exit 0
+        else
+          printf "stop_confirmed=false\n" >> "${HARD_STOP_MARKER}"
+          kill_running_exec
+          exit 1
+        fi
+      fi
+    done
+  ) &
+  WATCHDOG_PID=$!
+
+  echo "=== UPLOADING STAGE C REPO, MANIFEST, DRIVER & SA KEY TO ${SESSION} ==="
+  UPLOAD_FAILED=0
+  for pair in \
+    "${JOB_DIR}/capri_repo_C.tar.gz::/content/capri_repo_C.tar.gz" \
+    "${STAGE_B_MANIFEST}::/content/stage_B_manifest.json" \
+    "${SA_KEY}::/content/sa-key.json" \
+    "${JOB_DIR}/stage_c_driver.py::/content/stage_c_driver.py"
+  do
+    if [[ -f "${HARD_STOP_MARKER}" ]]; then
+      UPLOAD_FAILED=1
+      break
+    fi
+    src_f="${pair%%::*}"
+    dst_f="${pair##*::}"
+    if ! run_tracked_colab_upload "${SESSION}" "${src_f}" "${dst_f}"; then
+      UPLOAD_FAILED=1
+      break
+    fi
+  done
+
+  if [[ -f "${HARD_STOP_MARKER}" ]]; then
+    echo "ERROR: Stage C terminated by CU HARD_STOP during upload on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
+    stop_current_session "${GPU_TYPE}" || true
+    publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}"
+    FINAL_RC=1
+    break
+  fi
+  if [[ "${UPLOAD_FAILED}" -ne 0 ]]; then
+    echo "ERROR: Upload to Colab session ${SESSION} failed on ${GPU_TYPE}; stopping session." >&2
+    stop_current_session "${GPU_TYPE}" || true
+    publish_failed_status "colab_upload_failed" "${GPU_TYPE}"
+    FINAL_RC=1
+    break
   fi
 
   FALLBACK_PY_BOOL="True"
@@ -529,14 +762,8 @@ EOF
   # Fail-closed if CU HARD_STOP fired (NEVER continue exec or declare success!)
   if [[ -f "${HARD_STOP_MARKER}" ]]; then
     echo "ERROR: Stage C terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
-    stop_current_session
-    python3 -c "
-import json, subprocess, tempfile, time
-p = {'status': 'FAILED', 'exit_code': 1, 'reason': 'cu_hard_stop_watchdog', 'gpu': '${GPU_TYPE}', 'timestamp_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
-with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as tf:
-    json.dump(p, tf, indent=2); fn = tf.name
-subprocess.run(['gcloud', 'storage', 'cp', fn, '${GCS_ROOT}/runs/${RUN_NAME}/stage_c_status.json'], check=False)
-" || true
+    stop_current_session "${GPU_TYPE}" || true
+    publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}"
     FINAL_RC=1
     break
   fi
@@ -549,10 +776,18 @@ subprocess.run(['gcloud', 'storage', 'cp', fn, '${GCS_ROOT}/runs/${RUN_NAME}/sta
 
   if [[ ( "${DRIVER_STATUS}" == "FALLBACK_CHEAPER_GPU" || "${DRIVER_RC}" == "43" ) && "${IS_LAST}" -eq 0 ]]; then
     echo "[AUTO_GPU] 5-step forecast on ${GPU_TYPE} exceeded ${REMAINING_BUDGET} CU — stopping ${GPU_TYPE} and falling back to next cheaper GPU tier!"
-    stop_current_session
+    if ! stop_current_session "${GPU_TYPE}"; then
+      FINAL_RC=1
+      echo "ERROR: Refusing fallback to next GPU tier because previous session stop confirmation FAILED!" >&2
+      break
+    fi
     continue
   elif [[ "${DRIVER_STATUS}" == "DONE" && "${DRIVER_RC}" == "0" ]]; then
-    stop_current_session
+    if ! stop_current_session "${GPU_TYPE}"; then
+      FINAL_RC=1
+      echo "ERROR: Driver reported DONE, but failed to confirm Active assignments: 0 — failing closed!" >&2
+      break
+    fi
     echo "=== VERIFYING GCS GGUF + SHA256SUMS AT ${EXPORT_GCS_URI} ==="
     if verify_gcs_export_sha256 "${EXPORT_GCS_URI}"; then
       FINAL_RC=0
@@ -568,7 +803,7 @@ subprocess.run(['gcloud', 'storage', 'cp', fn, '${GCS_ROOT}/runs/${RUN_NAME}/sta
       FINAL_RC=1
     fi
     echo "ERROR: Stage C failed on ${GPU_TYPE} (driver_status=${DRIVER_STATUS}, driver_rc=${DRIVER_RC}, colab_exec_rc=${EXEC_RC})." >&2
-    stop_current_session
+    stop_current_session "${GPU_TYPE}" || true
     break
   fi
 done
