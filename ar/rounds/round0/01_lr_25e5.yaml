@@ -1,7 +1,7 @@
 schema_version: 1
 recipe_id: "r0_01_lr_25e5"
-description: "Round 0 variant 1 (1 change vs baseline): higher learning rate 2.5e-4."
-hypothesis: "In a 15-min L4 budget (~7-8 steps), v1-e2 lr=1.5e-4 (tuned for 216 steps) under-steps; raising lr to 2.5e-4 with horizon-matched cosine decay should accelerate eval_loss reduction without destabilizing QLoRA gradients."
+description: "Round 0 variant 1 (1 change vs baseline): higher learning rate 2.5e-4 over fixed 16 steps."
+hypothesis: "Over a fixed 16-step L4 horizon (256 samples), v1-e2 lr=1.5e-4 (tuned for 216 steps) may under-step; raising lr to 2.5e-4 with exact 16-step cosine decay should accelerate eval_loss reduction without destabilizing QLoRA gradients or causing compliance drift."
 lora:
   r: 16
   alpha: 32

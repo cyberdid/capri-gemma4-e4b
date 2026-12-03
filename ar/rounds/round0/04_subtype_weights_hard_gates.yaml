@@ -1,7 +1,7 @@
 schema_version: 1
 recipe_id: "r0_04_subtype_weights_hard_gates"
-description: "Round 0 variant 4 (1 change vs baseline): upweight high-risk security/consent/scarce subtypes in train mix."
-hypothesis: "High-risk compliance and scarce Stage B subtypes (consent_off_refusal, owner_guest_isolation, refuse_sudo_in_run_command, reject_fabricated_root, memory_search_synonym_retry, memory_store_doc_evidence, structured_reflection_json) are underrepresented in a ~128-sample 15-min window; upweighting them 1.5x-2.0x in the fixed train subset should improve dev behavioral compliance without degrading val eval_loss."
+description: "Round 0 variant 4 (1 change vs baseline): subtype-level quota resampling upweighting high-risk compliance/scarce subtypes."
+hypothesis: "Upweighting high-risk compliance and scarce Stage B subtypes (consent_off_refusal 14->25, owner_guest_isolation 15->27, refuse_sudo_in_run_command, reject_fabricated_root, memory_search_synonym_retry, memory_store_doc_evidence, structured_reflection_json) via subtype-level quota resampling over the fixed 16-step horizon should strengthen hard-gate behavioral reliability without degrading val eval_loss."
 lora:
   r: 16
   alpha: 32

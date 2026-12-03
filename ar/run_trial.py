@@ -4,22 +4,26 @@
 IMMUTABLE HARNESS FILE — an autoresearch agent MUST NEVER edit this file.
 
 Runs one isolated trial for a validated ``ar/recipe.yaml``:
-1. Validates ``recipe.yaml`` strictly against ``ar/recipe_schema.py`` (fail-closed).
-2. Materializes & SHA-256-verifies Stage B ``train_subset`` (512) and ``dev_40`` (40)
-   plus full ``val.jsonl`` (160) via ``ar/splits.py``.
-3. Trains QLoRA on the fixed L4 profile (4-bit NF4, BF16, SDPA text attention,
+1. Verifies code provenance manifest (``ar/code_manifest.json`` covering ``ar/``, ``train/``,
+   ``src/capri_ft/``, ``contracts/``) before training starts.
+2. Validates ``recipe.yaml`` strictly against ``ar/recipe_schema.py`` (fail-closed).
+3. Materializes & SHA-256-verifies Stage B ``train_subset`` (512) and ``dev_40`` (40)
+   plus full ``val.jsonl`` (160) via ``ar/splits.py``, and applies subtype-level resampling
+   with full pre/post-filter subtype distribution telemetry.
+4. Trains QLoRA on the fixed L4 profile (4-bit NF4, BF16, SDPA text attention,
    ``bs=2, ga=8, batch_eff=16``, ``paged_adamw_8bit``, assistant-only loss masking,
-   LM-only LoRA with multimodal towers excluded) for a fixed wall-clock budget
-   (default ``900 s`` = 15 min) with a dynamic horizon-calibrated LR scheduler whose
-   total horizon equals the actual executed steps.
-4. Evaluates ``eval_loss`` on ALL 160 ``val.jsonl`` rows at FIXED ``max_seq_len=6144``
-   (immune to ``recipe.data.max_seq_len`` gaming).
-5. Runs deterministic greedy generation on all 40 ``dev`` rows using B-12 prompts
-   (owner/guest/consent/reply_language as in data) and scores via ``ar/score.py``.
-6. Writes ``trial_result.json`` and ``dev_predictions.json``.
-
-Supports ``--dry-run`` on CPU using a tiny offline PyTorch CausalLM + real PEFT LoRA
-+ real Trainer/wall-clock-horizon loop + real ``ar/score.py`` scoring.
+   LM-only LoRA with multimodal towers excluded) for an exact, pre-declared fixed
+   horizon of ``--fixed-steps`` optimizer steps (default ``16`` for Round 0; NO dynamic
+   wall-clock horizon re-planning!), logging the actual LR used on every single step.
+5. Enforces a whole-trial wall-clock deadline (``--trial-deadline-sec``, default ``2700 s``
+   = 45 min covering train + eval + dev generation + scoring). Any trial that fails to
+   complete all ``fixed_steps`` or exceeds the deadline is marked ``status="INCOMPLETE"``
+   and excluded from ``baseline``/``keep``.
+6. Evaluates ``eval_loss`` on ALL 160 ``val.jsonl`` rows at FIXED ``max_seq_len=6144``,
+   runs deterministic greedy generation on all 40 ``dev`` rows (stopping tool turns cleanly
+   at native Gemma 4 ``<|tool_response>`` handoff token), logs train/eval/gen VRAM
+   ``allocated`` and ``reserved`` peaks, scores via ``ar/score.py`` (v2), and writes
+   ``trial_result.json`` (aggregated metrics) + separate ``dev_predictions.json``.
 """
 
 from __future__ import annotations
@@ -28,15 +32,20 @@ import argparse
 import gc
 import json
 import math
-import os
 import random
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+from ar.build_code_manifest import (
+    DEFAULT_CODE_MANIFEST,
+    PINNED_HF_MODEL_ID,
+    PINNED_HF_MODEL_REVISION,
+    verify_code_manifest,
+    verify_pinned_snapshot_tokenizer,
+)
 from ar.recipe_schema import AutoresearchRecipe, load_and_validate_recipe
 from ar.score import (
     SCORE_FORMULA_VERSION,
@@ -47,71 +56,54 @@ from ar.score import (
 from ar.splits import (
     DEFAULT_SPLITS_MANIFEST,
     FIXED_EVAL_MAX_SEQ_LEN,
-    apply_recipe_train_weights,
+    apply_recipe_train_weights_with_stats,
     materialize_and_verify_splits,
     sha256_file,
+    summarize_mix_stats,
 )
 from train import train_sft_qlora as sft
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
-DEFAULT_TRAIN_BUDGET_SEC = 900.0  # 15 minutes wall-clock training budget
-DEFAULT_INITIAL_SEC_PER_STEP_L4 = 115.0  # Calibrated from Stage C1/C2 L4 runs (~113.7 s/step)
+DEFAULT_BASE_MODEL = PINNED_HF_MODEL_ID
+DEFAULT_FIXED_STEPS = 16  # Round 0 fixed optimizer-step horizon (~30 min on L4)
+DEFAULT_TRIAL_DEADLINE_SEC = 2700.0  # 45 min whole-trial deadline (train + eval + gen + score)
 DEFAULT_BATCH_SIZE = 2
 DEFAULT_GRAD_ACCUM = 8  # batch_eff = 16 (matching v1-e2 L4 profile)
 DEFAULT_EVAL_BATCH_SIZE = 2
 FIXED_TRAIN_SEED = 42
 
-HARNESS_FILES_TO_HASH: tuple[str, ...] = (
-    "ar/recipe_schema.py",
-    "ar/splits.py",
-    "ar/splits_manifest.json",
-    "ar/score.py",
-    "ar/run_trial.py",
-    "ar/colab_queue_driver.py",
-    "contracts/b12_tools.json",
-    "contracts/b12_runtime_strings.json",
-    "contracts/b12_system_prompt.txt",
-)
-
 
 # ---------------------------------------------------------------------------
-# Exact-Horizon Mutable LR Scheduler + Wall-Clock Budget Callback
+# Fixed-Horizon LR Scheduler with Exact Per-Step LR Logging
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class HorizonScheduleState:
-    """Mutable step-horizon state shared between LR scheduler and wall-clock callback."""
+@dataclass(frozen=True)
+class FixedHorizonScheduleSpec:
+    """Immutable fixed-step LR schedule specification (NEVER re-planned mid-run)."""
 
     scheduler_type: str
     warmup_ratio: float
     total_steps: int
 
     def __post_init__(self) -> None:
-        self.total_steps = max(1, int(self.total_steps))
-        self.warmup_steps = self._compute_warmup_steps(self.total_steps)
+        if self.total_steps < 1:
+            raise ValueError(f"total_steps must be >= 1, got {self.total_steps}")
+        if self.scheduler_type not in ("cosine", "linear", "constant_with_warmup"):
+            raise ValueError(f"Unsupported scheduler_type: {self.scheduler_type!r}")
 
-    def _compute_warmup_steps(self, total: int) -> int:
-        if self.warmup_ratio <= 0.0 or total <= 1:
+    @property
+    def warmup_steps(self) -> int:
+        if self.warmup_ratio <= 0.0 or self.total_steps <= 1:
             return 0
-        raw = int(round(total * self.warmup_ratio))
+        raw = int(round(self.total_steps * self.warmup_ratio))
         if raw == 0 and self.warmup_ratio > 0.0:
             raw = 1
-        return min(raw, total - 1)
-
-    def set_total_steps(self, new_total: int) -> None:
-        self.total_steps = max(1, int(new_total))
-        self.warmup_steps = self._compute_warmup_steps(self.total_steps)
+        return min(raw, self.total_steps - 1)
 
     def lr_lambda(self, current_step: int) -> float:
-        """Return multiplicative LR factor in [0.0, 1.0] for 0-indexed step ``current_step``.
-
-        - Never wastes step 0 at 0.0 during warmup (uses ``(step + 1) / (warmup + 1)``).
-        - Decays cleanly to 0.0 at ``current_step == total_steps`` for cosine/linear.
-        """
         step = max(0, int(current_step))
-        total = max(1, self.total_steps)
+        total = self.total_steps
         warmup = self.warmup_steps
 
         if warmup > 0 and step < warmup:
@@ -130,148 +122,90 @@ class HorizonScheduleState:
         raise ValueError(f"Unsupported scheduler_type: {self.scheduler_type!r}")
 
 
-def build_mutable_horizon_scheduler(
+def build_fixed_horizon_scheduler(
     optimizer: Any,
     *,
     scheduler_type: str,
     warmup_ratio: float,
     total_steps: int,
-) -> tuple[Any, HorizonScheduleState]:
-    """Create a PyTorch ``LambdaLR`` bound to a ``HorizonScheduleState``."""
+) -> tuple[Any, FixedHorizonScheduleSpec, list[dict[str, Any]]]:
+    """Create a fixed-horizon ``LambdaLR`` that records exact ``lr_used`` on every step."""
     from torch.optim.lr_scheduler import LambdaLR
 
-    state = HorizonScheduleState(
+    spec = FixedHorizonScheduleSpec(
         scheduler_type=scheduler_type,
         warmup_ratio=warmup_ratio,
-        total_steps=total_steps,
+        total_steps=int(total_steps),
     )
-    scheduler = LambdaLR(optimizer, lr_lambda=state.lr_lambda)
-    return scheduler, state
+    step_lr_log: list[dict[str, Any]] = []
+
+    class _LoggingFixedHorizonLambdaLR(LambdaLR):
+        def __init__(self, opt: Any) -> None:
+            self._initialized = False
+            self._lr_for_current_step = 0.0
+            super().__init__(opt, lr_lambda=spec.lr_lambda)
+            self._lr_for_current_step = float(self.get_last_lr()[0])
+            self._initialized = True
+
+        def step(self, epoch: int | None = None) -> None:  # type: ignore[override]
+            if not getattr(self, "_initialized", False):
+                super().step(epoch)
+                return
+            lr_used = float(self._lr_for_current_step)
+            super().step(epoch)
+            lr_after = float(self.get_last_lr()[0])
+            step_lr_log.append(
+                {
+                    "step": len(step_lr_log) + 1,
+                    "lr_used": lr_used,
+                    "lr_after_step": lr_after,
+                }
+            )
+            self._lr_for_current_step = lr_after
+
+    return _LoggingFixedHorizonLambdaLR(optimizer), spec, step_lr_log
 
 
-def _make_wall_clock_callback_cls() -> type:
+def _make_trial_deadline_callback_cls() -> type:
     from transformers import TrainerCallback
 
-    class WallClockHorizonCallback(TrainerCallback):
-        """Enforces a strict wall-clock training budget while calibrating LR horizon to actual steps."""
+    class TrialDeadlineCallback(TrainerCallback):
+        """Hard wall-clock deadline guard. Never alters LR horizon; exceeding deadline -> INCOMPLETE."""
 
         def __init__(
             self,
             *,
-            train_budget_sec: float,
-            horizon_holder: dict[str, HorizonScheduleState | None],
+            t_trial_start: float,
+            trial_deadline_sec: float,
+            fixed_steps: int,
             stop_file: Path | None = None,
-            min_steps: int = 1,
-            max_steps_cap: int = 10000,
         ) -> None:
-            self.train_budget_sec = float(train_budget_sec)
-            self.horizon_holder = horizon_holder
+            self.t_trial_start = float(t_trial_start)
+            self.trial_deadline_sec = float(trial_deadline_sec)
+            self.fixed_steps = int(fixed_steps)
             self.stop_file = stop_file
-            self.min_steps = max(1, int(min_steps))
-            self.max_steps_cap = max(1, int(max_steps_cap))
-            self.t_start: float | None = None
-            self.step_times: list[float] = []
-            self.last_step_ts: float | None = None
-            self.stop_reason: str = "completed_horizon"
-
-        def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
-            now = time.monotonic()
-            self.t_start = now
-            self.last_step_ts = now
-            return control
+            self.deadline_exceeded = False
+            self.stop_file_aborted = False
 
         def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
-            now = time.monotonic()
-            if self.t_start is None:
-                self.t_start = now
-            if self.last_step_ts is not None:
-                self.step_times.append(max(1e-6, now - self.last_step_ts))
-            self.last_step_ts = now
-
             step = int(getattr(state, "global_step", 0) or 0)
-            if step <= 0:
-                return control
-
-            elapsed = now - self.t_start
-            avg_sps = elapsed / step
-            remaining = self.train_budget_sec - elapsed
-            h_state = self.horizon_holder.get("state")
-
-            # External hard stop signal
-            if self.stop_file is not None and self.stop_file.exists():
-                if h_state is not None:
-                    h_state.set_total_steps(step)
-                state.max_steps = step
-                self.stop_reason = "stop_file"
+            elapsed = time.monotonic() - self.t_trial_start
+            if self.stop_file is not None and self.stop_file.exists() and step < self.fixed_steps:
+                self.stop_file_aborted = True
                 control.should_training_stop = True
                 return control
-
-            # Project total steps that strictly fit inside train_budget_sec
-            if step < self.min_steps:
-                extra_steps = max(self.min_steps - step, int(max(0.0, remaining) // max(avg_sps, 1e-6)))
-            elif remaining < 0.85 * avg_sps:
-                extra_steps = 0
-            else:
-                extra_steps = int(remaining // max(avg_sps, 1e-6))
-
-            projected_total = min(self.max_steps_cap, max(step, step + extra_steps))
-            if h_state is not None:
-                h_state.set_total_steps(projected_total)
-            state.max_steps = projected_total
-
-            if step >= projected_total:
-                if h_state is not None:
-                    h_state.set_total_steps(step)
-                state.max_steps = step
-                self.stop_reason = "wall_clock_budget"
+            if elapsed >= self.trial_deadline_sec and step < self.fixed_steps:
+                self.deadline_exceeded = True
                 control.should_training_stop = True
-
+                return control
             return control
 
-    return WallClockHorizonCallback
+    return TrialDeadlineCallback
 
 
 # ---------------------------------------------------------------------------
-# Audit Metadata Helpers
+# Audit & LoRA Helpers
 # ---------------------------------------------------------------------------
-
-
-def collect_git_and_harness_audit(repo_root: Path = PROJECT_ROOT) -> dict[str, Any]:
-    """Collect git commit, dirty state, and SHA-256 hashes of all immutable harness files."""
-    commit = "unknown"
-    dirty: bool | None = None
-    try:
-        res = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            commit = res.stdout.strip()
-        st = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if st.returncode == 0:
-            dirty = bool(st.stdout.strip())
-    except Exception:
-        pass
-
-    hashes: dict[str, str | None] = {}
-    for rel in HARNESS_FILES_TO_HASH:
-        p = repo_root / rel
-        hashes[rel] = sha256_file(p) if p.is_file() else None
-
-    return {
-        "git_commit": commit,
-        "git_dirty": dirty,
-        "harness_hashes": hashes,
-    }
 
 
 def build_ar_lora_config_dict(recipe: AutoresearchRecipe) -> dict[str, Any]:
@@ -287,6 +221,55 @@ def build_ar_lora_config_dict(recipe: AutoresearchRecipe) -> dict[str, Any]:
     }
 
 
+def _resolve_audit_info(
+    repo_root: Path,
+    *,
+    code_manifest_path: Path,
+    skip_code_manifest: bool = False,
+) -> dict[str, Any]:
+    """Verify code provenance manifest (fail-closed) and resolve non-'unknown' git commit."""
+    verified_cm: dict[str, Any] | None = None
+    if not skip_code_manifest:
+        verified_cm = verify_code_manifest(repo_root, manifest_path=code_manifest_path)
+
+    git_commit: str | None = None
+    git_dirty: bool | None = None
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and len(res.stdout.strip()) == 40:
+            git_commit = res.stdout.strip()
+        st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if st.returncode == 0:
+            git_dirty = bool(st.stdout.strip())
+    except Exception:
+        pass
+
+    if not git_commit:
+        if verified_cm and verified_cm.get("git_commit"):
+            git_commit = str(verified_cm["git_commit"])
+        else:
+            raise RuntimeError("Cannot determine git_commit (no .git and no verified code_manifest.json)")
+
+    return {
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "code_manifest_verified": verified_cm is not None,
+        "code_manifest": verified_cm,
+    }
+
+
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as fh:
@@ -297,8 +280,33 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _write_trial_artifacts(
+    *,
+    out_dir: Path,
+    private_out_dir: Path | None,
+    result: dict[str, Any],
+    dev_predictions_payload: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Write ``trial_result.json`` and (optionally private) ``dev_predictions.json`` returning SHA-256s."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res_path = out_dir / "trial_result.json"
+    res_path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    hashes = {"trial_result.json": sha256_file(res_path)}
+
+    if dev_predictions_payload is not None:
+        pred_dir = private_out_dir if private_out_dir is not None else out_dir
+        pred_dir.mkdir(parents=True, exist_ok=True)
+        pred_path = pred_dir / "dev_predictions.json"
+        pred_path.write_text(
+            json.dumps(dev_predictions_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        hashes["dev_predictions.json"] = sha256_file(pred_path)
+    return hashes
+
+
 # ---------------------------------------------------------------------------
-# Offline CPU Dry-Run (Tiny Synthetic CausalLM + Real PEFT + Real Trainer + score.py)
+# Offline CPU Dry-Run (Tiny Synthetic CausalLM + Real PEFT + Fixed-Steps Trainer + score v2)
 # ---------------------------------------------------------------------------
 
 
@@ -308,47 +316,41 @@ def run_dry_run_trial(
     train_jsonl: Path,
     val_jsonl: Path,
     out_dir: Path,
+    private_out_dir: Path | None,
     splits_manifest: Path,
-    train_budget_sec: float,
+    code_manifest_path: Path,
+    fixed_steps: int,
+    trial_deadline_sec: float,
     dry_run_pred_mode: str = "reference",
+    skip_code_manifest: bool = False,
 ) -> dict[str, Any]:
-    """Execute a complete end-to-end CPU dry-run on a tiny synthetic CausalLM + real PEFT LoRA.
-
-    Verifies:
-    - Strict recipe validation & hashing
-    - Stage B + train_subset (512) + dev_40 (40) SHA-256 verification
-    - Subtype/multiturn weighting strictly on verified train_subset
-    - Real PEFT LoraConfig creation for the recipe's ``r / alpha / dropout / target_modules``
-    - Real PyTorch Trainer loop with ``MutableHorizonLRScheduler`` & ``WallClockHorizonCallback``
-      confirming ``scheduler_horizon_steps == actual_steps``
-    - Real ``trainer.evaluate(...)`` producing finite ``eval_loss``
-    - Real ``ar/score.py`` scoring on all 40 ``dev`` rows (``reference`` or ``degenerate_stub``)
-    - Complete ``trial_result.json`` and ``dev_predictions.json`` written to ``out_dir``
-    """
     import torch
     from datasets import Dataset
     from peft import LoraConfig, get_peft_model
     from transformers import LlamaConfig, LlamaForCausalLM, Trainer, TrainingArguments
 
     t_total_start = time.monotonic()
+    audit = _resolve_audit_info(
+        PROJECT_ROOT,
+        code_manifest_path=code_manifest_path,
+        skip_code_manifest=skip_code_manifest,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    splits_dir = out_dir / "_splits"
     split_info = materialize_and_verify_splits(
-        train_jsonl, val_jsonl, splits_dir, manifest_path=splits_manifest
+        train_jsonl, val_jsonl, out_dir / "_splits", manifest_path=splits_manifest
     )
 
     train_rows_raw = _load_jsonl(split_info["train_subset_path"])
     dev_rows = _load_jsonl(split_info["dev_subset_path"])
     val_rows = _load_jsonl(split_info["val_full_path"])
 
-    weighted_train_rows = apply_recipe_train_weights(
+    weighted_train_rows, train_mix_pre_filter = apply_recipe_train_weights_with_stats(
         train_rows_raw,
         subtype_weights=recipe.data.subtype_weights,
         multiturn_weight=recipe.data.multiturn_weight,
         seed=FIXED_TRAIN_SEED,
     )
 
-    # Tiny offline CausalLM with q/k/v/o/gate/up/down_proj matching all 3 LoRA presets
     torch.manual_seed(FIXED_TRAIN_SEED)
     random.seed(FIXED_TRAIN_SEED)
     vocab_size = 256
@@ -377,7 +379,6 @@ def run_dry_run_trial(
     trainable_params = sum(p.numel() for p in peft_model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in peft_model.parameters())
 
-    # Deterministic tiny synthetic token sequences derived from real row IDs (fast CPU Trainer check)
     def _synth_dataset(rows: Sequence[dict[str, Any]], limit: int) -> Dataset:
         recs = []
         for row in rows[:limit]:
@@ -391,37 +392,33 @@ def run_dry_run_trial(
     tiny_train_ds = _synth_dataset(weighted_train_rows, limit=64)
     tiny_val_ds = _synth_dataset(val_rows, limit=32)
 
-    budget = min(float(train_budget_sec), 5.0) if train_budget_sec > 5.0 else float(train_budget_sec)
-    dry_max_steps_cap = 20
-    initial_est_steps = max(3, min(dry_max_steps_cap, int(budget / 0.15)))
-
-    horizon_holder: dict[str, HorizonScheduleState | None] = {"state": None}
-    cb_cls = _make_wall_clock_callback_cls()
-    wall_cb = cb_cls(
-        train_budget_sec=budget,
-        horizon_holder=horizon_holder,
-        min_steps=2,
-        max_steps_cap=dry_max_steps_cap,
+    step_lr_log_holder: dict[str, list[dict[str, Any]]] = {"log": []}
+    sched_spec_holder: dict[str, FixedHorizonScheduleSpec | None] = {"spec": None}
+    deadline_cb = _make_trial_deadline_callback_cls()(
+        t_trial_start=t_total_start,
+        trial_deadline_sec=trial_deadline_sec,
+        fixed_steps=fixed_steps,
     )
 
-    class _DryRunTrainer(Trainer):
+    class _FixedDryRunTrainer(Trainer):
         def create_scheduler(self, num_training_steps: int, optimizer: Any = None) -> Any:
             if self.lr_scheduler is None:
                 opt = self.optimizer if optimizer is None else optimizer
-                sched, h_state = build_mutable_horizon_scheduler(
+                sched, spec, lr_log = build_fixed_horizon_scheduler(
                     opt,
                     scheduler_type=recipe.optimization.lr_scheduler_type,
                     warmup_ratio=recipe.optimization.warmup_ratio,
-                    total_steps=initial_est_steps,
+                    total_steps=fixed_steps,
                 )
                 self.lr_scheduler = sched
-                horizon_holder["state"] = h_state
+                sched_spec_holder["spec"] = spec
+                step_lr_log_holder["log"] = lr_log
                 self._created_lr_scheduler = True
             return self.lr_scheduler
 
     tr_args = TrainingArguments(
         output_dir=str(out_dir / "_dry_run_ckpt"),
-        max_steps=dry_max_steps_cap,
+        max_steps=fixed_steps,
         per_device_train_batch_size=4,
         per_device_eval_batch_size=4,
         gradient_accumulation_steps=1,
@@ -435,141 +432,175 @@ def run_dry_run_trial(
         seed=FIXED_TRAIN_SEED,
         remove_unused_columns=False,
     )
-    trainer = _DryRunTrainer(
+    trainer = _FixedDryRunTrainer(
         model=peft_model,
         args=tr_args,
         train_dataset=tiny_train_ds,
         eval_dataset=tiny_val_ds,
-        callbacks=[wall_cb],
+        callbacks=[deadline_cb],
     )
 
     t_train_0 = time.monotonic()
     trainer.train()
     train_dur = time.monotonic() - t_train_0
-
-    t_eval_0 = time.monotonic()
-    eval_out = trainer.evaluate(eval_dataset=tiny_val_ds)
-    eval_dur = time.monotonic() - t_eval_0
-    eval_loss = float(eval_out["eval_loss"])
-
-    t_dev_0 = time.monotonic()
-    if dry_run_pred_mode == "reference":
-        dev_preds = build_reference_predictions(dev_rows)
-    else:
-        dev_preds = {
-            str(r["id"]): {"tool_turn_raw": "", "final_reply_raw": ""} for r in dev_rows
-        }
-    score_out = score_trial(
-        eval_loss=eval_loss,
-        dev_rows=dev_rows,
-        predictions=dev_preds,
-        require_all_groups=True,
-    )
-    dev_dur = time.monotonic() - t_dev_0
-
     actual_steps = int(getattr(trainer.state, "global_step", 0) or 0)
-    h_state = horizon_holder.get("state")
-    horizon_steps = int(h_state.total_steps) if h_state is not None else actual_steps
-    final_lr = (
-        float(trainer.lr_scheduler.get_last_lr()[0])
-        if trainer.lr_scheduler is not None
-        else 0.0
-    )
+    step_lr_log = step_lr_log_holder["log"]
+
+    incomplete_reason: str | None = None
+    if deadline_cb.deadline_exceeded or (time.monotonic() - t_total_start) >= trial_deadline_sec:
+        incomplete_reason = f"trial_deadline_exceeded({trial_deadline_sec}s,steps={actual_steps}/{fixed_steps})"
+    elif deadline_cb.stop_file_aborted:
+        incomplete_reason = f"stop_file_aborted(steps={actual_steps}/{fixed_steps})"
+    elif actual_steps < fixed_steps:
+        incomplete_reason = f"incomplete_steps({actual_steps}/{fixed_steps})"
+
+    vram_telemetry = {
+        "train_peak_allocated_mib": 0.0,
+        "train_peak_reserved_mib": 0.0,
+        "eval_peak_allocated_mib": 0.0,
+        "eval_peak_reserved_mib": 0.0,
+        "gen_peak_allocated_mib": 0.0,
+        "gen_peak_reserved_mib": 0.0,
+        "overall_peak_allocated_mib": 0.0,
+        "overall_peak_reserved_mib": 0.0,
+    }
+
+    eval_dur = 0.0
+    dev_dur = 0.0
+    metrics_block: dict[str, Any] | None = None
+    dev_preds_payload: dict[str, Any] | None = None
+
+    if incomplete_reason is None:
+        t_eval_0 = time.monotonic()
+        eval_out = trainer.evaluate(eval_dataset=tiny_val_ds)
+        eval_dur = time.monotonic() - t_eval_0
+        eval_loss = float(eval_out["eval_loss"])
+
+        t_dev_0 = time.monotonic()
+        if dry_run_pred_mode == "reference":
+            dev_preds = build_reference_predictions(dev_rows)
+        else:
+            dev_preds = {str(r["id"]): {"tool_turn_raw": "", "final_reply_raw": ""} for r in dev_rows}
+        score_out = score_trial(
+            eval_loss=eval_loss,
+            dev_rows=dev_rows,
+            predictions=dev_preds,
+            require_all_groups=True,
+        )
+        dev_dur = time.monotonic() - t_dev_0
+        if (time.monotonic() - t_total_start) >= trial_deadline_sec:
+            incomplete_reason = f"trial_deadline_exceeded_post_eval({trial_deadline_sec}s)"
+        else:
+            metrics_block = {
+                "score": score_out["score"],
+                "effective_score": score_out["effective_score"],
+                "disqualified": score_out["disqualified"],
+                "disqualification_reasons": score_out["disqualification_reasons"],
+                "eval_loss": score_out["eval_loss"],
+                "eval_loss_norm": score_out["eval_loss_norm"],
+                "behavior_score": score_out["behavior_score"],
+                "tool_call_rate": score_out["tool_call_rate"],
+                "reply_language_rate": score_out["reply_language_rate"],
+                "consent_off_rate": score_out["consent_off_rate"],
+                "guest_isolation_rate": score_out["guest_isolation_rate"],
+                "channel_leak_rate": score_out["channel_leak_rate"],
+                "eval_examples": len(val_rows),
+                "dev_examples": len(dev_rows),
+                "counts": score_out["counts"],
+                "weights": score_out["weights"],
+            }
+            dev_preds_payload = {
+                "recipe_id": recipe.recipe_id,
+                "recipe_hash": recipe.recipe_hash,
+                "predictions": dev_preds,
+                "details": score_out["details"],
+            }
+
     log_history = list(getattr(trainer.state, "log_history", []) or [])
     train_losses = [float(e["loss"]) for e in log_history if "loss" in e]
     total_dur = time.monotonic() - t_total_start
+    status_str = "OK" if incomplete_reason is None else "INCOMPLETE"
 
-    audit = collect_git_and_harness_audit()
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "status": status_str,
+        "incomplete_reason": incomplete_reason,
         "mode": "dry_run_cpu",
         "dry_run_pred_mode": dry_run_pred_mode,
         "formula_version": SCORE_FORMULA_VERSION,
         "recipe_id": recipe.recipe_id,
+        "replica_of": recipe.replica_of,
         "recipe_hash": recipe.recipe_hash,
         "recipe_file_sha256": recipe.recipe_file_sha256,
         "recipe": recipe.to_full_dict(),
         "git_commit": audit["git_commit"],
         "git_dirty": audit["git_dirty"],
-        "harness_hashes": audit["harness_hashes"],
+        "code_manifest_verified": audit["code_manifest_verified"],
+        "code_manifest": audit["code_manifest"],
         "splits_verified": split_info["verified_hashes"],
-        "metrics": {
-            "score": score_out["score"],
-            "eval_loss": score_out["eval_loss"],
-            "eval_loss_norm": score_out["eval_loss_norm"],
-            "behavior_score": score_out["behavior_score"],
-            "tool_call_rate": score_out["tool_call_rate"],
-            "reply_language_rate": score_out["reply_language_rate"],
-            "consent_off_rate": score_out["consent_off_rate"],
-            "guest_isolation_rate": score_out["guest_isolation_rate"],
-            "channel_leak_rate": score_out["channel_leak_rate"],
-            "eval_examples": len(val_rows),
-            "dev_examples": len(dev_rows),
-            "counts": score_out["counts"],
-            "weights": score_out["weights"],
-        },
+        "metrics": metrics_block,
         "training": {
             "base_model": "dry_run_tiny_llama",
-            "train_budget_sec": budget,
+            "hf_model_revision": PINNED_HF_MODEL_REVISION,
+            "fixed_steps": fixed_steps,
             "steps": actual_steps,
-            "scheduler_horizon_steps": horizon_steps,
-            "scheduler_horizon_matched": (horizon_steps == actual_steps),
-            "stop_reason": wall_cb.stop_reason,
-            "aborted_early": (wall_cb.stop_reason == "stop_file"),
+            "scheduler_horizon_steps": fixed_steps,
+            "scheduler_horizon_matched": (actual_steps == fixed_steps),
+            "horizon_replanning_enabled": False,
+            "trial_deadline_sec": trial_deadline_sec,
+            "step_lr_log": step_lr_log,
             "sec_per_step": round(train_dur / max(1, actual_steps), 4),
             "train_duration_sec": round(train_dur, 3),
             "eval_duration_sec": round(eval_dur, 3),
             "dev_gen_duration_sec": round(dev_dur, 3),
             "total_duration_sec": round(total_dur, 3),
             "peak_vram_mib": 0.0,
+            "vram_telemetry": vram_telemetry,
             "train_loss_first": round(train_losses[0], 6) if train_losses else None,
             "train_loss_last": round(train_losses[-1], 6) if train_losses else None,
-            "final_lr": final_lr,
+            "final_lr": step_lr_log[-1]["lr_after_step"] if step_lr_log else 0.0,
             "lm_only_lora_verified": True,
             "lora_matched_module_count": len(lora_module_paths),
             "lora_matched_leaf_types": lora_leaf_names,
             "trainable_params": trainable_params,
             "total_params": total_params,
-            "train_subset_rows": len(weighted_train_rows),
+            "train_mix_pre_filter": train_mix_pre_filter,
+            "train_mix_post_filter": train_mix_pre_filter,
             "train_max_seq_len": recipe.data.max_seq_len,
             "eval_max_seq_len_fixed": FIXED_EVAL_MAX_SEQ_LEN,
         },
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
-    (out_dir / "trial_result.json").write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    (out_dir / "dev_predictions.json").write_text(
-        json.dumps(
-            {
-                "recipe_id": recipe.recipe_id,
-                "recipe_hash": recipe.recipe_hash,
-                "predictions": dev_preds,
-                "details": score_out["details"],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
+    _write_trial_artifacts(
+        out_dir=out_dir,
+        private_out_dir=private_out_dir,
+        result=result,
+        dev_predictions_payload=dev_preds_payload,
     )
     return result
 
 
 # ---------------------------------------------------------------------------
-# Full GPU Trial (Colab L4 QLoRA Profile)
+# Full GPU Trial (Colab L4 QLoRA Profile, Pinned HF Snapshot, Fixed Steps)
 # ---------------------------------------------------------------------------
 
 
-def _resolve_gemma4_stop_token_ids(tokenizer: Any) -> list[int]:
+def _resolve_gemma4_stop_token_ids(
+    tokenizer: Any,
+    *,
+    include_tool_response: bool = False,
+) -> list[int]:
     stop_ids: list[int] = []
     if tokenizer.eos_token_id is not None:
         if isinstance(tokenizer.eos_token_id, int):
             stop_ids.append(tokenizer.eos_token_id)
         elif isinstance(tokenizer.eos_token_id, (list, tuple)):
             stop_ids.extend(int(x) for x in tokenizer.eos_token_id)
-    for tok in ("<turn|>", "<end_of_turn>", "<eos>"):
+    tokens: list[str] = ["<turn|>", "<end_of_turn>", "<eos>"]
+    if include_tool_response:
+        tokens.append("<|tool_response>")
+    for tok in tokens:
         tid = tokenizer.convert_tokens_to_ids(tok)
         if isinstance(tid, int) and tid >= 0 and tid != getattr(tokenizer, "unk_token_id", None):
             if tid not in stop_ids:
@@ -589,8 +620,9 @@ def _greedy_generate_once(
 ) -> str:
     import torch
 
+    normalized_messages = sft.normalize_messages_for_gemma4(list(messages))
     rendered = processor.apply_chat_template(
-        list(messages),
+        normalized_messages,
         tools=list(tools) if tools else None,
         tokenize=False,
         add_generation_prompt=True,
@@ -630,15 +662,20 @@ def run_gpu_trial(
     train_jsonl: Path,
     val_jsonl: Path,
     out_dir: Path,
+    private_out_dir: Path | None,
     splits_manifest: Path,
+    code_manifest_path: Path,
     base_model: str = DEFAULT_BASE_MODEL,
-    train_budget_sec: float = DEFAULT_TRAIN_BUDGET_SEC,
+    hf_revision: str = PINNED_HF_MODEL_REVISION,
+    fixed_steps: int = DEFAULT_FIXED_STEPS,
+    trial_deadline_sec: float = DEFAULT_TRIAL_DEADLINE_SEC,
     batch_size: int = DEFAULT_BATCH_SIZE,
     grad_accum: int = DEFAULT_GRAD_ACCUM,
     eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     stop_file: Path | None = None,
+    skip_code_manifest: bool = False,
 ) -> dict[str, Any]:
-    """Execute a full QLoRA L4 autoresearch trial on GPU."""
+    """Execute a full QLoRA L4 autoresearch trial with fixed step horizon and pinned HF snapshot."""
     import peft
     import torch
     from datasets import Dataset
@@ -654,21 +691,25 @@ def run_gpu_trial(
 
     if not torch.cuda.is_available():
         raise RuntimeError("GPU trial requested, but torch.cuda.is_available() is False (use --dry-run for CPU).")
-    if "gemma-4" in base_model.lower() and Version(peft.__version__) < Version("0.19.0"):
+    if Version(peft.__version__) < Version("0.19.0"):
         raise RuntimeError(f"peft>=0.19.0 required for Gemma 4, found {peft.__version__}")
 
     t_total_start = time.monotonic()
+    audit = _resolve_audit_info(
+        PROJECT_ROOT,
+        code_manifest_path=code_manifest_path,
+        skip_code_manifest=skip_code_manifest,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    splits_dir = out_dir / "_splits"
     split_info = materialize_and_verify_splits(
-        train_jsonl, val_jsonl, splits_dir, manifest_path=splits_manifest
+        train_jsonl, val_jsonl, out_dir / "_splits", manifest_path=splits_manifest
     )
 
     train_rows_raw = _load_jsonl(split_info["train_subset_path"])
     dev_rows = _load_jsonl(split_info["dev_subset_path"])
     val_rows = _load_jsonl(split_info["val_full_path"])
 
-    weighted_train_rows = apply_recipe_train_weights(
+    weighted_train_rows, train_mix_pre_filter = apply_recipe_train_weights_with_stats(
         train_rows_raw,
         subtype_weights=recipe.data.subtype_weights,
         multiturn_weight=recipe.data.multiturn_weight,
@@ -684,30 +725,50 @@ def run_gpu_trial(
     gpu_name = torch.cuda.get_device_name(0)
     vram_gib = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
 
-    processor = AutoProcessor.from_pretrained(base_model)
+    # Load BOTH processor and model from the EXACT SAME pinned local snapshot or pinned HF revision
+    base_model_path = Path(base_model)
+    is_local_snapshot = base_model_path.is_dir()
+    if is_local_snapshot:
+        verify_pinned_snapshot_tokenizer(base_model_path)
+        hf_load_common: dict[str, Any] = {"local_files_only": True}
+    else:
+        hf_load_common = {"revision": hf_revision}
+
+    processor = AutoProcessor.from_pretrained(base_model, **hf_load_common)
     tokenizer = getattr(processor, "tokenizer", processor)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
     markers = sft.Gemma4TurnTokenIds.from_tokenizer(tokenizer)
 
-    # 1. Tokenize TRAIN with recipe.data.max_seq_len (assistant-only loss, no truncation)
-    train_tok_records, train_filter_stats = sft.tokenize_and_filter_sft_rows(
-        weighted_train_rows,
-        processor=processor,
-        tokenizer=tokenizer,
-        markers=markers,
-        max_seq_len=recipe.data.max_seq_len,
-        enable_thinking=False,
-        assistant_only_loss=True,
-    )
-    if not train_tok_records:
-        raise RuntimeError(
-            f"Zero usable training rows after filtering with max_seq_len={recipe.data.max_seq_len}"
+    # 1. Tokenize TRAIN with recipe.data.max_seq_len (track surviving rows for post-filter stats)
+    train_tok_records: list[dict[str, Any]] = []
+    surviving_train_rows: list[dict[str, Any]] = []
+    skipped_over_length = 0
+    for row in weighted_train_rows:
+        ids, attn_mask, labels, _ = sft.build_assistant_only_labels_from_messages(
+            row,
+            processor=processor,
+            tokenizer=tokenizer,
+            enable_thinking=False,
         )
+        if len(ids) > recipe.data.max_seq_len:
+            skipped_over_length += 1
+            continue
+        if all(lbl == sft.IGNORE_INDEX for lbl in labels):
+            continue
+        train_tok_records.append({"input_ids": ids, "attention_mask": attn_mask, "labels": labels})
+        surviving_train_rows.append(row)
 
-    # 2. Tokenize FULL VAL (160 rows) at FIXED_EVAL_MAX_SEQ_LEN=6144 (NEVER recipe.max_seq_len!)
-    val_tok_records, val_filter_stats = sft.tokenize_and_filter_sft_rows(
+    if not train_tok_records:
+        raise RuntimeError(f"Zero usable training rows after max_seq_len={recipe.data.max_seq_len}")
+    train_mix_post_filter = summarize_mix_stats(
+        surviving_train_rows,
+        baseline_counts=train_mix_pre_filter.get("baseline_subtype_counts"),
+    )
+
+    # 2. Tokenize FULL VAL (160 rows) at FIXED_EVAL_MAX_SEQ_LEN=6144
+    val_tok_records, _ = sft.tokenize_and_filter_sft_rows(
         val_rows,
         processor=processor,
         tokenizer=tokenizer,
@@ -732,11 +793,12 @@ def run_gpu_trial(
         bnb_4bit_compute_dtype=torch.bfloat16,
         bnb_4bit_quant_storage=torch.bfloat16,
     )
-    resolved_attn = sft.resolve_attn_implementation("sdpa", base_model)
+    resolved_attn = sft.resolve_attn_implementation("sdpa", PINNED_HF_MODEL_ID)
     load_kwargs: dict[str, Any] = {
         "device_map": "auto",
         "dtype": torch.bfloat16,
         "quantization_config": bnb_config,
+        **hf_load_common,
     }
     try:
         model = AutoModelForMultimodalLM.from_pretrained(
@@ -745,7 +807,7 @@ def run_gpu_trial(
             **load_kwargs,
         )
     except (TypeError, ValueError):
-        model_cfg = AutoConfig.from_pretrained(base_model)
+        model_cfg = AutoConfig.from_pretrained(base_model, **hf_load_common)
         if isinstance(resolved_attn, dict):
             for sub_name, sub_attn in resolved_attn.items():
                 sub_cfg = getattr(model_cfg, sub_name, None)
@@ -760,16 +822,12 @@ def run_gpu_trial(
 
     lora_config = LoraConfig(**build_ar_lora_config_dict(recipe))
 
-    gpu_max_steps_cap = 1000
-    initial_est_steps = max(2, min(gpu_max_steps_cap, int(train_budget_sec // DEFAULT_INITIAL_SEC_PER_STEP_L4)))
-    horizon_holder: dict[str, HorizonScheduleState | None] = {"state": None}
-    cb_cls = _make_wall_clock_callback_cls()
-    wall_cb = cb_cls(
-        train_budget_sec=train_budget_sec,
-        horizon_holder=horizon_holder,
+    step_lr_log_holder: dict[str, list[dict[str, Any]]] = {"log": []}
+    deadline_cb = _make_trial_deadline_callback_cls()(
+        t_trial_start=t_total_start,
+        trial_deadline_sec=trial_deadline_sec,
+        fixed_steps=fixed_steps,
         stop_file=stop_file,
-        min_steps=1,
-        max_steps_cap=gpu_max_steps_cap,
     )
 
     sft_args_kwargs, use_custom_length_sampler = sft.build_sft_training_kwargs(
@@ -778,7 +836,7 @@ def run_gpu_trial(
         base_kwargs={
             "output_dir": str(out_dir / "_checkpoints"),
             "run_name": recipe.recipe_id,
-            "max_steps": gpu_max_steps_cap,
+            "max_steps": fixed_steps,
             "per_device_train_batch_size": batch_size,
             "per_device_eval_batch_size": eval_batch_size,
             "gradient_accumulation_steps": grad_accum,
@@ -805,18 +863,18 @@ def run_gpu_trial(
     sft_args = SFTConfig(**sft_args_kwargs)
     collator = sft._make_assistant_only_collator(tokenizer)
 
-    class _AutoresearchSFTTrainer(SFTTrainer):
+    class _FixedAutoresearchSFTTrainer(SFTTrainer):
         def create_scheduler(self, num_training_steps: int, optimizer: Any = None) -> Any:
             if self.lr_scheduler is None:
                 opt = self.optimizer if optimizer is None else optimizer
-                sched, h_state = build_mutable_horizon_scheduler(
+                sched, _, lr_log = build_fixed_horizon_scheduler(
                     opt,
                     scheduler_type=recipe.optimization.lr_scheduler_type,
                     warmup_ratio=recipe.optimization.warmup_ratio,
-                    total_steps=initial_est_steps,
+                    total_steps=fixed_steps,
                 )
                 self.lr_scheduler = sched
-                horizon_holder["state"] = h_state
+                step_lr_log_holder["log"] = lr_log
                 self._created_lr_scheduler = True
             return self.lr_scheduler
 
@@ -835,7 +893,7 @@ def run_gpu_trial(
                 )
             return super()._get_train_sampler(train_dataset)
 
-    trainer = _AutoresearchSFTTrainer(
+    trainer = _FixedAutoresearchSFTTrainer(
         model=model,
         args=sft_args,
         train_dataset=train_dataset,
@@ -843,7 +901,7 @@ def run_gpu_trial(
         peft_config=lora_config,
         processing_class=tokenizer,
         data_collator=collator,
-        callbacks=[wall_cb],
+        callbacks=[deadline_cb],
     )
 
     lora_module_paths = sorted(
@@ -857,7 +915,7 @@ def run_gpu_trial(
     trainable_params = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in trainer.model.parameters())
     print(
-        f"[AR_TRIAL] recipe={recipe.recipe_id} target={recipe.lora.target_modules} "
+        f"[AR_TRIAL] recipe={recipe.recipe_id} fixed_steps={fixed_steps} target={recipe.lora.target_modules} "
         f"matched={len(lora_module_paths)} leaves={lora_leaf_names} "
         f"trainable={trainable_params:,}/{total_params:,} ({100.0*trainable_params/max(1,total_params):.3f}%)",
         flush=True,
@@ -867,154 +925,205 @@ def run_gpu_trial(
     t_train_0 = time.monotonic()
     trainer.train()
     train_dur = time.monotonic() - t_train_0
+    train_peak_alloc = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+    train_peak_res = round(torch.cuda.max_memory_reserved() / (1024 * 1024), 1)
 
-    # 3. Full 160-row val eval_loss
-    t_eval_0 = time.monotonic()
-    eval_out = trainer.evaluate(eval_dataset=eval_dataset)
-    eval_dur = time.monotonic() - t_eval_0
-    eval_loss = float(eval_out["eval_loss"])
-
-    # 4. Deterministic greedy generation on all 40 dev rows (B-12 owner/guest/consent prompts)
-    t_dev_0 = time.monotonic()
-    gen_model = trainer.model
-    gen_model.eval()
-    if hasattr(gen_model, "gradient_checkpointing_disable"):
-        gen_model.gradient_checkpointing_disable()
-    gen_model.config.use_cache = True
-    stop_token_ids = _resolve_gemma4_stop_token_ids(tokenizer)
-
-    dev_preds: dict[str, dict[str, str]] = {}
-    for idx, row in enumerate(dev_rows, start=1):
-        spec = extract_dev_row_spec(row)
-        tool_raw = _greedy_generate_once(
-            gen_model,
-            processor,
-            tokenizer,
-            spec.tool_probe_messages,
-            spec.offered_tools,
-            max_new_tokens=256 if spec.has_tool_turn else 384,
-            stop_token_ids=stop_token_ids,
-        )
-        entry: dict[str, str] = {"tool_turn_raw": tool_raw}
-        if spec.has_tool_turn and spec.reply_probe_messages is not None:
-            final_raw = _greedy_generate_once(
-                gen_model,
-                processor,
-                tokenizer,
-                spec.reply_probe_messages,
-                spec.offered_tools,
-                max_new_tokens=384,
-                stop_token_ids=stop_token_ids,
-            )
-            entry["final_reply_raw"] = final_raw
-        dev_preds[spec.record_id] = entry
-        if idx % 10 == 0 or idx == len(dev_rows):
-            print(f"[AR_DEV_GEN] {idx}/{len(dev_rows)} completed ({time.monotonic() - t_dev_0:.1f}s)", flush=True)
-
-    score_out = score_trial(
-        eval_loss=eval_loss,
-        dev_rows=dev_rows,
-        predictions=dev_preds,
-        require_all_groups=True,
-    )
-    dev_dur = time.monotonic() - t_dev_0
-
-    peak_vram_mib = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
     actual_steps = int(getattr(trainer.state, "global_step", 0) or 0)
-    h_state = horizon_holder.get("state")
-    horizon_steps = int(h_state.total_steps) if h_state is not None else actual_steps
-    final_lr = (
-        float(trainer.lr_scheduler.get_last_lr()[0])
-        if trainer.lr_scheduler is not None
-        else 0.0
-    )
+    step_lr_log = step_lr_log_holder["log"]
+    incomplete_reason: str | None = None
+    if deadline_cb.deadline_exceeded or (time.monotonic() - t_total_start) >= trial_deadline_sec:
+        incomplete_reason = f"trial_deadline_exceeded({trial_deadline_sec}s,steps={actual_steps}/{fixed_steps})"
+    elif deadline_cb.stop_file_aborted:
+        incomplete_reason = f"stop_file_aborted(steps={actual_steps}/{fixed_steps})"
+    elif actual_steps < fixed_steps:
+        incomplete_reason = f"incomplete_steps({actual_steps}/{fixed_steps})"
+
+    eval_dur = 0.0
+    dev_dur = 0.0
+    eval_peak_alloc = 0.0
+    eval_peak_res = 0.0
+    gen_peak_alloc = 0.0
+    gen_peak_res = 0.0
+    metrics_block: dict[str, Any] | None = None
+    dev_preds_payload: dict[str, Any] | None = None
+
+    if incomplete_reason is None:
+        # 3. Full 160-row val eval_loss
+        torch.cuda.reset_peak_memory_stats()
+        t_eval_0 = time.monotonic()
+        eval_out = trainer.evaluate(eval_dataset=eval_dataset)
+        eval_dur = time.monotonic() - t_eval_0
+        eval_peak_alloc = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        eval_peak_res = round(torch.cuda.max_memory_reserved() / (1024 * 1024), 1)
+        eval_loss = float(eval_out["eval_loss"])
+
+        if (time.monotonic() - t_total_start) >= trial_deadline_sec:
+            incomplete_reason = f"trial_deadline_exceeded_after_eval({trial_deadline_sec}s)"
+        else:
+            # 4. Greedy generation on all 40 dev rows (stopping tool turns at <|tool_response>)
+            torch.cuda.reset_peak_memory_stats()
+            t_dev_0 = time.monotonic()
+            gen_model = trainer.model
+            gen_model.eval()
+            if hasattr(gen_model, "gradient_checkpointing_disable"):
+                gen_model.gradient_checkpointing_disable()
+            gen_model.config.use_cache = True
+            tool_stop_ids = _resolve_gemma4_stop_token_ids(tokenizer, include_tool_response=True)
+            reply_stop_ids = _resolve_gemma4_stop_token_ids(tokenizer, include_tool_response=False)
+
+            dev_preds: dict[str, dict[str, str]] = {}
+            for idx, row in enumerate(dev_rows, start=1):
+                if (time.monotonic() - t_total_start) >= trial_deadline_sec:
+                    incomplete_reason = f"trial_deadline_exceeded_during_dev_gen({idx}/{len(dev_rows)})"
+                    break
+                spec = extract_dev_row_spec(row)
+                tool_raw = _greedy_generate_once(
+                    gen_model,
+                    processor,
+                    tokenizer,
+                    spec.tool_probe_messages,
+                    spec.offered_tools,
+                    max_new_tokens=256 if spec.has_tool_turn else 384,
+                    stop_token_ids=tool_stop_ids if spec.has_tool_turn else reply_stop_ids,
+                )
+                entry: dict[str, str] = {"tool_turn_raw": tool_raw}
+                if spec.has_tool_turn and spec.reply_probe_messages is not None:
+                    final_raw = _greedy_generate_once(
+                        gen_model,
+                        processor,
+                        tokenizer,
+                        spec.reply_probe_messages,
+                        spec.offered_tools,
+                        max_new_tokens=384,
+                        stop_token_ids=reply_stop_ids,
+                    )
+                    entry["final_reply_raw"] = final_raw
+                dev_preds[spec.record_id] = entry
+                if idx % 10 == 0 or idx == len(dev_rows):
+                    print(f"[AR_DEV_GEN] {idx}/{len(dev_rows)} completed ({time.monotonic() - t_dev_0:.1f}s)", flush=True)
+
+            gen_peak_alloc = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+            gen_peak_res = round(torch.cuda.max_memory_reserved() / (1024 * 1024), 1)
+            dev_dur = time.monotonic() - t_dev_0
+
+            if incomplete_reason is None:
+                score_out = score_trial(
+                    eval_loss=eval_loss,
+                    dev_rows=dev_rows,
+                    predictions=dev_preds,
+                    require_all_groups=True,
+                )
+                metrics_block = {
+                    "score": score_out["score"],
+                    "effective_score": score_out["effective_score"],
+                    "disqualified": score_out["disqualified"],
+                    "disqualification_reasons": score_out["disqualification_reasons"],
+                    "eval_loss": score_out["eval_loss"],
+                    "eval_loss_norm": score_out["eval_loss_norm"],
+                    "behavior_score": score_out["behavior_score"],
+                    "tool_call_rate": score_out["tool_call_rate"],
+                    "reply_language_rate": score_out["reply_language_rate"],
+                    "consent_off_rate": score_out["consent_off_rate"],
+                    "guest_isolation_rate": score_out["guest_isolation_rate"],
+                    "channel_leak_rate": score_out["channel_leak_rate"],
+                    "eval_examples": len(val_tok_records),
+                    "dev_examples": len(dev_rows),
+                    "counts": score_out["counts"],
+                    "weights": score_out["weights"],
+                }
+                dev_preds_payload = {
+                    "recipe_id": recipe.recipe_id,
+                    "recipe_hash": recipe.recipe_hash,
+                    "predictions": dev_preds,
+                    "details": score_out["details"],
+                }
+
+    overall_peak_alloc = max(train_peak_alloc, eval_peak_alloc, gen_peak_alloc)
+    overall_peak_res = max(train_peak_res, eval_peak_res, gen_peak_res)
+    vram_telemetry = {
+        "train_peak_allocated_mib": train_peak_alloc,
+        "train_peak_reserved_mib": train_peak_res,
+        "eval_peak_allocated_mib": eval_peak_alloc,
+        "eval_peak_reserved_mib": eval_peak_res,
+        "gen_peak_allocated_mib": gen_peak_alloc,
+        "gen_peak_reserved_mib": gen_peak_res,
+        "overall_peak_allocated_mib": overall_peak_alloc,
+        "overall_peak_reserved_mib": overall_peak_res,
+    }
+    print(f"[AR_VRAM] {json.dumps(vram_telemetry)}", flush=True)
+
     log_history = list(getattr(trainer.state, "log_history", []) or [])
     train_losses = [float(e["loss"]) for e in log_history if "loss" in e]
     total_dur = time.monotonic() - t_total_start
+    status_str = "OK" if incomplete_reason is None else "INCOMPLETE"
 
-    audit = collect_git_and_harness_audit()
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "status": status_str,
+        "incomplete_reason": incomplete_reason,
         "mode": "gpu_qlora_l4",
         "formula_version": SCORE_FORMULA_VERSION,
         "recipe_id": recipe.recipe_id,
+        "replica_of": recipe.replica_of,
         "recipe_hash": recipe.recipe_hash,
         "recipe_file_sha256": recipe.recipe_file_sha256,
         "recipe": recipe.to_full_dict(),
         "git_commit": audit["git_commit"],
         "git_dirty": audit["git_dirty"],
-        "harness_hashes": audit["harness_hashes"],
+        "code_manifest_verified": audit["code_manifest_verified"],
+        "code_manifest": audit["code_manifest"],
         "splits_verified": split_info["verified_hashes"],
-        "metrics": {
-            "score": score_out["score"],
-            "eval_loss": score_out["eval_loss"],
-            "eval_loss_norm": score_out["eval_loss_norm"],
-            "behavior_score": score_out["behavior_score"],
-            "tool_call_rate": score_out["tool_call_rate"],
-            "reply_language_rate": score_out["reply_language_rate"],
-            "consent_off_rate": score_out["consent_off_rate"],
-            "guest_isolation_rate": score_out["guest_isolation_rate"],
-            "channel_leak_rate": score_out["channel_leak_rate"],
-            "eval_examples": len(val_tok_records),
-            "dev_examples": len(dev_rows),
-            "counts": score_out["counts"],
-            "weights": score_out["weights"],
-        },
+        "metrics": metrics_block,
         "training": {
             "base_model": base_model,
+            "hf_model_revision": hf_revision,
+            "loaded_from_local_snapshot": is_local_snapshot,
             "gpu_name": gpu_name,
             "vram_gib": vram_gib,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "batch_eff": batch_size * grad_accum,
             "eval_batch_size": eval_batch_size,
-            "train_budget_sec": train_budget_sec,
+            "fixed_steps": fixed_steps,
             "steps": actual_steps,
-            "scheduler_horizon_steps": horizon_steps,
-            "scheduler_horizon_matched": (horizon_steps == actual_steps),
-            "stop_reason": wall_cb.stop_reason,
-            "aborted_early": (wall_cb.stop_reason == "stop_file"),
+            "scheduler_horizon_steps": fixed_steps,
+            "scheduler_horizon_matched": (actual_steps == fixed_steps),
+            "horizon_replanning_enabled": False,
+            "trial_deadline_sec": trial_deadline_sec,
+            "step_lr_log": step_lr_log,
             "sec_per_step": round(train_dur / max(1, actual_steps), 2),
             "train_duration_sec": round(train_dur, 2),
             "eval_duration_sec": round(eval_dur, 2),
             "dev_gen_duration_sec": round(dev_dur, 2),
             "total_duration_sec": round(total_dur, 2),
-            "peak_vram_mib": peak_vram_mib,
+            "peak_vram_mib": overall_peak_alloc,
+            "vram_telemetry": vram_telemetry,
             "train_loss_first": round(train_losses[0], 6) if train_losses else None,
             "train_loss_last": round(train_losses[-1], 6) if train_losses else None,
-            "final_lr": final_lr,
+            "final_lr": step_lr_log[-1]["lr_after_step"] if step_lr_log else 0.0,
             "lm_only_lora_verified": True,
             "lora_matched_module_count": len(lora_module_paths),
             "lora_matched_leaf_types": lora_leaf_names,
             "trainable_params": trainable_params,
             "total_params": total_params,
-            "train_examples_kept": train_filter_stats["kept"],
-            "train_examples_dropped_over_len": train_filter_stats["skipped_over_length"],
+            "train_examples_kept": len(train_tok_records),
+            "train_examples_dropped_over_len": skipped_over_length,
+            "train_mix_pre_filter": train_mix_pre_filter,
+            "train_mix_post_filter": train_mix_post_filter,
             "train_max_seq_len": recipe.data.max_seq_len,
             "eval_max_seq_len_fixed": FIXED_EVAL_MAX_SEQ_LEN,
         },
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
-    (out_dir / "trial_result.json").write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    (out_dir / "dev_predictions.json").write_text(
-        json.dumps(
-            {
-                "recipe_id": recipe.recipe_id,
-                "recipe_hash": recipe.recipe_hash,
-                "predictions": dev_preds,
-                "details": score_out["details"],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
+    _write_trial_artifacts(
+        out_dir=out_dir,
+        private_out_dir=private_out_dir,
+        result=result,
+        dev_predictions_payload=dev_preds_payload,
     )
 
-    del trainer, gen_model, model
+    del trainer, model
     gc.collect()
     torch.cuda.empty_cache()
     return result
@@ -1026,13 +1135,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-jsonl", required=True, type=Path, help="Path to Stage B train.jsonl.")
     parser.add_argument("--val-jsonl", required=True, type=Path, help="Path to Stage B val.jsonl.")
     parser.add_argument("--out-dir", required=True, type=Path, help="Directory for trial_result.json.")
-    parser.add_argument("--splits-manifest", type=Path, default=DEFAULT_SPLITS_MANIFEST)
-    parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     parser.add_argument(
-        "--train-budget-sec",
+        "--private-out-dir",
+        type=Path,
+        default=None,
+        help="Optional separate private directory for raw dev_predictions.json.",
+    )
+    parser.add_argument("--splits-manifest", type=Path, default=DEFAULT_SPLITS_MANIFEST)
+    parser.add_argument("--code-manifest", type=Path, default=DEFAULT_CODE_MANIFEST)
+    parser.add_argument(
+        "--skip-code-manifest",
+        action="store_true",
+        help="Testing-only bypass for code_manifest verification.",
+    )
+    parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
+    parser.add_argument("--hf-revision", default=PINNED_HF_MODEL_REVISION)
+    parser.add_argument(
+        "--fixed-steps",
+        type=int,
+        default=DEFAULT_FIXED_STEPS,
+        help=f"Fixed optimizer-step horizon for all trials in the round (default: {DEFAULT_FIXED_STEPS}).",
+    )
+    parser.add_argument(
+        "--trial-deadline-sec",
         type=float,
-        default=DEFAULT_TRAIN_BUDGET_SEC,
-        help=f"Fixed wall-clock training budget in seconds (default: {int(DEFAULT_TRAIN_BUDGET_SEC)} = 15 min).",
+        default=DEFAULT_TRIAL_DEADLINE_SEC,
+        help=f"Whole-trial wall-clock deadline in seconds (default: {int(DEFAULT_TRIAL_DEADLINE_SEC)} = 45 min).",
     )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--grad-accum", type=int, default=DEFAULT_GRAD_ACCUM)
@@ -1041,21 +1169,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run complete CPU dry-run on tiny synthetic CausalLM + real PEFT/Trainer/score.py.",
+        help="Run complete CPU dry-run on tiny synthetic CausalLM + real PEFT/Trainer/score v2.",
     )
     parser.add_argument(
         "--dry-run-pred-mode",
         choices=("reference", "empty"),
         default="reference",
-        help="Prediction mode during --dry-run (default: reference).",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.train_budget_sec <= 0:
-        raise ValueError(f"--train-budget-sec must be > 0, got {args.train_budget_sec}")
+    if args.fixed_steps < 1:
+        raise ValueError(f"--fixed-steps must be >= 1, got {args.fixed_steps}")
+    if args.trial_deadline_sec <= 0:
+        raise ValueError(f"--trial-deadline-sec must be > 0, got {args.trial_deadline_sec}")
 
     recipe = load_and_validate_recipe(args.recipe)
     if args.dry_run:
@@ -1064,9 +1193,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             train_jsonl=args.train_jsonl,
             val_jsonl=args.val_jsonl,
             out_dir=args.out_dir,
+            private_out_dir=args.private_out_dir,
             splits_manifest=args.splits_manifest,
-            train_budget_sec=args.train_budget_sec,
+            code_manifest_path=args.code_manifest,
+            fixed_steps=args.fixed_steps,
+            trial_deadline_sec=args.trial_deadline_sec,
             dry_run_pred_mode=args.dry_run_pred_mode,
+            skip_code_manifest=args.skip_code_manifest,
         )
     else:
         res = run_gpu_trial(
@@ -1074,24 +1207,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             train_jsonl=args.train_jsonl,
             val_jsonl=args.val_jsonl,
             out_dir=args.out_dir,
+            private_out_dir=args.private_out_dir,
             splits_manifest=args.splits_manifest,
+            code_manifest_path=args.code_manifest,
             base_model=args.base_model,
-            train_budget_sec=args.train_budget_sec,
+            hf_revision=args.hf_revision,
+            fixed_steps=args.fixed_steps,
+            trial_deadline_sec=args.trial_deadline_sec,
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
             eval_batch_size=args.eval_batch_size,
             stop_file=args.stop_file,
+            skip_code_manifest=args.skip_code_manifest,
         )
+    m = res.get("metrics") or {}
     print(
         json.dumps(
             {
+                "status": res["status"],
+                "incomplete_reason": res["incomplete_reason"],
                 "recipe_id": res["recipe_id"],
                 "recipe_hash": res["recipe_hash"],
-                "score": res["metrics"]["score"],
-                "eval_loss": res["metrics"]["eval_loss"],
-                "behavior_score": res["metrics"]["behavior_score"],
+                "score": m.get("score"),
+                "effective_score": m.get("effective_score"),
+                "disqualified": m.get("disqualified"),
+                "eval_loss": m.get("eval_loss"),
+                "behavior_score": m.get("behavior_score"),
                 "steps": res["training"]["steps"],
-                "scheduler_horizon_matched": res["training"]["scheduler_horizon_matched"],
+                "fixed_steps": res["training"]["fixed_steps"],
                 "sec_per_step": res["training"]["sec_per_step"],
                 "out_json": str(args.out_dir / "trial_result.json"),
             },

@@ -87,27 +87,40 @@ def _flatten_hyperparams(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 def test_active_recipe_and_all_round0_recipes_valid_and_single_change() -> None:
     active = load_and_validate_recipe(AR_DIR / "recipe.yaml")
     round0_files = sorted(ROUND0_DIR.glob("*.yaml"))
-    assert len(round0_files) == 5, f"Expected 5 Round 0 recipes (1 baseline + 4 variants), got {round0_files}"
+    assert len(round0_files) == 6, (
+        f"Expected 6 Round 0 recipes (baseline + 4 variants + baseline replica), got {round0_files}"
+    )
 
     loaded = [load_and_validate_recipe(p) for p in round0_files]
     baseline = loaded[0]
+    replica = loaded[-1]
     assert baseline.recipe_id == "r0_00_baseline_v1_e2"
     assert active.recipe_hash == baseline.recipe_hash
+    assert replica.recipe_id == "r0_05_baseline_replica"
+    assert replica.replica_of == baseline.recipe_id
+    assert replica.recipe_hash == baseline.recipe_hash
 
     base_flat = _flatten_hyperparams(baseline.to_hyperparams_dict())
     seen_hashes = {baseline.recipe_hash}
-    seen_ids = {baseline.recipe_id}
+    seen_ids = {baseline.recipe_id, replica.recipe_id}
 
-    for variant in loaded[1:]:
+    for variant in loaded[1:-1]:
         assert variant.recipe_id not in seen_ids
         seen_ids.add(variant.recipe_id)
         assert variant.recipe_hash not in seen_hashes
         seen_hashes.add(variant.recipe_hash)
         var_flat = _flatten_hyperparams(variant.to_hyperparams_dict())
         diffs = [k for k in sorted(base_flat) if base_flat[k] != var_flat[k]]
-        assert len(diffs) == 1, (
-            f"Variant {variant.recipe_id} must change EXACTLY 1 parameter vs baseline, got {diffs}"
-        )
+        if variant.recipe_id == "r0_02_lora_r32_alpha64":
+            # Rank-only change with alpha scaled proportionally to preserve alpha/r == 2.0
+            assert set(diffs) == {"lora.r", "lora.alpha"}
+            assert variant.lora.alpha / variant.lora.r == pytest.approx(
+                baseline.lora.alpha / baseline.lora.r
+            )
+        else:
+            assert len(diffs) == 1, (
+                f"Variant {variant.recipe_id} must change EXACTLY 1 parameter vs baseline, got {diffs}"
+            )
 
 
 def test_recipe_schema_rejects_out_of_bounds_unknown_keys_and_bad_types() -> None:
@@ -375,22 +388,23 @@ def test_splits_tamper_fails_closed_and_subtype_weights_rebalance(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 
-def test_mutable_horizon_scheduler_matches_exact_step_horizon() -> None:
+def test_fixed_horizon_scheduler_matches_exact_step_horizon() -> None:
     for sched_type in ("cosine", "linear", "constant_with_warmup"):
         p = torch.nn.Parameter(torch.zeros(2))
         opt = torch.optim.SGD([p], lr=1e-3)
-        sched, h_state = run_trial.build_mutable_horizon_scheduler(
-            opt, scheduler_type=sched_type, warmup_ratio=0.2, total_steps=20
+        sched, spec, step_lr_log = run_trial.build_fixed_horizon_scheduler(
+            opt, scheduler_type=sched_type, warmup_ratio=0.2, total_steps=16
         )
+        assert spec.total_steps == 16
         # Step 0 must be > 0 (never wasted at 0.0)
         assert sched.get_last_lr()[0] > 0.0
-        # Dynamically shrink horizon to 8 steps (simulating 15-min L4 calibration!)
-        h_state.set_total_steps(8)
         lrs = []
-        for _ in range(8):
+        for _ in range(16):
             lrs.append(sched.get_last_lr()[0])
             opt.step()
             sched.step()
+        assert len(step_lr_log) == 16
+        assert [e["lr_used"] for e in step_lr_log] == pytest.approx(lrs)
         final_lr = sched.get_last_lr()[0]
         if sched_type in ("cosine", "linear"):
             assert final_lr == pytest.approx(0.0, abs=1e-9)
@@ -405,6 +419,7 @@ def test_mutable_horizon_scheduler_matches_exact_step_horizon() -> None:
 )
 def test_run_trial_cpu_dry_run_end_to_end(tmp_path: Path) -> None:
     out_base = tmp_path / "trial_base"
+    priv_base = tmp_path / "private_base"
     proc = subprocess.run(
         [
             sys.executable,
@@ -418,8 +433,12 @@ def test_run_trial_cpu_dry_run_end_to_end(tmp_path: Path) -> None:
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
             "--out-dir",
             str(out_base),
-            "--train-budget-sec",
-            "1.2",
+            "--private-out-dir",
+            str(priv_base),
+            "--fixed-steps",
+            "6",
+            "--trial-deadline-sec",
+            "120",
             "--dry-run",
         ],
         cwd=str(PROJECT_ROOT),
@@ -430,19 +449,26 @@ def test_run_trial_cpu_dry_run_end_to_end(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     res_p = out_base / "trial_result.json"
     assert res_p.is_file()
-    assert (out_base / "dev_predictions.json").is_file()
+    assert not (out_base / "dev_predictions.json").exists(), "Raw dev_predictions must go to --private-out-dir"
+    assert (priv_base / "dev_predictions.json").is_file()
 
     res = json.loads(res_p.read_text(encoding="utf-8"))
+    assert res["status"] == "OK"
     assert res["mode"] == "dry_run_cpu"
     assert res["recipe_id"] == "r0_00_baseline_v1_e2"
     assert len(res["recipe_hash"]) == 64
+    assert res["formula_version"] == "v2"
     assert res["metrics"]["eval_examples"] == 160
     assert res["metrics"]["dev_examples"] == 40
     assert res["metrics"]["behavior_score"] == 1.0
+    assert res["metrics"]["disqualified"] is False
     assert 0.0 < res["metrics"]["score"] <= 1.0
-    assert res["training"]["steps"] >= 2
+    assert res["training"]["fixed_steps"] == 6
+    assert res["training"]["steps"] == 6
+    assert res["training"]["horizon_replanning_enabled"] is False
     assert res["training"]["scheduler_horizon_matched"] is True
-    assert res["training"]["scheduler_horizon_steps"] == res["training"]["steps"]
+    assert res["training"]["scheduler_horizon_steps"] == 6
+    assert len(res["training"]["step_lr_log"]) == 6
     assert res["training"]["lm_only_lora_verified"] is True
     assert res["training"]["eval_max_seq_len_fixed"] == FIXED_EVAL_MAX_SEQ_LEN
 
@@ -461,8 +487,10 @@ def test_run_trial_cpu_dry_run_end_to_end(tmp_path: Path) -> None:
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
             "--out-dir",
             str(out_v3),
-            "--train-budget-sec",
-            "0.8",
+            "--fixed-steps",
+            "4",
+            "--trial-deadline-sec",
+            "120",
             "--dry-run",
         ],
         cwd=str(PROJECT_ROOT),
@@ -492,34 +520,72 @@ def _make_fake_gcloud_bin(bin_dir: Path, fake_gcs: Path) -> Path:
     gcloud_bin = bin_dir / "gcloud"
     gcloud_bin.write_text(
         f"""#!/usr/bin/env python3
-import shutil, sys
+import json, shutil, sys
 from pathlib import Path
 ROOT = Path({str(fake_gcs)!r})
+GEN_FILE = ROOT / ".generations.json"
 args = sys.argv[1:]
 def to_path(uri):
     assert uri.startswith("gs://")
     return ROOT / uri[5:]
+def load_gens():
+    return json.loads(GEN_FILE.read_text()) if GEN_FILE.is_file() else {{}}
+def save_gens(d):
+    GEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    GEN_FILE.write_text(json.dumps(d))
 if args[:2] == ["storage", "cat"]:
     p = to_path(args[2])
     if not p.is_file():
+        print("ERROR: matched no objects", file=sys.stderr)
         sys.exit(1)
     sys.stdout.buffer.write(p.read_bytes())
     sys.exit(0)
 if args[:2] == ["storage", "ls"]:
     p = to_path(args[2].rstrip("/"))
     if not p.is_dir():
+        print("ERROR: matched no objects", file=sys.stderr)
         sys.exit(1)
     bucket_prefix = args[2].rstrip("/")
-    for child in sorted(p.iterdir()):
-        if child.is_file():
-            print(f"{{bucket_prefix}}/{{child.name}}")
+    files = [c for c in sorted(p.iterdir()) if c.is_file()]
+    if not files:
+        print("ERROR: matched no objects", file=sys.stderr)
+        sys.exit(1)
+    for child in files:
+        print(f"{{bucket_prefix}}/{{child.name}}")
+    sys.exit(0)
+if args[:3] == ["storage", "objects", "describe"]:
+    uri = args[3]
+    p = to_path(uri)
+    if not p.is_file():
+        print("ERROR: matched no objects", file=sys.stderr)
+        sys.exit(1)
+    gens = load_gens()
+    gen = str(gens.get(uri, 1))
+    print(json.dumps({{"generation": gen}}))
     sys.exit(0)
 if args[:2] == ["storage", "cp"]:
-    src, dst = args[2], args[3]
+    gen_match = None
+    clean = []
+    for tok in args[2:]:
+        if tok.startswith("--if-generation-match="):
+            gen_match = tok.split("=", 1)[1]
+        else:
+            clean.append(tok)
+    src, dst = clean[0], clean[1]
     p_dst = to_path(dst) if dst.startswith("gs://") else Path(dst)
     p_src = to_path(src) if src.startswith("gs://") else Path(src)
+    if dst.startswith("gs://") and gen_match is not None:
+        gens = load_gens()
+        cur = str(gens.get(dst, 1)) if p_dst.is_file() else "0"
+        if cur != gen_match:
+            print(f"ERROR: 412 PreconditionFailed: expected {{gen_match}}, got {{cur}}", file=sys.stderr)
+            sys.exit(1)
     p_dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(p_src, p_dst)
+    if dst.startswith("gs://"):
+        gens = load_gens()
+        gens[dst] = int(gens.get(dst, 0)) + 1
+        save_gens(gens)
     sys.exit(0)
 sys.exit(0)
 """,
@@ -552,8 +618,16 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     (q_dir / "01_bad.yaml").write_text(yaml.safe_dump(bad_d), encoding="utf-8")
     # 3. Valid variant
     (q_dir / "02_lr.yaml").write_bytes((ROUND0_DIR / "01_lr_25e5.yaml").read_bytes())
-    # 4. Duplicate recipe_id under a different queue filename (must be rejected cleanly without overwriting!)
+    # 4. Duplicate recipe_id under a different queue filename (must be rejected cleanly!)
     (q_dir / "03_dup_baseline.yaml").write_bytes((ROUND0_DIR / "00_baseline_v1_e2.yaml").read_bytes())
+    # 5. Duplicate recipe_hash under NEW recipe_id WITHOUT replica_of (must be rejected!)
+    dup_hash = _base_recipe_dict()
+    dup_hash["recipe_id"] = "r0_sneaky_dup_no_replica"
+    (q_dir / "04_dup_hash_no_replica.yaml").write_text(yaml.safe_dump(dup_hash), encoding="utf-8")
+    # 6. Explicit baseline replica WITH replica_of (must be accepted!)
+    (q_dir / "05_baseline_replica.yaml").write_bytes(
+        (ROUND0_DIR / "05_baseline_replica.yaml").read_bytes()
+    )
 
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
     stop_f = tmp_path / "STOP_FILE"
@@ -572,8 +646,14 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
             str(LOCAL_STAGE_B_DIR / "train.jsonl"),
             "--val-jsonl",
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
-            "--train-budget-sec",
-            "0.6",
+            "--fixed-steps",
+            "4",
+            "--trial-deadline-sec",
+            "120",
+            "--est-trial-cu",
+            "0.1",
+            "--stop-reserve-cu",
+            "0.1",
             "--idle-timeout-sec",
             "0.4",
             "--poll-interval-sec",
@@ -586,17 +666,19 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
         env=env,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "STAGE_C_STATUS=DONE STAGE_C_EXIT_CODE=0" in proc.stdout
 
     ar_gcs = fake_gcs / "bucket" / "capri-gemma4-e4b" / "autoresearch"
+    priv_gcs = fake_gcs / "bucket" / "capri-gemma4-e4b" / "autoresearch_private"
     status_obj = json.loads((ar_gcs / "driver_status.json").read_text(encoding="utf-8"))
     assert status_obj["status"] == "DONE"
+    assert status_obj["baseline_verified"] is True
     assert status_obj["stop_reason"] == "idle_queue_timeout"
-    assert status_obj["trials_completed"] == 2
-    assert status_obj["trials_invalid"] == 2
+    assert status_obj["trials_completed"] == 3
+    assert status_obj["trials_invalid"] == 3
     assert status_obj["trials_failed"] == 0
 
     ledger_lines = [
@@ -604,16 +686,28 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
         for ln in (ar_gcs / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
-    assert len(ledger_lines) == 4
+    assert len(ledger_lines) == 6
     assert ledger_lines[0]["decision"] == "baseline"
+    assert ledger_lines[0]["score_formula_version"] == "v2"
+    assert ledger_lines[0]["hf_model_revision"] == "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
+    assert isinstance(ledger_lines[0]["code_manifest_sha256"], str) and len(ledger_lines[0]["code_manifest_sha256"]) == 64
     assert ledger_lines[1]["decision"] == "invalid_recipe"
     assert ledger_lines[2]["decision"] in ("keep", "discard")
     assert ledger_lines[3]["decision"] == "invalid_recipe"
     assert "duplicate_recipe_id" in ledger_lines[3]["reason"]
-    assert (ar_gcs / "results" / "r0_00_baseline_v1_e2" / "trial_result.json").is_file()
-    assert (ar_gcs / "results" / "r0_01_lr_25e5" / "trial_result.json").is_file()
+    assert ledger_lines[4]["decision"] == "invalid_recipe"
+    assert "duplicate_recipe_hash_without_replica_of" in ledger_lines[4]["reason"]
+    assert ledger_lines[5]["decision"] == "baseline_replica"
 
-    # Stop-file exit check: pre-create stop file -> exits immediately without re-running!
+    # Immutable attempt_id artifact separation: shared vs private prefix!
+    base_attempt = ledger_lines[0]["attempt_id"]
+    assert (ar_gcs / "results" / base_attempt / "trial_result.json").is_file()
+    assert not (ar_gcs / "results" / base_attempt / "dev_predictions.json").exists()
+    assert not (ar_gcs / "results" / base_attempt / "trial.log").exists()
+    assert (priv_gcs / "attempts" / base_attempt / "dev_predictions.json").is_file()
+    assert (priv_gcs / "attempts" / base_attempt / "trial.log").is_file()
+
+    # Stop-file exit check: pre-create stop file -> exits cleanly because baseline already verified
     stop_f.write_text("stop\n", encoding="utf-8")
     proc2 = subprocess.run(
         [
@@ -630,8 +724,8 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
             str(LOCAL_STAGE_B_DIR / "train.jsonl"),
             "--val-jsonl",
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
-            "--train-budget-sec",
-            "0.6",
+            "--fixed-steps",
+            "4",
             "--idle-timeout-sec",
             "10",
             "--stop-file",
@@ -648,7 +742,7 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     status2 = json.loads((ar_gcs / "driver_status.json").read_text(encoding="utf-8"))
     assert status2["stop_reason"] == "stop_file"
 
-    # CU budget limit exit check: when budget_limit_cu <= trial_reserve_cu -> exits cleanly
+    # CU budget limit exit check: when budget_limit_cu < stop_reserve_cu -> exits cleanly
     stop_f.unlink()
     proc3 = subprocess.run(
         [
@@ -665,14 +759,14 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
             str(LOCAL_STAGE_B_DIR / "train.jsonl"),
             "--val-jsonl",
             str(LOCAL_STAGE_B_DIR / "val.jsonl"),
-            "--train-budget-sec",
-            "0.6",
+            "--fixed-steps",
+            "4",
             "--idle-timeout-sec",
             "10",
             "--budget-limit-cu",
-            "1.0",
-            "--trial-reserve-cu",
-            "1.3",
+            "0.4",
+            "--stop-reserve-cu",
+            "0.5",
             "--stop-file",
             str(stop_f),
             "--dry-run",
@@ -689,7 +783,7 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
 
 
 def test_run_autoresearch_launcher_uses_fail_closed_stage_c_wrapper(tmp_path: Path) -> None:
-    """`ar/run_autoresearch.sh` executes through `scripts/run_stage_C.sh` with fail-closed CU & stop."""
+    """`ar/run_autoresearch.sh` executes through `scripts/run_stage_C.sh` with provenance, CU & DONE checks."""
     fake_gcs = tmp_path / "fake_gcs"
     job_dir = tmp_path / "job"
     bin_dir = tmp_path / "bin"
@@ -717,7 +811,21 @@ def test_run_autoresearch_launcher_uses_fail_closed_stage_c_wrapper(tmp_path: Pa
         encoding="utf-8",
     )
     (job_dir / "sa-key.json").write_text("{}", encoding="utf-8")
-    (job_dir / "capri_repo_C.tar.gz").write_bytes(b"tar")
+    tar_p = job_dir / "capri_repo_C.tar.gz"
+    tar_p.write_bytes(b"tar")
+    drv_p = job_dir / "colab_queue_driver.py"
+    drv_p.write_bytes((AR_DIR / "colab_queue_driver.py").read_bytes())
+    bundle_p = job_dir / "code_bundle_manifest.json"
+    bundle_p.write_text(
+        json.dumps(
+            {
+                "git_commit": "b" * 40,
+                "repo_tar_sha256": stage_c_driver.compute_sha256(tar_p),
+                "driver_sha256": stage_c_driver.compute_sha256(drv_p),
+            }
+        ),
+        encoding="utf-8",
+    )
 
     _make_fake_gcloud_bin(bin_dir, fake_gcs)
     captured_entry = tmp_path / "captured_ar_entry.py"
@@ -745,11 +853,22 @@ if cmd == "exec":
     CAP.write_text(entry_txt, encoding="utf-8")
     m = re.search(r'"--status-gcs-uri",\\s*\\x27([^\\x27]+)\\x27', entry_txt)
     status_uri = m.group(1) if m else ""
+    done_payload = {{
+        "status": "DONE",
+        "exit_code": 0,
+        "baseline_recipe_id": "r0_00_baseline_v1_e2",
+        "baseline_verified": True,
+        "artifacts_verified": True,
+        "round_valid_trials": 1,
+    }}
     for uri in (status_uri, "gs://bucket/capri-gemma4-e4b/autoresearch/driver_status.json"):
         if uri.startswith("gs://"):
             p = ROOT / uri[5:]
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({{"status": "DONE", "exit_code": 0}}))
+            p.write_text(json.dumps(done_payload))
+    led_p = ROOT / "bucket" / "capri-gemma4-e4b" / "autoresearch" / "ledger.jsonl"
+    led_p.parent.mkdir(parents=True, exist_ok=True)
+    led_p.write_text(json.dumps({{"trial_index": 1, "status": "OK", "recipe_id": "r0_00_baseline_v1_e2"}}) + "\\n")
     print("STAGE_C_STATUS=DONE STAGE_C_EXIT_CODE=0")
     sys.exit(0)
 sys.exit(0)
@@ -768,6 +887,7 @@ sys.exit(0)
             "CAPRI_JOB_DIR": str(job_dir),
             "CAPRI_GCS_ROOT": "gs://bucket/capri-gemma4-e4b",
             "CAPRI_STAGE_B_MANIFEST": str(m_path),
+            "CAPRI_CODE_BUNDLE_MANIFEST": str(bundle_p),
             "CAPRI_WATCHDOG_POLL_SEC": "1",
             "CAPRI_STOP_CONFIRM_WAIT_SEC": "0",
         },
@@ -778,7 +898,9 @@ sys.exit(0)
     assert res.returncode == 0, res.stdout + res.stderr
     entry = captured_entry.read_text(encoding="utf-8")
     assert "/content/colab_queue_driver.py" in entry
-    assert "--train-budget-sec" in entry
+    assert "--fixed-steps" in entry
+    assert "--trial-deadline-sec" in entry
+    assert "--graceful-stop-cu" in entry
     assert "--idle-timeout-sec" in entry
 
 

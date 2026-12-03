@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r0_02_lora_r32_alpha64"
+description: "Round 0 variant 2 (rank-only change vs baseline): LoRA rank r=32 with alpha=64 (preserving scale alpha/r=2.0)."
+hypothesis: "Doubling LoRA rank from r=16 to r=32 while keeping scaling factor alpha/r=2.0 constant (alpha=64) isolates rank capacity for 17 B-12 tool schemas + UK/EN switching over the fixed 16-step horizon without confounding effective step scale."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00015
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

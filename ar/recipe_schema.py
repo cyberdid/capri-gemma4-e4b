@@ -19,6 +19,7 @@ from typing import Any
 import yaml
 
 SCHEMA_VERSION = 1
+MAX_YAML_BYTES = 65536
 
 RECIPE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -100,7 +101,16 @@ BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 _ALLOWED_TOP_KEYS = frozenset(
-    {"schema_version", "recipe_id", "description", "hypothesis", "lora", "optimization", "data"}
+    {
+        "schema_version",
+        "recipe_id",
+        "replica_of",
+        "description",
+        "hypothesis",
+        "lora",
+        "optimization",
+        "data",
+    }
 )
 _ALLOWED_LORA_KEYS = frozenset({"r", "alpha", "dropout", "target_modules"})
 _ALLOWED_OPT_KEYS = frozenset({"lr", "warmup_ratio", "lr_scheduler_type", "weight_decay"})
@@ -148,6 +158,7 @@ class AutoresearchRecipe:
     optimization: OptimizationRecipe
     data: DataRecipe
     recipe_hash: str
+    replica_of: str | None = None
     recipe_file_sha256: str | None = None
 
     def to_hyperparams_dict(self) -> dict[str, Any]:
@@ -182,6 +193,7 @@ class AutoresearchRecipe:
     def to_full_dict(self) -> dict[str, Any]:
         out = self.to_hyperparams_dict()
         out["recipe_id"] = self.recipe_id
+        out["replica_of"] = self.replica_of
         out["description"] = self.description
         out["hypothesis"] = self.hypothesis
         out["recipe_hash"] = self.recipe_hash
@@ -216,7 +228,10 @@ def _require_int(value: Any, name: str, lo: int, hi: int) -> int:
 def _require_float(value: Any, name: str, lo: float, hi: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RecipeValidationError(f"{name}: expected finite number (not bool), got {type(value).__name__}")
-    fval = float(value)
+    try:
+        fval = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise RecipeValidationError(f"{name}: numeric value out of float range: {exc}") from exc
     if not math.isfinite(fval):
         raise RecipeValidationError(f"{name}: value must be finite, got {value!r}")
     if not (lo <= fval <= hi):
@@ -255,6 +270,16 @@ def validate_recipe_dict(
         raise RecipeValidationError(
             f"recipe_id: {recipe_id!r} must match {RECIPE_ID_RE.pattern!r} (no path separators/spaces)"
         )
+    raw_replica = top.get("replica_of")
+    replica_of: str | None = None
+    if raw_replica is not None:
+        replica_of = _require_str(raw_replica, "replica_of", max_len=64)
+        if not RECIPE_ID_RE.fullmatch(replica_of):
+            raise RecipeValidationError(
+                f"replica_of: {replica_of!r} must match {RECIPE_ID_RE.pattern!r}"
+            )
+        if replica_of == recipe_id:
+            raise RecipeValidationError("replica_of must differ from recipe_id")
     description = _require_str(top.get("description", ""), "description", max_len=500, allow_empty=True)
     hypothesis = _require_str(top.get("hypothesis", ""), "hypothesis", max_len=1000, allow_empty=True)
 
@@ -339,6 +364,7 @@ def validate_recipe_dict(
         optimization=opt_obj,
         data=data_obj,
         recipe_hash="",
+        replica_of=replica_of,
         recipe_file_sha256=recipe_file_sha256,
     )
     r_hash = canonical_recipe_hash(provisional.to_hyperparams_dict())
@@ -351,8 +377,33 @@ def validate_recipe_dict(
         optimization=opt_obj,
         data=data_obj,
         recipe_hash=r_hash,
+        replica_of=replica_of,
         recipe_file_sha256=recipe_file_sha256,
     )
+
+
+class _StrictUniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys (fail-closed)."""
+
+
+def _construct_unique_mapping(
+    loader: _StrictUniqueKeySafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise RecipeValidationError(f"duplicate YAML key not allowed: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StrictUniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
 
 
 def load_and_validate_recipe(path: Path | str) -> AutoresearchRecipe:
@@ -361,9 +412,15 @@ def load_and_validate_recipe(path: Path | str) -> AutoresearchRecipe:
     if not p.is_file():
         raise FileNotFoundError(f"Recipe file not found: {p}")
     raw_bytes = p.read_bytes()
+    if len(raw_bytes) > MAX_YAML_BYTES:
+        raise RecipeValidationError(
+            f"Recipe file {p} exceeds maximum allowed size ({len(raw_bytes)} > {MAX_YAML_BYTES} bytes)"
+        )
     file_sha = hashlib.sha256(raw_bytes).hexdigest()
     try:
-        parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        parsed = yaml.load(raw_bytes.decode("utf-8"), Loader=_StrictUniqueKeySafeLoader)
+    except RecipeValidationError:
+        raise
+    except (UnicodeDecodeError, yaml.YAMLError, ValueError, OverflowError) as exc:
         raise RecipeValidationError(f"Failed to parse YAML recipe {p}: {exc}") from exc
     return validate_recipe_dict(parsed, recipe_file_sha256=file_sha)

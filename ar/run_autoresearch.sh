@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch the persistent overnight Capri Autoresearch (v2) Colab queue session
-# via the exact audited fail-closed launcher `scripts/run_stage_C.sh`.
+# Launch the persistent overnight Capri Autoresearch (v2) Colab L4 queue session
+# via the audited fail-closed launcher `scripts/run_stage_C.sh`.
 #
 # PREPARED ONLY — DO NOT RUN UNTIL GATE GO FROM CLAUDE!
 #
 # Prerequisites on watchdog VM (`~/capri_jobs/`):
-#   - `capri_repo_C.tar.gz` (git archive of the audited `autoresearch` commit)
-#   - `colab_queue_driver.py` (or uses `ar/colab_queue_driver.py` in repo)
-#   - `stage_B_manifest.json`
-#   - `~/.config/oe-colab/sa-key.json`
+#   python -m ar.build_code_manifest --package-bundle-dir ~/capri_jobs
+#   Produces:
+#     - `capri_repo_C.tar.gz` (git archive of the audited `autoresearch` commit)
+#     - `colab_queue_driver.py`
+#     - `code_bundle_manifest.json` (SHA-256 verified BEFORE GPU allocation!)
+#     - `stage_B_manifest.json`
+#   Plus `~/.config/oe-colab/sa-key.json`
 #
 # Usage:
 #   CAPRI_GCS_ROOT="gs://<bucket>/capri-gemma4-e4b" \
@@ -24,12 +27,19 @@ export CAPRI_RUN_NAME="${CAPRI_RUN_NAME:-capri-ar-v2}"
 export CAPRI_COLAB_SESSION="${CAPRI_COLAB_SESSION:-capri-ar-v2}"
 export CAPRI_GPU_ORDER="${CAPRI_GPU_ORDER:-L4}"
 export CAPRI_BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-20.0}"
-export CAPRI_EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-26.0}"
-export CAPRI_WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-28800}"
-export CAPRI_AR_TRAIN_BUDGET_SEC="${CAPRI_AR_TRAIN_BUDGET_SEC:-900}"
-export CAPRI_AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-1200}"
+export CAPRI_GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-17.0}"
+export CAPRI_HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-18.5}"
+export CAPRI_ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-22800}"
+export CAPRI_WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-22200}"
+export CAPRI_AR_FIXED_STEPS="${CAPRI_AR_FIXED_STEPS:-16}"
+export CAPRI_AR_TRIAL_DEADLINE_SEC="${CAPRI_AR_TRIAL_DEADLINE_SEC:-2700}"
+export CAPRI_AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-600}"
 export CAPRI_AR_POLL_INTERVAL_SEC="${CAPRI_AR_POLL_INTERVAL_SEC:-30}"
-export CAPRI_AR_TRIAL_RESERVE_CU="${CAPRI_AR_TRIAL_RESERVE_CU:-1.3}"
-export CAPRI_AR_DRIVER="${CAPRI_AR_DRIVER:-${REPO_ROOT}/ar/colab_queue_driver.py}"
+export CAPRI_AR_EST_TRIAL_CU="${CAPRI_AR_EST_TRIAL_CU:-2.2}"
+export CAPRI_AR_STOP_RESERVE_CU="${CAPRI_AR_STOP_RESERVE_CU:-0.5}"
+export CAPRI_AR_BASELINE_RECIPE_ID="${CAPRI_AR_BASELINE_RECIPE_ID:-r0_00_baseline_v1_e2}"
+if [[ -n "${CAPRI_AR_DRIVER:-}" ]]; then
+  export CAPRI_AR_DRIVER
+fi
 
 exec "${REPO_ROOT}/scripts/run_stage_C.sh" "$@"

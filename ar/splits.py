@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import random
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Sequence
@@ -421,6 +422,129 @@ def materialize_and_verify_splits(
     }
 
 
+def summarize_mix_stats(
+    rows: Sequence[dict[str, Any]],
+    *,
+    baseline_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Compute actual subtype counts, shares, and unique ID count for a dataset slice."""
+    n = len(rows)
+    st_counts = Counter(str(r.get("subtype") or "") for r in rows)
+    unique_ids = len({str(r.get("id") or "") for r in rows})
+    out: dict[str, Any] = {
+        "total_rows": n,
+        "unique_ids_count": unique_ids,
+        "actual_subtype_counts": dict(sorted(st_counts.items())),
+        "actual_subtype_shares": (
+            {k: round(v / n, 6) for k, v in sorted(st_counts.items())} if n > 0 else {}
+        ),
+    }
+    if baseline_counts is not None:
+        out["baseline_subtype_counts"] = dict(sorted(baseline_counts.items()))
+    return out
+
+
+def apply_recipe_train_weights_with_stats(
+    train_rows: Sequence[dict[str, Any]],
+    *,
+    subtype_weights: dict[str, float],
+    multiturn_weight: float = 1.0,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministically reweight ``train_subset`` using subtype-level quota rounding.
+
+    - Computes total mass per subtype (incorporating ``subtype_weights`` and ``multiturn_weight``),
+      rounds subtype quotas via largest-remainder with floor ``1`` per present subtype so total
+      length equals ``len(train_rows)``, and samples rows inside each subtype deterministically
+      with fixed ``seed`` (allowing controlled repeats when quota > subtype pool size).
+    - If all effective weights equal ``1.0``, returns ``list(train_rows)`` unchanged (identity).
+    - Returns ``(resampled_rows, mix_stats)``.
+    """
+    if not train_rows:
+        return [], summarize_mix_stats([])
+
+    by_subtype: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
+    all_unit = True
+    for row in train_rows:
+        st = str(row.get("subtype") or "")
+        w_st = float(subtype_weights.get(st, 1.0))
+        w_mt = (
+            float(multiturn_weight)
+            if abs(multiturn_weight - 1.0) > 1e-9 and is_context_dependent_multiturn(row)
+            else 1.0
+        )
+        eff_w = max(1e-6, w_st * w_mt)
+        if abs(eff_w - 1.0) > 1e-9:
+            all_unit = False
+        by_subtype[st].append((row, eff_w))
+
+    baseline_counts = {st: len(items) for st, items in sorted(by_subtype.items())}
+    if all_unit:
+        out_rows = list(train_rows)
+        return out_rows, summarize_mix_stats(out_rows, baseline_counts=baseline_counts)
+
+    n = len(train_rows)
+    subtype_mass = {st: sum(w for _, w in items) for st, items in by_subtype.items()}
+    total_mass = sum(subtype_mass.values())
+
+    # Subtype-level quota allocation via largest-remainder (minimum 1 per present subtype)
+    quotas: dict[str, int] = {}
+    remainders: list[tuple[float, str]] = []
+    for st in sorted(by_subtype):
+        exact = n * (subtype_mass[st] / total_mass)
+        base = max(1, int(math.floor(exact)))
+        quotas[st] = base
+        remainders.append((exact - base, st))
+
+    assigned = sum(quotas.values())
+    if assigned < n:
+        remainders.sort(key=lambda t: (-t[0], t[1]))
+        idx = 0
+        while assigned < n:
+            _, st = remainders[idx % len(remainders)]
+            quotas[st] += 1
+            assigned += 1
+            idx += 1
+    elif assigned > n:
+        trim_order = sorted(quotas.keys(), key=lambda s: (-quotas[s], s))
+        idx = 0
+        while assigned > n:
+            st = trim_order[idx % len(trim_order)]
+            if quotas[st] > 1:
+                quotas[st] -= 1
+                assigned -= 1
+            idx += 1
+
+    out: list[dict[str, Any]] = []
+    for st in sorted(by_subtype):
+        pool = sorted(by_subtype[st], key=lambda pair: str(pair[0].get("id") or ""))
+        q = quotas[st]
+        st_rng = random.Random(seed ^ (zlib.crc32(st.encode("utf-8")) & 0xFFFFFFFF))
+        pool_rows = [r for r, _ in pool]
+        pool_weights = [w for _, w in pool]
+        uniform_intra = all(abs(w - pool_weights[0]) <= 1e-9 for w in pool_weights)
+
+        if uniform_intra:
+            # Maximize unique coverage before repeating rows
+            full_copies = q // len(pool_rows)
+            rem = q % len(pool_rows)
+            for _ in range(full_copies):
+                out.extend(pool_rows)
+            if rem > 0:
+                shuffled = list(pool_rows)
+                st_rng.shuffle(shuffled)
+                out.extend(shuffled[:rem])
+        else:
+            # Weighted selection within subtype (e.g., when multiturn_weight != 1.0)
+            chosen = st_rng.choices(pool_rows, weights=pool_weights, k=q)
+            out.extend(chosen)
+
+    final_rng = random.Random(seed)
+    final_rng.shuffle(out)
+    assert len(out) == n
+    return out, summarize_mix_stats(out, baseline_counts=baseline_counts)
+
+
 def apply_recipe_train_weights(
     train_rows: Sequence[dict[str, Any]],
     *,
@@ -428,45 +552,14 @@ def apply_recipe_train_weights(
     multiturn_weight: float = 1.0,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Deterministically reweight ``train_subset`` rows strictly from the verified pool.
-
-    - If all effective weights equal ``1.0``, returns ``list(train_rows)`` unchanged (identity).
-    - Otherwise performs deterministic stratified weighted resampling of the SAME total length
-      ``len(train_rows)`` using only rows from ``train_rows`` (zero external data, zero val rows).
-    """
-    if not train_rows:
-        return []
-    weights: list[float] = []
-    for row in train_rows:
-        st = str(row.get("subtype") or "")
-        w = float(subtype_weights.get(st, 1.0))
-        if abs(multiturn_weight - 1.0) > 1e-9 and is_context_dependent_multiturn(row):
-            w *= float(multiturn_weight)
-        weights.append(max(1e-6, w))
-
-    if all(abs(w - 1.0) <= 1e-9 for w in weights):
-        return list(train_rows)
-
-    n = len(train_rows)
-    total_w = sum(weights)
-    # Deterministic largest-remainder / systematic resampling preserving total count `n`
-    scaled = [n * (w / total_w) for w in weights]
-    counts = [int(math.floor(x)) for x in scaled]
-    rem = n - sum(counts)
-    rng = random.Random(seed)
-    if rem > 0:
-        fracs = [(scaled[i] - counts[i], rng.random(), i) for i in range(n)]
-        fracs.sort(key=lambda t: (-t[0], t[1]))
-        for _, _, idx in fracs[:rem]:
-            counts[idx] += 1
-
-    out: list[dict[str, Any]] = []
-    for row, c in zip(train_rows, counts):
-        for _ in range(c):
-            out.append(row)
-    rng.shuffle(out)
-    assert len(out) == n
-    return out
+    """Deterministically reweight ``train_subset`` rows strictly from the verified pool."""
+    rows, _ = apply_recipe_train_weights_with_stats(
+        train_rows,
+        subtype_weights=subtype_weights,
+        multiturn_weight=multiturn_weight,
+        seed=seed,
+    )
+    return rows
 
 
 def main(argv: Sequence[str] | None = None) -> int:

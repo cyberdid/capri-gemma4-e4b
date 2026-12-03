@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage C (SFT v1 + GGUF Q4_K_M export) Colab launcher with:
+# Stage C (SFT v1 + GGUF Q4_K_M export) & Autoresearch (v2) fail-closed Colab launcher:
 # - Pre-flight Stage B SHA-256 verification (0 CU wasted on mismatch!)
-# - Auto-GPU selection (H100 -> A100 -> L4) via explicit GCS status JSON (NOT colab exec exit code!)
-# - Export-reserving graceful CU watchdog (marks STOP_SENT_MARKER ONLY after confirmed upload)
-# - Mandatory GCS GGUF + SHA256SUMS integrity check BEFORE declaring success!
-# PREPARED ONLY — DO NOT RUN UNTIL GATE B PASS!
+# - Autoresearch mode: strictly L4-only (no fallback), code bundle SHA-256 provenance check
+#   BEFORE allocation, hard <= 20 CU cap (graceful <= 17.0 CU, hard <= 18.5 CU), bounded
+#   timeouts on every RPC, uncertain `colab new` server-assignment reconciliation,
+#   independent allocation-to-confirmed-stop deadline, watchdog kept alive until
+#   `Active assignments: 0` is confirmed, and current-attempt baseline+ledger DONE check.
+# PREPARED ONLY — DO NOT RUN UNTIL GATE GO!
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -19,7 +21,11 @@ if [[ "${LAUNCHER_MODE}" != "stage_c" && "${LAUNCHER_MODE}" != "autoresearch" ]]
 fi
 RUN_NAME="${CAPRI_RUN_NAME:-capri-sft-v1}"
 SESSION_BASE="${CAPRI_COLAB_SESSION:-capri-stage-C-v1}"
-GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
+if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-L4}"
+else
+  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
+fi
 SA_KEY="${CAPRI_SA_KEY:-${HOME}/.config/oe-colab/sa-key.json}"
 JOB_DIR="${CAPRI_JOB_DIR:-${HOME}/capri_jobs}"
 GCS_ROOT="${CAPRI_GCS_ROOT:-gs://your-gcs-bucket/capri-gemma4-e4b}"
@@ -31,29 +37,48 @@ AR_DRIVER_LOCAL="${CAPRI_AR_DRIVER:-${JOB_DIR}/colab_queue_driver.py}"
 if [[ ! -f "${AR_DRIVER_LOCAL}" && -f "${REPO_ROOT}/ar/colab_queue_driver.py" ]]; then
   AR_DRIVER_LOCAL="${REPO_ROOT}/ar/colab_queue_driver.py"
 fi
-AR_TRAIN_BUDGET_SEC="${CAPRI_AR_TRAIN_BUDGET_SEC:-900}"
-AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-1200}"
+CODE_BUNDLE_MANIFEST="${CAPRI_CODE_BUNDLE_MANIFEST:-}"
+if [[ -z "${CODE_BUNDLE_MANIFEST}" && -f "${JOB_DIR}/code_bundle_manifest.json" ]]; then
+  CODE_BUNDLE_MANIFEST="${JOB_DIR}/code_bundle_manifest.json"
+fi
+
+AR_FIXED_STEPS="${CAPRI_AR_FIXED_STEPS:-16}"
+AR_TRIAL_DEADLINE_SEC="${CAPRI_AR_TRIAL_DEADLINE_SEC:-2700}"
+AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-600}"
 AR_POLL_INTERVAL_SEC="${CAPRI_AR_POLL_INTERVAL_SEC:-30}"
-AR_TRIAL_RESERVE_CU="${CAPRI_AR_TRIAL_RESERVE_CU:-1.3}"
+AR_EST_TRIAL_CU="${CAPRI_AR_EST_TRIAL_CU:-2.2}"
+AR_STOP_RESERVE_CU="${CAPRI_AR_STOP_RESERVE_CU:-0.5}"
+AR_BASELINE_RECIPE_ID="${CAPRI_AR_BASELINE_RECIPE_ID:-r0_00_baseline_v1_e2}"
+AR_PRIVATE_GCS_PREFIX="${CAPRI_AR_PRIVATE_GCS_PREFIX:-}"
+
 RESUME_FROM_GCS="${CAPRI_RESUME_FROM_GCS:-}"
 RESUME_LOCAL_DIR="${CAPRI_RESUME_LOCAL_DIR:-}"
 NO_REDUCE_MAX_STEPS="${CAPRI_NO_REDUCE_MAX_STEPS:-0}"
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-autoresearch_${RUN_NAME}}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-20.0}"
+  GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-17.0}"
+  HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-18.5}"
+  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-22800}"
+  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-45.0}"
 elif [[ -n "${RESUME_FROM_GCS}" ]]; then
   NO_REDUCE_MAX_STEPS="1"
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C_${RUN_NAME}}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
+  GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-0}"
+  HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-0}"
+  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-0}"
+  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
 else
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C}"
-fi
-OUT_LOG="${JOB_DIR}/${LOG_PREFIX}.out"
-BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
-HARD_STOP_MARGIN_CU="${CAPRI_HARD_STOP_MARGIN_CU:-0.3}"
-if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
-  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-26.0}"
-else
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
+  GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-0}"
+  HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-0}"
+  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-0}"
   EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
 fi
+OUT_LOG="${JOB_DIR}/${LOG_PREFIX}.out"
+HARD_STOP_MARGIN_CU="${CAPRI_HARD_STOP_MARGIN_CU:-0.3}"
 RATE_MIN_ELAPSED_SEC="${CAPRI_RATE_MIN_ELAPSED_SEC:-60}"
 PROBE_STEPS="${CAPRI_PROBE_STEPS:-5}"
 WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-25200}"
@@ -62,6 +87,11 @@ WATCHDOG_MAX_POLL_FAILURES="${CAPRI_WATCHDOG_MAX_POLL_FAILURES:-3}"
 STOP_CONFIRM_RETRIES="${CAPRI_STOP_CONFIRM_RETRIES:-5}"
 STOP_CONFIRM_WAIT_SEC="${CAPRI_STOP_CONFIRM_WAIT_SEC:-5}"
 STOP_FLAG_REMOTE="${CAPRI_STOP_FLAG_REMOTE:-/content/STAGE_C_STOP_FOR_EXPORT}"
+COLAB_RPC_TIMEOUT_SEC="${CAPRI_COLAB_RPC_TIMEOUT_SEC:-30}"
+COLAB_NEW_TIMEOUT_SEC="${CAPRI_COLAB_NEW_TIMEOUT_SEC:-60}"
+GCLOUD_RPC_TIMEOUT_SEC="${CAPRI_GCLOUD_RPC_TIMEOUT_SEC:-30}"
+MAX_ALLOC_WAIT_SEC="${CAPRI_MAX_ALLOC_WAIT_SEC:-3600}"
+ALLOC_RETRY_SLEEP_SEC="${CAPRI_ALLOC_RETRY_SLEEP_SEC:-15}"
 
 mkdir -p "${JOB_DIR}"
 
@@ -74,10 +104,74 @@ if [[ ! -f "${JOB_DIR}/capri_repo_C.tar.gz" ]]; then
   exit 1
 fi
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  # Strict P0.2 L4-only & <= 20 CU (graceful <= 17.0, hard <= 18.5) enforcement BEFORE any RPC!
+  TRIMMED_GPU_ORDER="$(echo "${GPU_ORDER_STR}" | xargs)"
+  if [[ "${TRIMMED_GPU_ORDER}" != "L4" ]]; then
+    echo "ERROR: autoresearch mode strictly requires CAPRI_GPU_ORDER='L4' (no fallback), got '${GPU_ORDER_STR}'." >&2
+    exit 1
+  fi
+  GPU_ORDER_STR="L4"
+  python3 - "${BUDGET_LIMIT_CU}" "${GRACEFUL_STOP_CU}" "${HARD_STOP_CU}" "${ALLOC_TO_STOP_DEADLINE_SEC}" <<'PY'
+import math, sys
+lim, graceful, hard, deadline = (float(x) for x in sys.argv[1:5])
+if not all(math.isfinite(v) for v in (lim, graceful, hard, deadline)):
+    print("ERROR: Non-finite budget/deadline parameter in autoresearch mode", file=sys.stderr)
+    sys.exit(1)
+if lim <= 0.0 or lim > 20.0:
+    print(f"ERROR: autoresearch CAPRI_BUDGET_LIMIT_CU must be in (0, 20.0], got {lim}", file=sys.stderr)
+    sys.exit(1)
+if graceful <= 0.0 or graceful > 17.0:
+    print(f"ERROR: autoresearch CAPRI_GRACEFUL_STOP_CU must be in (0, 17.0], got {graceful}", file=sys.stderr)
+    sys.exit(1)
+if hard <= graceful or hard > 18.5 or hard >= lim:
+    print(f"ERROR: autoresearch CAPRI_HARD_STOP_CU must satisfy graceful < hard <= 18.5 < budget ({graceful}, {hard}, {lim})", file=sys.stderr)
+    sys.exit(1)
+if deadline <= 0.0:
+    print(f"ERROR: autoresearch CAPRI_ALLOC_TO_STOP_DEADLINE_SEC must be > 0, got {deadline}", file=sys.stderr)
+    sys.exit(1)
+PY
   if [[ ! -f "${AR_DRIVER_LOCAL}" ]]; then
     echo "ERROR: Missing autoresearch queue driver at ${AR_DRIVER_LOCAL}" >&2
     exit 1
   fi
+  # Strict P0.7 pre-allocation provenance verification of repo tarball + driver against bundle manifest!
+  if [[ -z "${CODE_BUNDLE_MANIFEST}" || ! -f "${CODE_BUNDLE_MANIFEST}" ]]; then
+    echo "ERROR: Missing code_bundle_manifest.json for autoresearch provenance check (set CAPRI_CODE_BUNDLE_MANIFEST or run python -m ar.build_code_manifest --package-bundle-dir ${JOB_DIR})." >&2
+    exit 1
+  fi
+  echo "=== PRE-FLIGHT CODE BUNDLE PROVENANCE CHECK (${CODE_BUNDLE_MANIFEST}) ==="
+  python3 - "${CODE_BUNDLE_MANIFEST}" "${JOB_DIR}/capri_repo_C.tar.gz" "${AR_DRIVER_LOCAL}" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+
+manifest_p, tar_p, drv_p = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+m = json.loads(manifest_p.read_text(encoding="utf-8"))
+commit = str(m.get("git_commit") or "")
+if not re.fullmatch(r"[0-9a-fA-F]{40}", commit) or commit.lower() == "unknown":
+    print(f"ERROR: code_bundle_manifest has invalid git_commit: {commit!r}", file=sys.stderr)
+    sys.exit(1)
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+for label, key, p in (
+    ("capri_repo_C.tar.gz", "repo_tar_sha256", tar_p),
+    ("colab_queue_driver.py", "driver_sha256", drv_p),
+):
+    exp = str(m.get(key) or "")
+    if len(exp) != 64:
+        print(f"ERROR: Missing valid 64-hex {key} in {manifest_p}", file=sys.stderr)
+        sys.exit(1)
+    got = sha256_file(p)
+    if got != exp:
+        print(f"ERROR: Code provenance SHA-256 mismatch for {label}: manifest={exp}, local={got}", file=sys.stderr)
+        sys.exit(1)
+    print(f"[CODE_PROVENANCE_OK] {label} sha256={got} git_commit={commit[:12]}")
+PY
 else
   if [[ ! -f "${JOB_DIR}/stage_c_driver.py" ]]; then
     echo "ERROR: Missing ${JOB_DIR}/stage_c_driver.py" >&2
@@ -110,16 +204,17 @@ EXPORT_GCS_URI="${GCS_ROOT}/exports/${RUN_NAME}"
 
 # 0. Pre-flight Stage B SHA-256 verification BEFORE touching Colab (0 CU spent on mismatch!)
 echo "=== PRE-FLIGHT STAGE B SHA-256 VERIFICATION (${STAGE_B_MANIFEST}) ==="
-python3 - "${STAGE_B_MANIFEST}" "${TRAIN_GCS_URI}" "${VAL_GCS_URI}" <<'PY'
+python3 - "${STAGE_B_MANIFEST}" "${TRAIN_GCS_URI}" "${VAL_GCS_URI}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
 import hashlib, json, subprocess, sys
 from pathlib import Path
 
 manifest_p = Path(sys.argv[1])
 train_uri, val_uri = sys.argv[2], sys.argv[3]
+rpc_timeout = max(5.0, float(sys.argv[4]))
 manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
 thresholds = manifest.get("thresholds")
 if not isinstance(thresholds, dict) or thresholds.get("passed") is not True:
-    print("ERROR: Stage B manifest does not have thresholds.passed=True; refusing Stage C.", file=sys.stderr)
+    print("ERROR: Stage B manifest does not have thresholds.passed=True; refusing launch.", file=sys.stderr)
     sys.exit(1)
 files = manifest.get("files") or {}
 for fname, uri in (("train.jsonl", train_uri), ("val.jsonl", val_uri)):
@@ -128,19 +223,19 @@ for fname, uri in (("train.jsonl", train_uri), ("val.jsonl", val_uri)):
     if len(exp_sha) != 64:
         print(f"ERROR: Missing valid 64-hex sha256 for {fname} in {manifest_p}", file=sys.stderr)
         sys.exit(1)
-    proc = subprocess.Popen(["gcloud", "storage", "cat", uri], stdout=subprocess.PIPE)
-    assert proc.stdout is not None
-    h = hashlib.sha256()
-    while True:
-        chunk = proc.stdout.read(1024 * 1024)
-        if not chunk:
-            break
-        h.update(chunk)
-    rc = proc.wait()
-    if rc != 0:
-        print(f"ERROR: Failed to read {uri} from GCS (rc={rc})", file=sys.stderr)
+    try:
+        res = subprocess.run(
+            ["gcloud", "storage", "cat", uri],
+            capture_output=True,
+            timeout=max(rpc_timeout, 120.0),
+        )
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: Timed out reading {uri} from GCS", file=sys.stderr)
         sys.exit(1)
-    got_sha = h.hexdigest()
+    if res.returncode != 0:
+        print(f"ERROR: Failed to read {uri} from GCS (rc={res.returncode})", file=sys.stderr)
+        sys.exit(1)
+    got_sha = hashlib.sha256(res.stdout).hexdigest()
     if got_sha != exp_sha:
         print(
             f"ERROR: SHA-256 mismatch for {fname} ({uri}): manifest={exp_sha}, gcs={got_sha}",
@@ -150,10 +245,16 @@ for fname, uri in (("train.jsonl", train_uri), ("val.jsonl", val_uri)):
     print(f"[PREFLIGHT_OK] {fname} sha256={got_sha}")
 PY
 
+run_colab_rpc() {
+  local timeout_sec="$1"
+  shift
+  timeout -k 5 "${timeout_sec}" "${COLAB}" "$@"
+}
+
 get_balance() {
   local out rc
   set +e
-  out="$("${COLAB}" usage 2>&1)"
+  out="$(run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" usage 2>&1)"
   rc=$?
   set -e
   if [[ "${rc}" -ne 0 ]]; then
@@ -178,7 +279,7 @@ PY
 get_active_assignments() {
   local out rc
   set +e
-  out="$("${COLAB}" usage 2>&1)"
+  out="$(run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" usage 2>&1)"
   rc=$?
   set -e
   if [[ "${rc}" -ne 0 ]]; then
@@ -213,7 +314,6 @@ default_cu_rate_for_gpu() {
 }
 
 min_required_cu_for_gpu() {
-  # Minimum CU needed for viable training + export reserve on this GPU tier.
   local gpu="$1"
   case "${gpu^^}" in
     H100*) echo "5.5" ;;
@@ -226,9 +326,9 @@ confirm_session_stopped() {
   local sess="$1"
   local attempt active_n sess_out
   for attempt in $(seq 1 "${STOP_CONFIRM_RETRIES}"); do
-    "${COLAB}" stop --session "${sess}" || true
+    run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" stop --session "${sess}" || true
     if active_n="$(get_active_assignments)" && [[ "${active_n}" == "0" ]]; then
-      sess_out="$("${COLAB}" sessions 2>&1 || true)"
+      sess_out="$(run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" sessions 2>&1 || true)"
       if ! echo "${sess_out}" | grep -Fq "${sess}"; then
         echo "[STOP_CONFIRMED] Session ${sess} stopped (Active assignments: 0, attempt ${attempt}/${STOP_CONFIRM_RETRIES})." >&2
         return 0
@@ -243,14 +343,40 @@ confirm_session_stopped() {
   return 1
 }
 
+reconcile_uncertain_colab_new() {
+  local sess="$1"
+  local new_rc="$2"
+  local active_n sess_out
+  active_n="$(get_active_assignments 2>/dev/null || echo "unavailable")"
+  sess_out="$(run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" sessions 2>&1 || true)"
+  if [[ "${active_n}" != "0" ]] || echo "${sess_out}" | grep -Fq "${sess}"; then
+    echo "[ALLOC_RECONCILE] Uncertain colab new (rc=${new_rc}) found server assignment (active=${active_n}); stopping ${sess} with confirmation..." >&2
+    if ! confirm_session_stopped "${sess}"; then
+      echo "ERROR: Failed to stop leaked session ${sess} after uncertain colab new!" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
 verify_gcs_export_sha256() {
   local export_prefix="$1"
-  python3 - "${export_prefix}" <<'PY'
+  python3 - "${export_prefix}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
 import hashlib, subprocess, sys
 
 export_prefix = sys.argv[1].rstrip("/")
+rpc_timeout = max(5.0, float(sys.argv[2]))
 sums_uri = f"{export_prefix}/SHA256SUMS"
-res = subprocess.run(["gcloud", "storage", "cat", sums_uri], capture_output=True, text=True)
+try:
+    res = subprocess.run(
+        ["gcloud", "storage", "cat", sums_uri],
+        capture_output=True,
+        text=True,
+        timeout=rpc_timeout,
+    )
+except subprocess.TimeoutExpired:
+    print(f"ERROR: Timed out reading {sums_uri}", file=sys.stderr)
+    sys.exit(1)
 if res.returncode != 0 or not res.stdout.strip():
     print(f"ERROR: Missing or unreadable {sums_uri} in GCS (rc={res.returncode})", file=sys.stderr)
     sys.exit(1)
@@ -299,19 +425,87 @@ print(f"[GCS_EXPORT_OK] Verified {len(entries)} files including GGUF {gguf_entri
 PY
 }
 
+verify_gcs_autoresearch_done() {
+  local tier_status_uri="$1"
+  local ledger_uri="$2"
+  python3 - "${tier_status_uri}" "${ledger_uri}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
+import json, subprocess, sys
+
+tier_status_uri, ledger_uri = sys.argv[1], sys.argv[2]
+rpc_timeout = max(5.0, float(sys.argv[3]))
+
+try:
+    st_res = subprocess.run(
+        ["gcloud", "storage", "cat", tier_status_uri],
+        capture_output=True,
+        text=True,
+        timeout=rpc_timeout,
+    )
+except subprocess.TimeoutExpired:
+    print(f"ERROR: Timed out reading current-attempt status {tier_status_uri}", file=sys.stderr)
+    sys.exit(1)
+if st_res.returncode != 0 or not st_res.stdout.strip():
+    print(f"ERROR: Missing current-attempt status JSON at {tier_status_uri}", file=sys.stderr)
+    sys.exit(1)
+
+st = json.loads(st_res.stdout)
+if st.get("status") != "DONE" or int(st.get("exit_code", 1)) != 0:
+    print(f"ERROR: Current-attempt status is not DONE/0: {st}", file=sys.stderr)
+    sys.exit(1)
+if st.get("baseline_verified") is not True:
+    print(f"ERROR: Autoresearch DONE rejected: baseline_verified is not True ({st.get('baseline_verified')!r})", file=sys.stderr)
+    sys.exit(1)
+if st.get("artifacts_verified") is not True:
+    print(f"ERROR: Autoresearch DONE rejected: artifacts_verified is not True ({st.get('artifacts_verified')!r})", file=sys.stderr)
+    sys.exit(1)
+if int(st.get("round_valid_trials") or 0) < 1:
+    print(f"ERROR: Autoresearch DONE rejected: round_valid_trials < 1 ({st.get('round_valid_trials')!r})", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    led_res = subprocess.run(
+        ["gcloud", "storage", "cat", ledger_uri],
+        capture_output=True,
+        text=True,
+        timeout=rpc_timeout,
+    )
+except subprocess.TimeoutExpired:
+    print(f"ERROR: Timed out reading ledger {ledger_uri}", file=sys.stderr)
+    sys.exit(1)
+if led_res.returncode != 0 or not led_res.stdout.strip():
+    print(f"ERROR: Missing or empty ledger at {ledger_uri}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"[AR_DONE_VERIFIED] baseline={st.get('baseline_recipe_id')} "
+    f"valid_trials={st.get('round_valid_trials')} winner={st.get('round_winner_recipe_id')}"
+)
+PY
+}
+
 read_tier_status() {
   local status_gcs_uri="$1"
   local tier_log="$2"
-  python3 - "${status_gcs_uri}" "${tier_log}" <<'PY'
+  python3 - "${status_gcs_uri}" "${tier_log}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 
 status_uri = sys.argv[1]
 tier_log = Path(sys.argv[2])
+rpc_timeout = max(5.0, float(sys.argv[3]))
 
-# 1. Prefer authoritative GCS status JSON written by stage_c_driver.py
-res = subprocess.run(["gcloud", "storage", "cat", status_uri], capture_output=True, text=True)
-if res.returncode == 0 and res.stdout.strip():
+# 1. Prefer authoritative GCS status JSON written by driver
+try:
+    res = subprocess.run(
+        ["gcloud", "storage", "cat", status_uri],
+        capture_output=True,
+        text=True,
+        timeout=rpc_timeout,
+    )
+except subprocess.TimeoutExpired:
+    res = None
+
+if res is not None and res.returncode == 0 and res.stdout.strip():
     try:
         obj = json.loads(res.stdout)
         st = str(obj.get("status") or "FAILED")
@@ -341,16 +535,16 @@ if tier_log.is_file():
         print(f"{last_st} {last_rc}")
         sys.exit(0)
 
-# Fail-closed if neither GCS status JSON nor log marker exists (NEVER assume success from colab exec rc=0!)
+# Fail-closed if neither GCS status JSON nor log marker exists
 print("MISSING_STATUS 1")
 PY
 }
 
 echo "=== PRE-CHECK COLAB SESSIONS & USAGE ==="
-"${COLAB}" sessions || true
-"${COLAB}" usage || true
+run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" sessions || true
+run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" usage || true
 
-ACTIVE_CHECK="$("${COLAB}" sessions 2>&1 || true)"
+ACTIVE_CHECK="$(run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" sessions 2>&1 || true)"
 if ! echo "${ACTIVE_CHECK}" | grep -q "No active sessions"; then
   echo "ERROR: Active Colab session already exists. Aborting (only 1 session allowed)." >&2
   exit 1
@@ -360,7 +554,7 @@ if ! TOTAL_START_BALANCE="$(get_balance)"; then
   echo "ERROR: Cannot read valid initial Colab CU balance (empty/invalid/command error); failing closed without allocating GPU." >&2
   exit 1
 fi
-echo "=== TOTAL_START_BALANCE=${TOTAL_START_BALANCE} CU (Stage C cap=${BUDGET_LIMIT_CU} CU, GPU order='${GPU_ORDER_STR}') ==="
+echo "=== TOTAL_START_BALANCE=${TOTAL_START_BALANCE} CU (cap=${BUDGET_LIMIT_CU} CU, graceful=${GRACEFUL_STOP_CU} CU, hard=${HARD_STOP_CU} CU, GPU order='${GPU_ORDER_STR}') ==="
 
 CURRENT_SESSION=""
 LAST_GPU_TYPE="unknown"
@@ -376,9 +570,9 @@ publish_failed_status() {
   if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
     status_dest="${GCS_ROOT}/autoresearch/driver_status.json"
   fi
-  python3 - "${reason}" "${gpu}" "${status_dest}" <<'PY' || true
-import json, subprocess, sys, tempfile, time
-reason, gpu, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+  python3 - "${reason}" "${gpu}" "${status_dest}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY' || true
+import json, os, subprocess, sys, tempfile, time
+reason, gpu, dest, rpc_timeout = sys.argv[1], sys.argv[2], sys.argv[3], max(5.0, float(sys.argv[4]))
 p = {
     "status": "FAILED",
     "exit_code": 1,
@@ -389,7 +583,13 @@ p = {
 with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
     json.dump(p, tf, indent=2)
     fn = tf.name
-subprocess.run(["gcloud", "storage", "cp", fn, dest], check=False)
+try:
+    subprocess.run(["gcloud", "storage", "cp", fn, dest], check=False, timeout=rpc_timeout)
+finally:
+    try:
+        os.unlink(fn)
+    except OSError:
+        pass
 PY
 }
 
@@ -407,33 +607,34 @@ kill_running_exec() {
 
 stop_current_session() {
   local gpu="${1:-${LAST_GPU_TYPE:-unknown}}"
+  local stop_rc=0
+  # P0.2: Watchdog MUST stay alive UNTIL confirm_session_stopped finishes!
+  if [[ -n "${CURRENT_SESSION}" ]]; then
+    local sess_to_stop="${CURRENT_SESSION}"
+    if confirm_session_stopped "${sess_to_stop}"; then
+      CURRENT_SESSION=""
+    else
+      STOP_CONFIRM_FAILED=1
+      echo "ERROR: Stop confirmation FAILED for ${sess_to_stop}; marking run FAILED!" >&2
+      publish_failed_status "stop_confirmation_failed" "${gpu}"
+      CURRENT_SESSION=""
+      stop_rc=1
+    fi
+  fi
   if [[ -n "${WATCHDOG_PID}" ]]; then
     pkill -P "${WATCHDOG_PID}" 2>/dev/null || true
     kill "${WATCHDOG_PID}" 2>/dev/null || true
     wait "${WATCHDOG_PID}" 2>/dev/null || true
     WATCHDOG_PID=""
   fi
-  if [[ -n "${CURRENT_SESSION}" ]]; then
-    local sess_to_stop="${CURRENT_SESSION}"
-    if confirm_session_stopped "${sess_to_stop}"; then
-      CURRENT_SESSION=""
-      return 0
-    else
-      STOP_CONFIRM_FAILED=1
-      echo "ERROR: Stop confirmation FAILED for ${sess_to_stop}; marking run FAILED!" >&2
-      publish_failed_status "stop_confirmation_failed" "${gpu}"
-      CURRENT_SESSION=""
-      return 1
-    fi
-  fi
-  return 0
+  return "${stop_rc}"
 }
 
 run_tracked_colab_upload() {
   local sess="$1"
   local local_path="$2"
   local remote_path="$3"
-  "${COLAB}" upload --session "${sess}" "${local_path}" "${remote_path}" &
+  timeout -k 5 "${COLAB_RPC_TIMEOUT_SEC}" "${COLAB}" upload --session "${sess}" "${local_path}" "${remote_path}" &
   EXEC_PID=$!
   echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
   local rc=0
@@ -456,8 +657,8 @@ cleanup() {
     rc=1
   fi
   echo "=== POST-CHECK COLAB SESSIONS & USAGE ==="
-  "${COLAB}" sessions || true
-  "${COLAB}" usage || true
+  run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" sessions || true
+  run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" usage || true
   local end_bal=""
   if end_bal="$(get_balance)"; then
     python3 -c "print(f'=== TOTAL_STAGE_C_CU_SPENT={float(\"${TOTAL_START_BALANCE}\") - float(\"${end_bal}\"):.2f} CU (start=${TOTAL_START_BALANCE}, end=${end_bal}) ===')" || true
@@ -500,56 +701,74 @@ for idx in "${!GPU_TIERS[@]}"; do
     FINAL_RC=1
     break
   fi
-  BUDGET_CHECK="$(python3 - "${TOTAL_START_BALANCE}" "${CUR_BAL}" "${BUDGET_LIMIT_CU}" "${MIN_REQUIRED_CU}" <<'PY'
+  BUDGET_CHECK="$(python3 - "${TOTAL_START_BALANCE}" "${CUR_BAL}" "${BUDGET_LIMIT_CU}" "${MIN_REQUIRED_CU}" "${GRACEFUL_STOP_CU}" <<'PY'
 import math, sys
-start, cur, lim, min_req = (float(x) for x in sys.argv[1:5])
-if not all(math.isfinite(x) for x in (start, cur, lim, min_req)):
+start, cur, lim, min_req, graceful = (float(x) for x in sys.argv[1:6])
+if not all(math.isfinite(x) for x in (start, cur, lim, min_req, graceful)):
     sys.exit(1)
 spent = start - cur
 rem = lim - spent
+rem_graceful = max(0.0, graceful - spent) if graceful > 0.0 else 0.0
 ok = "OK" if (rem >= min_req and rem > 0.0) else "INSUFFICIENT"
-print(f"{spent:.2f} {rem:.2f} {ok}")
+print(f"{spent:.2f} {rem:.2f} {ok} {rem_graceful:.2f}")
 PY
 )"
   SPENT_SO_FAR="$(echo "${BUDGET_CHECK}" | awk '{print $1}')"
   REMAINING_BUDGET="$(echo "${BUDGET_CHECK}" | awk '{print $2}')"
   BUDGET_VERDICT="$(echo "${BUDGET_CHECK}" | awk '{print $3}')"
+  REMAINING_GRACEFUL="$(echo "${BUDGET_CHECK}" | awk '{print $4}')"
   if [[ "${BUDGET_VERDICT}" != "OK" ]]; then
-    echo "ERROR: Insufficient Stage C CU budget for ${GPU_TYPE}: spent=${SPENT_SO_FAR}/${BUDGET_LIMIT_CU} CU, remaining=${REMAINING_BUDGET} CU < min_required=${MIN_REQUIRED_CU} CU (incl. export reserve ${EXPORT_RESERVE} CU) — NOT allocating GPU!" >&2
+    echo "ERROR: Insufficient CU budget for ${GPU_TYPE}: spent=${SPENT_SO_FAR}/${BUDGET_LIMIT_CU} CU, remaining=${REMAINING_BUDGET} CU < min_required=${MIN_REQUIRED_CU} CU (incl. reserve ${EXPORT_RESERVE} CU) — NOT allocating GPU!" >&2
     FINAL_RC=1
     continue
   fi
-  echo "=== [TIER $((idx+1))/${NUM_TIERS}] TRYING GPU=${GPU_TYPE} (spent=${SPENT_SO_FAR} CU, remaining_budget=${REMAINING_BUDGET} CU, min_required=${MIN_REQUIRED_CU} CU, export_reserve=${EXPORT_RESERVE} CU, is_last=${IS_LAST}) ==="
+  echo "=== [TIER $((idx+1))/${NUM_TIERS}] TRYING GPU=${GPU_TYPE} (spent=${SPENT_SO_FAR} CU, remaining_budget=${REMAINING_BUDGET} CU, min_required=${MIN_REQUIRED_CU} CU, reserve=${EXPORT_RESERVE} CU, is_last=${IS_LAST}) ==="
 
+  SESSION_ALLOC_REQ_TS="$(date +%s)"
   ALLOC_OK=0
   if [[ "${IS_LAST}" -eq 0 ]]; then
     for attempt in 1 2 3; do
       echo "[ALLOC:${GPU_TYPE}] Attempt ${attempt}/3..."
-      if COLAB_CLI_ASSIGN_RETRIES=0 "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}"; then
+      set +e
+      COLAB_CLI_ASSIGN_RETRIES=0 timeout -k 5 "${COLAB_NEW_TIMEOUT_SEC}" "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}"
+      new_rc=$?
+      set -e
+      if [[ "${new_rc}" -eq 0 ]]; then
         CURRENT_SESSION="${SESSION}"
         ALLOC_OK=1
         break
       fi
-      sleep 15
+      if ! reconcile_uncertain_colab_new "${SESSION}" "${new_rc}"; then
+        FINAL_RC=1
+        exit 1
+      fi
+      sleep "${ALLOC_RETRY_SLEEP_SEC}"
     done
   else
     START_TS=$(date +%s)
-    MAX_WAIT_SEC=3600
     attempt=0
     while true; do
       attempt=$((attempt + 1))
       elapsed=$(( $(date +%s) - START_TS ))
-      if [[ "${elapsed}" -ge "${MAX_WAIT_SEC}" ]]; then
-        echo "ERROR: BLOCKED — Failed to allocate fallback ${GPU_TYPE} within 60 minutes (${attempt} attempts)." >&2
+      if [[ "${elapsed}" -ge "${MAX_ALLOC_WAIT_SEC}" ]]; then
+        echo "ERROR: BLOCKED — Failed to allocate ${GPU_TYPE} within ${MAX_ALLOC_WAIT_SEC}s (${attempt} attempts)." >&2
         exit 42
       fi
-      echo "[ALLOC:${GPU_TYPE}] Fallback attempt ${attempt} (elapsed=${elapsed}s)..."
-      if COLAB_CLI_ASSIGN_RETRIES=0 "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}"; then
+      echo "[ALLOC:${GPU_TYPE}] Attempt ${attempt} (elapsed=${elapsed}s)..."
+      set +e
+      COLAB_CLI_ASSIGN_RETRIES=0 timeout -k 5 "${COLAB_NEW_TIMEOUT_SEC}" "${COLAB}" new --session "${SESSION}" --gpu "${GPU_TYPE}"
+      new_rc=$?
+      set -e
+      if [[ "${new_rc}" -eq 0 ]]; then
         CURRENT_SESSION="${SESSION}"
         ALLOC_OK=1
         break
       fi
-      sleep 15
+      if ! reconcile_uncertain_colab_new "${SESSION}" "${new_rc}"; then
+        FINAL_RC=1
+        exit 1
+      fi
+      sleep "${ALLOC_RETRY_SLEEP_SEC}"
     done
   fi
 
@@ -558,10 +777,8 @@ PY
     continue
   fi
 
-  # Start background CU budget watchdog IMMEDIATELY after GPU allocation (BEFORE uploads!):
-  # - Poll errors are NEVER treated as OK; consecutive failures trigger fail-closed HARD_STOP.
-  # - Graceful-to-hard stop reserve scales dynamically with the measured CU burn rate.
-  # - Marks STOP_SENT_MARKER ONLY AFTER `colab upload` returns 0.
+  # Start background CU budget + independent alloc-to-stop deadline watchdog IMMEDIATELY
+  # after GPU allocation (BEFORE uploads!), and keep it alive until stop is confirmed!
   SESSION_START_BALANCE="${CUR_BAL}"
   SESSION_ALLOC_TS="$(date +%s)"
   STOP_SENT_MARKER="${JOB_DIR}/.stop_sent_${SESSION}"
@@ -570,6 +787,25 @@ PY
     poll_fail_count=0
     while true; do
       sleep "${WATCHDOG_POLL_SEC}"
+
+      # Independent allocation-to-confirmed-stop wall-clock deadline!
+      if [[ "${ALLOC_TO_STOP_DEADLINE_SEC}" -gt 0 ]]; then
+        alloc_elapsed=$(( $(date +%s) - SESSION_ALLOC_REQ_TS ))
+        if [[ "${alloc_elapsed}" -ge "${ALLOC_TO_STOP_DEADLINE_SEC}" ]]; then
+          echo "[CU_WATCHDOG:${GPU_TYPE}] Independent alloc-to-stop deadline reached (${alloc_elapsed}s >= ${ALLOC_TO_STOP_DEADLINE_SEC}s) — HARD_STOP!" >&2
+          printf "hard_stop_reason=alloc_to_stop_deadline_exceeded\nalloc_elapsed_sec=%s\n" "${alloc_elapsed}" > "${HARD_STOP_MARKER}"
+          kill_running_exec
+          if confirm_session_stopped "${SESSION}"; then
+            printf "stop_confirmed=true\n" >> "${HARD_STOP_MARKER}"
+            exit 0
+          else
+            printf "stop_confirmed=false\n" >> "${HARD_STOP_MARKER}"
+            kill_running_exec
+            exit 1
+          fi
+        fi
+      fi
+
       if ! bal="$(get_balance)"; then
         poll_fail_count=$((poll_fail_count + 1))
         echo "[CU_WATCHDOG:${GPU_TYPE}] $(date -u +%H:%M:%SZ) start=${TOTAL_START_BALANCE} cur=ERROR status=POLL_ERROR consecutive_failures=${poll_fail_count}/${WATCHDOG_MAX_POLL_FAILURES}" >&2
@@ -606,7 +842,9 @@ PY
         "${EXPORT_WRAPUP_MIN}" \
         "${DEFAULT_CU_RATE}" \
         "${elapsed_for_rate}" \
-        "${RATE_MIN_ELAPSED_SEC}" <<'PY'
+        "${RATE_MIN_ELAPSED_SEC}" \
+        "${GRACEFUL_STOP_CU}" \
+        "${HARD_STOP_CU}" <<'PY'
 import math, sys
 (
     total_start,
@@ -619,7 +857,9 @@ import math, sys
     default_rate,
     elapsed_sec,
     min_elapsed,
-) = (float(x) for x in sys.argv[1:11])
+    graceful_cap,
+    hard_cap,
+) = (float(x) for x in sys.argv[1:13])
 if not all(
     math.isfinite(v)
     for v in (
@@ -633,6 +873,8 @@ if not all(
         default_rate,
         elapsed_sec,
         min_elapsed,
+        graceful_cap,
+        hard_cap,
     )
 ) or cur_bal < 0.0:
     sys.exit(1)
@@ -648,9 +890,16 @@ else:
 required_gap = effective_rate * (wrapup_min / 60.0)
 effective_reserve = max(base_res, hard_margin + required_gap)
 
-if spent >= (limit - hard_margin):
+hard_threshold = min(limit - hard_margin, hard_cap) if hard_cap > 0.0 else (limit - hard_margin)
+graceful_threshold = (
+    min(limit - effective_reserve, graceful_cap)
+    if graceful_cap > 0.0
+    else (limit - effective_reserve)
+)
+
+if spent >= hard_threshold:
     flag = "HARD_STOP"
-elif spent >= (limit - effective_reserve):
+elif spent >= graceful_threshold:
     flag = "GRACEFUL_EXPORT_STOP"
 else:
     flag = "OK"
@@ -681,17 +930,17 @@ PY
       read -r spent_val rate_val res_val gap_val flag_val <<< "${status_line}"
       echo "[CU_WATCHDOG:${GPU_TYPE}] $(date -u +%H:%M:%SZ) start=${TOTAL_START_BALANCE} cur=${bal} spent=${spent_val}/${BUDGET_LIMIT_CU} CU rate=${rate_val}CU/hr reserve=${res_val}CU gap=${gap_val}CU status=${flag_val}"
       if [[ "${flag_val}" == "GRACEFUL_EXPORT_STOP" && ! -f "${STOP_SENT_MARKER}" ]]; then
-        echo "[CU_WATCHDOG:${GPU_TYPE}] Reached dynamic export reserve threshold (${spent_val}/${BUDGET_LIMIT_CU} CU, rate=${rate_val} CU/hr, reserve=${res_val} CU) — uploading graceful stop signal..." >&2
+        echo "[CU_WATCHDOG:${GPU_TYPE}] Reached graceful stop threshold (${spent_val}/${BUDGET_LIMIT_CU} CU, graceful_cap=${GRACEFUL_STOP_CU} CU, rate=${rate_val} CU/hr) — uploading stop signal with RPC timeout..." >&2
         printf "stop_at_spent_cu=%s\nrate_cu_per_hr=%s\neffective_reserve_cu=%s\n" "${spent_val}" "${rate_val}" "${res_val}" > "${STOP_SENT_MARKER}.tmp"
-        if "${COLAB}" upload --session "${SESSION}" "${STOP_SENT_MARKER}.tmp" "${STOP_FLAG_REMOTE}"; then
+        if run_colab_rpc "${COLAB_RPC_TIMEOUT_SEC}" upload --session "${SESSION}" "${STOP_SENT_MARKER}.tmp" "${STOP_FLAG_REMOTE}"; then
           mv "${STOP_SENT_MARKER}.tmp" "${STOP_SENT_MARKER}"
           echo "[CU_WATCHDOG:${GPU_TYPE}] Confirmed upload of ${STOP_FLAG_REMOTE}; marked ${STOP_SENT_MARKER}." >&2
         else
           rm -f "${STOP_SENT_MARKER}.tmp"
-          echo "[CU_WATCHDOG:${GPU_TYPE}] WARN: Failed to upload ${STOP_FLAG_REMOTE}; will retry on next poll!" >&2
+          echo "[CU_WATCHDOG:${GPU_TYPE}] WARN: Failed/timed-out uploading ${STOP_FLAG_REMOTE}; will retry on next poll!" >&2
         fi
       elif [[ "${flag_val}" == "HARD_STOP" ]]; then
-        echo "[CU_WATCHDOG:${GPU_TYPE}] HARD_STOP ceiling reached (${spent_val} CU) — terminating exec and stopping session ${SESSION} with confirmation!" >&2
+        echo "[CU_WATCHDOG:${GPU_TYPE}] HARD_STOP ceiling reached (${spent_val} CU, hard_cap=${HARD_STOP_CU} CU) — terminating exec and stopping session ${SESSION} with confirmation!" >&2
         printf "hard_stop_at_spent_cu=%s\n" "${spent_val}" > "${HARD_STOP_MARKER}"
         kill_running_exec
         if confirm_session_stopped "${SESSION}"; then
@@ -732,7 +981,7 @@ PY
   done
 
   if [[ -f "${HARD_STOP_MARKER}" ]]; then
-    echo "ERROR: Stage C terminated by CU HARD_STOP during upload on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
+    echo "ERROR: ${LAUNCHER_MODE} terminated by CU HARD_STOP during upload on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
     stop_current_session "${GPU_TYPE}" || true
     publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}"
     FINAL_RC=1
@@ -767,12 +1016,18 @@ cmd = [
     "--stage-b-manifest", "/content/stage_B_manifest.json",
     "--status-gcs-uri", ${TIER_STATUS_GCS_URI@Q},
     "--budget-limit-cu", "${REMAINING_BUDGET}",
-    "--trial-reserve-cu", "${AR_TRIAL_RESERVE_CU}",
-    "--train-budget-sec", "${AR_TRAIN_BUDGET_SEC}",
+    "--graceful-stop-cu", "${REMAINING_GRACEFUL}",
+    "--est-trial-cu", "${AR_EST_TRIAL_CU}",
+    "--stop-reserve-cu", "${AR_STOP_RESERVE_CU}",
+    "--fixed-steps", "${AR_FIXED_STEPS}",
+    "--trial-deadline-sec", "${AR_TRIAL_DEADLINE_SEC}",
     "--idle-timeout-sec", "${AR_IDLE_TIMEOUT_SEC}",
     "--poll-interval-sec", "${AR_POLL_INTERVAL_SEC}",
+    "--baseline-recipe-id", ${AR_BASELINE_RECIPE_ID@Q},
     "--stop-file", "${STOP_FLAG_REMOTE}",
 ]
+if ${AR_PRIVATE_GCS_PREFIX@Q}:
+    cmd.extend(["--private-gcs-prefix", ${AR_PRIVATE_GCS_PREFIX@Q}])
 rc = subprocess.call(cmd, env=env)
 print(f"AR_QUEUE_DRIVER_EXIT_CODE={rc}", flush=True)
 sys.exit(rc)
@@ -808,8 +1063,8 @@ sys.exit(rc)
 EOF
   fi
 
-  echo "=== EXECUTING STAGE C DRIVER ON ${GPU_TYPE} (timeout ${WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
-  "${COLAB}" exec --session "${SESSION}" --timeout "${WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
+  echo "=== EXECUTING ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} (wall_timeout=${WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
+  timeout -k 15 "${WALL_TIMEOUT_SEC}" "${COLAB}" exec --session "${SESSION}" --timeout "${WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
   EXEC_PID=$!
   echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
   set +e
@@ -822,18 +1077,18 @@ EOF
 
   # Fail-closed if CU HARD_STOP fired (NEVER continue exec or declare success!)
   if [[ -f "${HARD_STOP_MARKER}" ]]; then
-    echo "ERROR: Stage C terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
+    echo "ERROR: ${LAUNCHER_MODE} terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
     stop_current_session "${GPU_TYPE}" || true
     publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}"
     FINAL_RC=1
     break
   fi
 
-  # NEVER trust colab exec's return code alone (colab-cli 0.8.0 returns 0 even on SystemExit(43) or exceptions)!
+  # NEVER trust colab exec's return code alone!
   STATUS_PAIR="$(read_tier_status "${TIER_STATUS_GCS_URI}" "${TIER_LOG}")"
   DRIVER_STATUS="${STATUS_PAIR%% *}"
   DRIVER_RC="${STATUS_PAIR##* }"
-  echo "=== STAGE C DRIVER ON ${GPU_TYPE} FINISHED: colab_exec_rc=${EXEC_RC} driver_status=${DRIVER_STATUS} driver_rc=${DRIVER_RC} ==="
+  echo "=== ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} FINISHED: colab_exec_rc=${EXEC_RC} driver_status=${DRIVER_STATUS} driver_rc=${DRIVER_RC} ==="
 
   if [[ ( "${DRIVER_STATUS}" == "FALLBACK_CHEAPER_GPU" || "${DRIVER_RC}" == "43" ) && "${IS_LAST}" -eq 0 ]]; then
     echo "[AUTO_GPU] 5-step forecast on ${GPU_TYPE} exceeded ${REMAINING_BUDGET} CU — stopping ${GPU_TYPE} and falling back to next cheaper GPU tier!"
@@ -850,13 +1105,13 @@ EOF
       break
     fi
     if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
-      echo "=== VERIFYING GCS AUTORESEARCH STATUS AT ${GCS_ROOT}/autoresearch/driver_status.json ==="
-      if gcloud storage cat "${GCS_ROOT}/autoresearch/driver_status.json" >/dev/null 2>&1; then
+      echo "=== VERIFYING CURRENT-ATTEMPT AUTORESEARCH DONE + BASELINE + LEDGER ==="
+      if verify_gcs_autoresearch_done "${TIER_STATUS_GCS_URI}" "${GCS_ROOT}/autoresearch/ledger.jsonl"; then
         FINAL_RC=0
-        echo "=== AUTORESEARCH QUEUE SESSION COMPLETED CLEANLY (DONE + Active assignments: 0) ==="
+        echo "=== AUTORESEARCH QUEUE SESSION COMPLETED CLEANLY (DONE + verified baseline + Active assignments: 0) ==="
       else
         FINAL_RC=1
-        echo "ERROR: Autoresearch driver reported DONE, but driver_status.json missing in GCS!" >&2
+        echo "ERROR: Autoresearch driver reported DONE, but current-attempt baseline/ledger verification FAILED!" >&2
       fi
     else
       echo "=== VERIFYING GCS GGUF + SHA256SUMS AT ${EXPORT_GCS_URI} ==="
@@ -874,7 +1129,7 @@ EOF
     if [[ "${FINAL_RC}" == "0" ]]; then
       FINAL_RC=1
     fi
-    echo "ERROR: Stage C failed on ${GPU_TYPE} (driver_status=${DRIVER_STATUS}, driver_rc=${DRIVER_RC}, colab_exec_rc=${EXEC_RC})." >&2
+    echo "ERROR: ${LAUNCHER_MODE} failed on ${GPU_TYPE} (driver_status=${DRIVER_STATUS}, driver_rc=${DRIVER_RC}, colab_exec_rc=${EXEC_RC})." >&2
     stop_current_session "${GPU_TYPE}" || true
     break
   fi
