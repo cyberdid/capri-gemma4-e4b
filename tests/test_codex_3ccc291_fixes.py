@@ -943,6 +943,7 @@ if cmd == "sessions":
     sys.exit(0)
 if cmd == "usage":
     print("Current balance: 100.00 compute units")
+    print("Active assignments: 0")
     sys.exit(0)
 if cmd in ("new", "upload", "stop"):
     sys.exit(0)
@@ -1057,6 +1058,7 @@ if cmd == "usage":
     cnt_f.write_text(str(n + 1))
     bal = "100.00" if n < 3 else "76.50"
     print(f"Current balance: {{bal}} compute units")
+    print("Active assignments: 0")
     sys.exit(0)
 if cmd in ("new", "stop"):
     sys.exit(0)
