@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "6c01ca83cc1b618e69ed36019de771a54ff6d05f",
+  "git_commit": "ce823a558e09647f4f9e5693da6665e0d9f321e1",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -16,10 +16,10 @@
     "ar/splits_manifest_v2.json": "928684cfa0b3761b04dc1fb94671d921d5642a1ac0f0e3947f22888b586aab14",
     "ar/score.py": "d31d103c0ce5f7cfc313dda5e71d83a22266b543bae871bfa03a3012fabc6ddd",
     "ar/run_trial.py": "825642d2c8c0f272693c0983cb3c7478b17a3e0dc1103a891db625f5d6fc3b99",
-    "ar/colab_queue_driver.py": "bcbb8d23e28190c320cc8be87f649cbdea2c8df4c2b85f8b0609742488b502ed",
-    "ar/run_autoresearch.sh": "6bb070ec12902c6b52be30e591e7f9031b8e2460747ed62d779f0a757d66ef9d",
+    "ar/colab_queue_driver.py": "ef82930a80e1ba20a0deb683288624a278c2df51fcd5d067abbb5be4ae5368e0",
+    "ar/run_autoresearch.sh": "b0dc9e6140d1df713ba2b637affdf5bd54248366202d5da7a5b4246c94860cc7",
     "ar/build_code_manifest.py": "4d8512ee862c243ade675eec483a03cf31f8147dcaf0ff2aa7ff351d194bf984",
-    "scripts/run_stage_C.sh": "13ee29d19096b2767c060e3a54bc2300017405b1a8ffc7619b57314cec8867d6",
+    "scripts/run_stage_C.sh": "e5cf2f2ef4aea0cec68995c7c796672751ce29ee3a880aa954f9f5e06b201e42",
     "train/train_sft_qlora.py": "6d7c4b54aa77047573a486e3f3eb22fff93472f3eda4d775388e0c416368159b",
     "train/stage_c_driver.py": "6b773930647ca53ee340c42b4c72389ccbcaafd15061552e2f9e4360dc6e5ab8",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
@@ -34,5 +34,5 @@
     "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
     "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c"
   },
-  "generated_utc": "2026-12-04T04:54:44Z"
+  "generated_utc": "2026-12-04T05:02:59Z"
 }
