@@ -271,9 +271,9 @@ def test_ar5_fix3_budget_60_55_58_timers_and_h100_12cu_does_not_stop_before_9th_
     from tests.test_codex_gate_ar0_fixes import _setup_ar_launcher_env
 
     ar_sh = RUN_AR_SH.read_text(encoding="utf-8")
-    assert 'CAPRI_BUDGET_LIMIT_CU:-60.0' in ar_sh or 'CAPRI_BUDGET_LIMIT_CU:-60}' in ar_sh
-    assert 'CAPRI_GRACEFUL_STOP_CU:-55.0' in ar_sh or 'CAPRI_GRACEFUL_STOP_CU:-55}' in ar_sh
-    assert 'CAPRI_HARD_STOP_CU:-58.0' in ar_sh or 'CAPRI_HARD_STOP_CU:-58}' in ar_sh
+    assert 'CAPRI_BUDGET_LIMIT_CU:-110.0' in ar_sh or 'CAPRI_BUDGET_LIMIT_CU:-110}' in ar_sh
+    assert 'CAPRI_GRACEFUL_STOP_CU:-100.0' in ar_sh or 'CAPRI_GRACEFUL_STOP_CU:-100}' in ar_sh
+    assert 'CAPRI_HARD_STOP_CU:-105.0' in ar_sh or 'CAPRI_HARD_STOP_CU:-105}' in ar_sh
 
     m_wall = re.search(r"CAPRI_WALL_TIMEOUT_SEC:-(\d+)", ar_sh)
     m_alloc = re.search(r"CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-(\d+)", ar_sh)

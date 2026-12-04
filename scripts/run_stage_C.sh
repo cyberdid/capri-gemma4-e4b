@@ -64,21 +64,34 @@ RESUME_LOCAL_DIR="${CAPRI_RESUME_LOCAL_DIR:-}"
 NO_REDUCE_MAX_STEPS="${CAPRI_NO_REDUCE_MAX_STEPS:-0}"
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-autoresearch_${RUN_NAME}}"
-  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-60.0}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-110.0}"
   if [[ -n "${CAPRI_GRACEFUL_STOP_CU:-}" ]]; then
     GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU}"
   elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= 20.0 else 1)" "${BUDGET_LIMIT_CU}" 2>/dev/null; then
     GRACEFUL_STOP_CU="17.0"
   else
-    GRACEFUL_STOP_CU="55.0"
+    GRACEFUL_STOP_CU="100.0"
   fi
   if [[ -n "${CAPRI_HARD_STOP_CU:-}" ]]; then
     HARD_STOP_CU="${CAPRI_HARD_STOP_CU}"
   elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= 20.0 else 1)" "${BUDGET_LIMIT_CU}" 2>/dev/null; then
     HARD_STOP_CU="18.5"
   else
-    HARD_STOP_CU="58.0"
+    HARD_STOP_CU="105.0"
   fi
+  AR_TRIAL_DEADLINE_SEC="$(python3 - "${AR_TRIAL_DEADLINE_SEC}" <<'PY'
+import math, sys
+try:
+    v = float(sys.argv[1])
+except ValueError:
+    print(f"ERROR: Invalid CAPRI_AR_TRIAL_DEADLINE_SEC={sys.argv[1]!r}", file=sys.stderr)
+    sys.exit(1)
+if not math.isfinite(v) or v <= 0.0:
+    print(f"ERROR: CAPRI_AR_TRIAL_DEADLINE_SEC must be finite and > 0, got {v}", file=sys.stderr)
+    sys.exit(1)
+print(max(1, int(math.ceil(v))))
+PY
+)"
   AR_N_TRIALS="$(python3 -c 'import sys; print(max(1, len([x.strip() for x in sys.argv[1].split(",") if x.strip()])))' "${AR_EXPECTED_RECIPE_IDS}")"
   AR_MIN_WALL_SEC=$(( AR_N_TRIALS * AR_TRIAL_DEADLINE_SEC + 1800 ))
   WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-${AR_MIN_WALL_SEC}}"
@@ -162,8 +175,8 @@ lim, graceful, hard, deadline = (float(x) for x in sys.argv[1:5])
 if not all(math.isfinite(v) for v in (lim, graceful, hard, deadline)):
     print("ERROR: Non-finite budget/deadline parameter in autoresearch mode", file=sys.stderr)
     sys.exit(1)
-if lim <= 0.0 or lim > 100.0:
-    print(f"ERROR: autoresearch CAPRI_BUDGET_LIMIT_CU must be in (0, 100.0], got {lim}", file=sys.stderr)
+if lim <= 0.0 or lim > 500.0:
+    print(f"ERROR: autoresearch CAPRI_BUDGET_LIMIT_CU must be in (0, 500.0], got {lim}", file=sys.stderr)
     sys.exit(1)
 if graceful <= 0.0 or graceful >= lim:
     print(f"ERROR: autoresearch CAPRI_GRACEFUL_STOP_CU must be in (0, budget), got {graceful} vs {lim}", file=sys.stderr)
