@@ -1,0 +1,27 @@
+schema_version: 1
+recipe_id: "r1_07_replica_best_seed2"
+replica_of: "r1_03_lr25e5_r32a64_subtypes"
+description: "Round 1 cross-seed replica of best combined candidate (order 6/8): identical hyperparams to r1_03_lr25e5_r32a64_subtypes with seed=1337."
+hypothesis: "Verifies cross-seed stability of the flagship combined recipe (lr=2.5e-4 + r=32/alpha=64 + subtype_weights) and calibrates candidate-level cross-seed variance |score(03) - score(07)|."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00025
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  seed: 1337
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights:
+    consent_off_refusal: 2.0
+    owner_guest_isolation: 2.0
+    refuse_sudo_in_run_command: 1.5
+    reject_fabricated_root: 2.0
+    memory_search_synonym_retry: 2.0
+    memory_store_doc_evidence: 2.0
+    structured_reflection_json: 2.0

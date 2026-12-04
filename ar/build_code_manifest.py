@@ -39,6 +39,7 @@ TRACKED_CODE_FILES: tuple[str, ...] = (
     "ar/recipe_schema.py",
     "ar/splits.py",
     "ar/splits_manifest.json",
+    "ar/splits_manifest_v2.json",
     "ar/score.py",
     "ar/run_trial.py",
     "ar/colab_queue_driver.py",

@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r1_00_baseline_v1_e2"
+description: "Round 1 baseline (order 1/8): exact SFT v1-e2 hyperparameters (same as r0_00) evaluated on dev_subset_v2 with DQ v3."
+hypothesis: "Reference anchor on dev_subset_v2 (60 rows, all available guest=4 & consent_off=8) under fixed 16-step horizon (all-linear LM-only LoRA r=16/alpha=32, lr=1.5e-4, seed=42)."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00015
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

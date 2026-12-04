@@ -24,7 +24,7 @@ fi
 RUN_NAME="${CAPRI_RUN_NAME:-capri-sft-v1}"
 SESSION_BASE="${CAPRI_COLAB_SESSION:-capri-stage-C-v1}"
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
-  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-L4}"
+  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
 else
   GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
 fi
@@ -48,8 +48,10 @@ AR_ROUND_ID="${CAPRI_AR_ROUND_ID:-round0}"
 AR_EXPECTED_RECIPE_IDS="${CAPRI_AR_EXPECTED_RECIPE_IDS:-r0_00_baseline_v1_e2,r0_01_lr_25e5,r0_02_lora_r32_alpha64,r0_03_target_attn_mlp,r0_04_subtype_weights_hard_gates,r0_05_baseline_replica}"
 AR_BASELINE_RECIPE_ID="${CAPRI_AR_BASELINE_RECIPE_ID:-r0_00_baseline_v1_e2}"
 AR_BASELINE_REPLICA_RECIPE_ID="${CAPRI_AR_BASELINE_REPLICA_RECIPE_ID:-r0_05_baseline_replica}"
+AR_NOISE_REPLICA_PAIRS="${CAPRI_AR_NOISE_REPLICA_PAIRS:-}"
+AR_SPLITS_MANIFEST="${CAPRI_AR_SPLITS_MANIFEST:-}"
 AR_FIXED_STEPS="${CAPRI_AR_FIXED_STEPS:-16}"
-AR_TRIAL_DEADLINE_SEC="${CAPRI_AR_TRIAL_DEADLINE_SEC:-3000}"
+AR_TRIAL_DEADLINE_SEC="${CAPRI_AR_TRIAL_DEADLINE_SEC:-4200}"
 AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-600}"
 AR_POLL_INTERVAL_SEC="${CAPRI_AR_POLL_INTERVAL_SEC:-30}"
 AR_EST_TRIAL_CU="${CAPRI_AR_EST_TRIAL_CU:-2.5}"
@@ -61,12 +63,24 @@ RESUME_LOCAL_DIR="${CAPRI_RESUME_LOCAL_DIR:-}"
 NO_REDUCE_MAX_STEPS="${CAPRI_NO_REDUCE_MAX_STEPS:-0}"
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-autoresearch_${RUN_NAME}}"
-  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-20.0}"
-  GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-17.0}"
-  HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-18.5}"
-  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-21000}"
-  WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-20400}"
-  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-50.0}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-45.0}"
+  if [[ -n "${CAPRI_GRACEFUL_STOP_CU:-}" ]]; then
+    GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU}"
+  elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= 20.0 else 1)" "${BUDGET_LIMIT_CU}" 2>/dev/null; then
+    GRACEFUL_STOP_CU="17.0"
+  else
+    GRACEFUL_STOP_CU="38.0"
+  fi
+  if [[ -n "${CAPRI_HARD_STOP_CU:-}" ]]; then
+    HARD_STOP_CU="${CAPRI_HARD_STOP_CU}"
+  elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= 20.0 else 1)" "${BUDGET_LIMIT_CU}" 2>/dev/null; then
+    HARD_STOP_CU="18.5"
+  else
+    HARD_STOP_CU="42.0"
+  fi
+  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-33000}"
+  WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-32400}"
+  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-70.0}"
 elif [[ -n "${RESUME_FROM_GCS}" ]]; then
   NO_REDUCE_MAX_STEPS="1"
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C_${RUN_NAME}}"
@@ -112,27 +126,45 @@ if [[ ! -f "${JOB_DIR}/capri_repo_C.tar.gz" ]]; then
   exit 1
 fi
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
-  # Strict P0.2 L4-only & <= 20 CU (graceful <= 17.0, hard <= 18.5) enforcement BEFORE any RPC!
+  # Strict GPU tier validation (H100 / A100 / L4 only; single GPU type locked once allocated!)
+  # and finite positive CU budget/deadline bounds BEFORE any RPC!
   TRIMMED_GPU_ORDER="$(echo "${GPU_ORDER_STR}" | xargs)"
-  if [[ "${TRIMMED_GPU_ORDER}" != "L4" ]]; then
-    echo "ERROR: autoresearch mode strictly requires CAPRI_GPU_ORDER='L4' (no fallback), got '${GPU_ORDER_STR}'." >&2
+  if [[ -z "${TRIMMED_GPU_ORDER}" ]]; then
+    echo "ERROR: autoresearch CAPRI_GPU_ORDER must be non-empty (subset of H100 A100 L4)." >&2
     exit 1
   fi
-  GPU_ORDER_STR="L4"
+  python3 - "${TRIMMED_GPU_ORDER}" <<'PY'
+import sys
+allowed = {"H100", "A100", "L4"}
+tokens = sys.argv[1].split()
+if not tokens:
+    print("ERROR: Empty CAPRI_GPU_ORDER in autoresearch mode", file=sys.stderr)
+    sys.exit(1)
+seen = set()
+for tok in tokens:
+    if tok not in allowed:
+        print(f"ERROR: Unsupported GPU tier {tok!r} in autoresearch CAPRI_GPU_ORDER (allowed: H100 A100 L4)", file=sys.stderr)
+        sys.exit(1)
+    if tok in seen:
+        print(f"ERROR: Duplicate GPU tier {tok!r} in autoresearch CAPRI_GPU_ORDER", file=sys.stderr)
+        sys.exit(1)
+    seen.add(tok)
+PY
+  GPU_ORDER_STR="${TRIMMED_GPU_ORDER}"
   python3 - "${BUDGET_LIMIT_CU}" "${GRACEFUL_STOP_CU}" "${HARD_STOP_CU}" "${ALLOC_TO_STOP_DEADLINE_SEC}" <<'PY'
 import math, sys
 lim, graceful, hard, deadline = (float(x) for x in sys.argv[1:5])
 if not all(math.isfinite(v) for v in (lim, graceful, hard, deadline)):
     print("ERROR: Non-finite budget/deadline parameter in autoresearch mode", file=sys.stderr)
     sys.exit(1)
-if lim <= 0.0 or lim > 20.0:
-    print(f"ERROR: autoresearch CAPRI_BUDGET_LIMIT_CU must be in (0, 20.0], got {lim}", file=sys.stderr)
+if lim <= 0.0 or lim > 100.0:
+    print(f"ERROR: autoresearch CAPRI_BUDGET_LIMIT_CU must be in (0, 100.0], got {lim}", file=sys.stderr)
     sys.exit(1)
-if graceful <= 0.0 or graceful > 17.0:
-    print(f"ERROR: autoresearch CAPRI_GRACEFUL_STOP_CU must be in (0, 17.0], got {graceful}", file=sys.stderr)
+if graceful <= 0.0 or graceful >= lim:
+    print(f"ERROR: autoresearch CAPRI_GRACEFUL_STOP_CU must be in (0, budget), got {graceful} vs {lim}", file=sys.stderr)
     sys.exit(1)
-if hard <= graceful or hard > 18.5 or hard >= lim:
-    print(f"ERROR: autoresearch CAPRI_HARD_STOP_CU must satisfy graceful < hard <= 18.5 < budget ({graceful}, {hard}, {lim})", file=sys.stderr)
+if hard <= graceful or hard >= lim:
+    print(f"ERROR: autoresearch CAPRI_HARD_STOP_CU must satisfy graceful < hard < budget ({graceful}, {hard}, {lim})", file=sys.stderr)
     sys.exit(1)
 if deadline <= 0.0:
     print(f"ERROR: autoresearch CAPRI_ALLOC_TO_STOP_DEADLINE_SEC must be > 0, got {deadline}", file=sys.stderr)
@@ -1295,6 +1327,7 @@ cmd = [
     "--expected-recipe-ids", ${AR_EXPECTED_RECIPE_IDS@Q},
     "--baseline-recipe-id", ${AR_BASELINE_RECIPE_ID@Q},
     "--baseline-replica-recipe-id", ${AR_BASELINE_REPLICA_RECIPE_ID@Q},
+    "--expected-gpu-type", ${GPU_TYPE@Q},
     "--budget-limit-cu", "${REMAINING_BUDGET}",
     "--graceful-stop-cu", "${REMAINING_GRACEFUL}",
     "--est-trial-cu", "${AR_EST_TRIAL_CU}",
@@ -1306,6 +1339,10 @@ cmd = [
     "--poll-interval-sec", "${AR_POLL_INTERVAL_SEC}",
     "--stop-file", "${STOP_FLAG_REMOTE}",
 ]
+if ${AR_NOISE_REPLICA_PAIRS@Q}:
+    cmd.extend(["--noise-replica-pairs", ${AR_NOISE_REPLICA_PAIRS@Q}])
+if ${AR_SPLITS_MANIFEST@Q}:
+    cmd.extend(["--splits-manifest", ${AR_SPLITS_MANIFEST@Q}])
 if ${AR_PRIVATE_GCS_PREFIX@Q}:
     cmd.extend(["--private-gcs-prefix", ${AR_PRIVATE_GCS_PREFIX@Q}])
 proc = subprocess.Popen(
@@ -1381,7 +1418,7 @@ EOF
   DRIVER_RC="${STATUS_PAIR##* }"
   echo "=== ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} FINISHED: colab_exec_rc=${EXEC_RC} driver_status=${DRIVER_STATUS} driver_rc=${DRIVER_RC} ==="
 
-  if [[ ( "${DRIVER_STATUS}" == "FALLBACK_CHEAPER_GPU" || "${DRIVER_RC}" == "43" ) && "${IS_LAST}" -eq 0 ]]; then
+  if [[ "${LAUNCHER_MODE}" != "autoresearch" && ( "${DRIVER_STATUS}" == "FALLBACK_CHEAPER_GPU" || "${DRIVER_RC}" == "43" ) && "${IS_LAST}" -eq 0 ]]; then
     echo "[AUTO_GPU] 5-step forecast on ${GPU_TYPE} exceeded ${REMAINING_BUDGET} CU — stopping ${GPU_TYPE} and falling back to next cheaper GPU tier!"
     if ! stop_current_session "${GPU_TYPE}"; then
       FINAL_RC=1

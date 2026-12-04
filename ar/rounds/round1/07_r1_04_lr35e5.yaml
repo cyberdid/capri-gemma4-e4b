@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r1_04_lr35e5"
+description: "Round 1 variant 04 (order 7/8): test upper learning-rate boundary lr=3.5e-4 with baseline r=16/alpha=32."
+hypothesis: "Since raising lr from 1.5e-4 to 2.5e-4 produced the largest Round 0 gain without instability, probing lr=3.5e-4 determines whether 16-step optimization still benefits from a higher LR or starts degrading."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00035
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

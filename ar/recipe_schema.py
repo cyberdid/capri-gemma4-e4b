@@ -95,6 +95,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "optimization.lr": (1e-5, 1e-3),
     "optimization.warmup_ratio": (0.0, 0.25),
     "optimization.weight_decay": (0.0, 0.2),
+    "optimization.seed": (0, 2**31 - 1),
     "data.max_seq_len": (4096, 6144),
     "data.multiturn_weight": (0.5, 2.0),
     "data.subtype_weights.*": (0.25, 3.0),
@@ -112,8 +113,9 @@ _ALLOWED_TOP_KEYS = frozenset(
         "data",
     }
 )
+DEFAULT_TRAIN_SEED = 42
 _ALLOWED_LORA_KEYS = frozenset({"r", "alpha", "dropout", "target_modules"})
-_ALLOWED_OPT_KEYS = frozenset({"lr", "warmup_ratio", "lr_scheduler_type", "weight_decay"})
+_ALLOWED_OPT_KEYS = frozenset({"lr", "warmup_ratio", "lr_scheduler_type", "weight_decay", "seed"})
 _ALLOWED_DATA_KEYS = frozenset({"max_seq_len", "multiturn_weight", "subtype_weights"})
 
 
@@ -139,6 +141,7 @@ class OptimizationRecipe:
     warmup_ratio: float
     lr_scheduler_type: str
     weight_decay: float
+    seed: int = DEFAULT_TRAIN_SEED
 
 
 @dataclass(frozen=True)
@@ -161,7 +164,7 @@ class AutoresearchRecipe:
     replica_of: str | None = None
     recipe_file_sha256: str | None = None
 
-    def to_hyperparams_dict(self) -> dict[str, Any]:
+    def to_hyperparams_dict(self, *, include_seed: bool = True) -> dict[str, Any]:
         """Return canonical hyperparameter dict (used for hashing & logging)."""
         # Omit exact 1.0 weights so `{}` and `{"foo": 1.0}` produce the same canonical hash.
         clean_weights = {
@@ -169,6 +172,14 @@ class AutoresearchRecipe:
             for k, v in sorted(self.data.subtype_weights.items())
             if abs(float(v) - 1.0) > 1e-9
         }
+        opt_dict: dict[str, Any] = {
+            "lr": self.optimization.lr,
+            "warmup_ratio": self.optimization.warmup_ratio,
+            "lr_scheduler_type": self.optimization.lr_scheduler_type,
+            "weight_decay": self.optimization.weight_decay,
+        }
+        if include_seed and self.optimization.seed != DEFAULT_TRAIN_SEED:
+            opt_dict["seed"] = self.optimization.seed
         return {
             "schema_version": self.schema_version,
             "lora": {
@@ -177,18 +188,17 @@ class AutoresearchRecipe:
                 "dropout": self.lora.dropout,
                 "target_modules": self.lora.target_modules,
             },
-            "optimization": {
-                "lr": self.optimization.lr,
-                "warmup_ratio": self.optimization.warmup_ratio,
-                "lr_scheduler_type": self.optimization.lr_scheduler_type,
-                "weight_decay": self.optimization.weight_decay,
-            },
+            "optimization": opt_dict,
             "data": {
                 "max_seq_len": self.data.max_seq_len,
                 "multiturn_weight": self.data.multiturn_weight,
                 "subtype_weights": clean_weights,
             },
         }
+
+    def hyperparams_hash_ignoring_seed(self) -> str:
+        """Canonical hash of all non-seed hyperparameters (used to validate cross-seed replicas)."""
+        return canonical_recipe_hash(self.to_hyperparams_dict(include_seed=False))
 
     def to_full_dict(self) -> dict[str, Any]:
         out = self.to_hyperparams_dict()
@@ -312,6 +322,9 @@ def validate_recipe_dict(
             f"optimization.lr_scheduler_type: {scheduler!r} not in allowed {sorted(ALLOWED_SCHEDULERS)}"
         )
     weight_decay = _require_float(opt_raw.get("weight_decay"), "optimization.weight_decay", wd_lo, wd_hi)
+    seed_lo, seed_hi = BOUNDS["optimization.seed"]
+    raw_seed = opt_raw.get("seed", DEFAULT_TRAIN_SEED)
+    train_seed = _require_int(raw_seed, "optimization.seed", int(seed_lo), int(seed_hi))
 
     # --- data ---
     data_raw = _require_mapping(top.get("data"), "data")
@@ -348,6 +361,7 @@ def validate_recipe_dict(
         warmup_ratio=warmup_ratio,
         lr_scheduler_type=scheduler,
         weight_decay=weight_decay,
+        seed=train_seed,
     )
     data_obj = DataRecipe(
         max_seq_len=max_seq_len,
@@ -424,3 +438,6 @@ def load_and_validate_recipe(path: Path | str) -> AutoresearchRecipe:
     except (UnicodeDecodeError, yaml.YAMLError, ValueError, OverflowError) as exc:
         raise RecipeValidationError(f"Failed to parse YAML recipe {p}: {exc}") from exc
     return validate_recipe_dict(parsed, recipe_file_sha256=file_sha)
+
+
+validate_recipe_file = load_and_validate_recipe

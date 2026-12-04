@@ -1,0 +1,25 @@
+schema_version: 1
+recipe_id: "r1_03_lr25e5_r32a64_subtypes"
+description: "Round 1 variant 03 (order 5/8): combine lr=2.5e-4 + LoRA r=32/alpha=64 + Round 0 subtype weights for hard compliance gates."
+hypothesis: "Adding r0_04 subtype_weights (which fixed guest_isolation to 1.0 without hurting eval_loss) on top of lr=2.5e-4 + r=32/alpha=64 should maximize both compliance reliability on dev_subset_v2 and composite score."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00025
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights:
+    consent_off_refusal: 2.0
+    owner_guest_isolation: 2.0
+    refuse_sudo_in_run_command: 1.5
+    reject_fabricated_root: 2.0
+    memory_search_synonym_retry: 2.0
+    memory_store_doc_evidence: 2.0
+    structured_reflection_json: 2.0

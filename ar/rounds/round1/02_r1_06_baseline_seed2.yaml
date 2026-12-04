@@ -1,0 +1,20 @@
+schema_version: 1
+recipe_id: "r1_06_baseline_seed2"
+replica_of: "r1_00_baseline_v1_e2"
+description: "Round 1 cross-seed baseline replica (order 2/8): identical hyperparams to r1_00_baseline_v1_e2 with seed=1337 for cross-seed noise calibration."
+hypothesis: "Measures cross-seed variance |score(00) - score(06)| across LoRA initialization and batch ordering on dev_subset_v2 so Round 1 winner/keep decisions beat true cross-seed noise."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00015
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  seed: 1337
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

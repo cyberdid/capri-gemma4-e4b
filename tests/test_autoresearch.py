@@ -457,7 +457,7 @@ def test_run_trial_cpu_dry_run_end_to_end(tmp_path: Path) -> None:
     assert res["mode"] == "dry_run_cpu"
     assert res["recipe_id"] == "r0_00_baseline_v1_e2"
     assert len(res["recipe_hash"]) == 64
-    assert res["formula_version"] == "v2"
+    assert res["formula_version"] == "v3"
     assert res["metrics"]["eval_examples"] == 160
     assert res["metrics"]["dev_examples"] == 40
     assert res["metrics"]["behavior_score"] == 1.0
@@ -697,7 +697,7 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     assert len(ledger_lines) == 6
     assert ledger_lines[0]["decision"] == "baseline"
     assert ledger_lines[0]["round_id"] == "round0"
-    assert ledger_lines[0]["score_formula_version"] == "v2"
+    assert ledger_lines[0]["score_formula_version"] == "v3"
     assert ledger_lines[0]["hf_model_revision"] == "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
     assert isinstance(ledger_lines[0]["code_manifest_sha256"], str) and len(ledger_lines[0]["code_manifest_sha256"]) == 64
     assert ledger_lines[1]["decision"] == "invalid_recipe"
@@ -924,6 +924,9 @@ sys.exit(0)
             "CAPRI_GCS_ROOT": "gs://bucket/capri-gemma4-e4b",
             "CAPRI_STAGE_B_MANIFEST": str(m_path),
             "CAPRI_CODE_BUNDLE_MANIFEST": str(bundle_p),
+            "CAPRI_AR_ROUND_ID": "round0",
+            "CAPRI_AR_BASELINE_RECIPE_ID": "r0_00_baseline_v1_e2",
+            "CAPRI_AR_BASELINE_REPLICA_RECIPE_ID": "r0_05_baseline_replica",
             "CAPRI_AR_EXPECTED_RECIPE_IDS": "r0_00_baseline_v1_e2,r0_05_baseline_replica",
             "CAPRI_WATCHDOG_POLL_SEC": "1",
             "CAPRI_STOP_CONFIRM_WAIT_SEC": "0",

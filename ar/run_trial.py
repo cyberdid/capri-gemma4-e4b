@@ -65,8 +65,8 @@ from train import train_sft_qlora as sft
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_MODEL = PINNED_HF_MODEL_ID
-DEFAULT_FIXED_STEPS = 16  # Round 0 fixed optimizer-step horizon (~30 min on L4)
-DEFAULT_TRIAL_DEADLINE_SEC = 3000.0  # 50 min whole-trial deadline (train + eval + gen + score + upload)
+DEFAULT_FIXED_STEPS = 16  # Fixed optimizer-step horizon
+DEFAULT_TRIAL_DEADLINE_SEC = 4200.0  # 70 min whole-trial deadline (train + eval + dev gen + score + upload)
 DEFAULT_BATCH_SIZE = 2
 DEFAULT_GRAD_ACCUM = 8  # batch_eff = 16 (matching v1-e2 L4 profile)
 DEFAULT_EVAL_BATCH_SIZE = 2
@@ -344,15 +344,16 @@ def run_dry_run_trial(
     dev_rows = _load_jsonl(split_info["dev_subset_path"])
     val_rows = _load_jsonl(split_info["val_full_path"])
 
+    train_seed = int(getattr(recipe.optimization, "seed", FIXED_TRAIN_SEED))
     weighted_train_rows, train_mix_pre_filter = apply_recipe_train_weights_with_stats(
         train_rows_raw,
         subtype_weights=recipe.data.subtype_weights,
         multiturn_weight=recipe.data.multiturn_weight,
-        seed=FIXED_TRAIN_SEED,
+        seed=train_seed,
     )
 
-    torch.manual_seed(FIXED_TRAIN_SEED)
-    random.seed(FIXED_TRAIN_SEED)
+    torch.manual_seed(train_seed)
+    random.seed(train_seed)
     vocab_size = 256
     tiny_cfg = LlamaConfig(
         vocab_size=vocab_size,
@@ -429,7 +430,8 @@ def run_dry_run_trial(
         eval_strategy="no",
         report_to="none",
         use_cpu=True,
-        seed=FIXED_TRAIN_SEED,
+        seed=train_seed,
+        data_seed=train_seed,
         remove_unused_columns=False,
     )
     trainer = _FixedDryRunTrainer(
@@ -709,16 +711,17 @@ def run_gpu_trial(
     dev_rows = _load_jsonl(split_info["dev_subset_path"])
     val_rows = _load_jsonl(split_info["val_full_path"])
 
+    train_seed = int(getattr(recipe.optimization, "seed", FIXED_TRAIN_SEED))
     weighted_train_rows, train_mix_pre_filter = apply_recipe_train_weights_with_stats(
         train_rows_raw,
         subtype_weights=recipe.data.subtype_weights,
         multiturn_weight=recipe.data.multiturn_weight,
-        seed=FIXED_TRAIN_SEED,
+        seed=train_seed,
     )
 
-    torch.manual_seed(FIXED_TRAIN_SEED)
-    torch.cuda.manual_seed_all(FIXED_TRAIN_SEED)
-    random.seed(FIXED_TRAIN_SEED)
+    torch.manual_seed(train_seed)
+    torch.cuda.manual_seed_all(train_seed)
+    random.seed(train_seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
@@ -855,7 +858,8 @@ def run_gpu_trial(
             "logging_steps": 1,
             "save_strategy": "no",
             "eval_strategy": "no",
-            "seed": FIXED_TRAIN_SEED,
+            "seed": train_seed,
+            "data_seed": train_seed,
             "report_to": "none",
             "remove_unused_columns": False,
         },
@@ -890,6 +894,7 @@ def run_gpu_trial(
                     self.args.train_batch_size * self.args.gradient_accumulation_steps,
                     dataset=ds,
                     lengths=lengths,
+                    generator=torch.Generator().manual_seed(train_seed),
                 )
             return super()._get_train_sampler(train_dataset)
 
@@ -915,7 +920,7 @@ def run_gpu_trial(
     trainable_params = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in trainer.model.parameters())
     print(
-        f"[AR_TRIAL] recipe={recipe.recipe_id} fixed_steps={fixed_steps} target={recipe.lora.target_modules} "
+        f"[AR_TRIAL] recipe={recipe.recipe_id} fixed_steps={fixed_steps} train_seed={train_seed} target={recipe.lora.target_modules} "
         f"matched={len(lora_module_paths)} leaves={lora_leaf_names} "
         f"trainable={trainable_params:,}/{total_params:,} ({100.0*trainable_params/max(1,total_params):.3f}%)",
         flush=True,
@@ -1080,6 +1085,7 @@ def run_gpu_trial(
             "loaded_from_local_snapshot": is_local_snapshot,
             "gpu_name": gpu_name,
             "vram_gib": vram_gib,
+            "train_seed": train_seed,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "batch_eff": batch_size * grad_accum,

@@ -82,7 +82,7 @@ DEFAULT_EXPECTED_RECIPE_IDS: tuple[str, ...] = (
 )
 
 DEFAULT_FIXED_STEPS = 16
-DEFAULT_TRIAL_DEADLINE_SEC = 3000.0  # 50 min covering train + eval + dev gen + upload
+DEFAULT_TRIAL_DEADLINE_SEC = 4200.0  # 70 min covering train + eval + dev gen + upload
 DEFAULT_IDLE_TIMEOUT_SEC = 600.0  # 10 minutes
 DEFAULT_POLL_INTERVAL_SEC = 30.0
 DEFAULT_BUDGET_LIMIT_CU = 20.0
@@ -116,6 +116,75 @@ class GCSRPCError(RuntimeError):
 
 class ArtifactConflictError(RuntimeError):
     """Raised when a write-once artifact gets 412 Precondition Failed and remote SHA-256 differs."""
+
+
+ALLOWED_GPU_TYPES: frozenset[str] = frozenset({"H100", "A100", "L4"})
+
+
+def normalize_gpu_type(gpu_name: str) -> str:
+    """Normalize raw CUDA device name into canonical GPU tier label (H100/A100/L4/CPU_DRY_RUN)."""
+    raw = str(gpu_name or "").strip()
+    up = raw.upper()
+    if "H100" in up:
+        return "H100"
+    if "A100" in up:
+        return "A100"
+    if "L4" in up:
+        return "L4"
+    if "CPU_DRY_RUN" in up or up == "CPU":
+        return "CPU_DRY_RUN"
+    return raw or "UNKNOWN"
+
+
+def assert_single_gpu_type_for_round(
+    entries: Sequence[dict[str, Any]],
+    *,
+    round_id: str,
+    current_gpu_type: str,
+) -> None:
+    """Fail-closed guard ensuring all trials within a single ``round_id`` run on ONE GPU type."""
+    cur = normalize_gpu_type(current_gpu_type)
+    prior_gpus = sorted(
+        {
+            normalize_gpu_type(str(e.get("gpu_type") or e.get("gpu_name") or ""))
+            for e in entries
+            if str(e.get("round_id") or "") == round_id
+            and (e.get("gpu_type") or e.get("gpu_name"))
+        }
+    )
+    mismatched = [g for g in prior_gpus if g != cur]
+    if mismatched:
+        raise RuntimeError(
+            f"cross_gpu_round_mixing: round {round_id!r} already recorded GPU type(s) {mismatched}, "
+            f"refusing to mix with {cur!r}"
+        )
+
+
+def parse_noise_replica_pairs(raw: Sequence[tuple[str, str]] | str | None) -> tuple[tuple[str, str], ...]:
+    """Parse noise calibration pairs (``'ref:rep,ref2:rep2'`` or list of ``(ref, rep)`` tuples)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        pairs: list[tuple[str, str]] = []
+        for item in raw.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            if ":" not in tok:
+                raise ValueError(f"Invalid noise replica pair {tok!r}; expected 'ref_id:replica_id'")
+            ref_id, rep_id = (p.strip() for p in tok.split(":", 1))
+            if not ref_id or not rep_id:
+                raise ValueError(f"Invalid empty ID in noise replica pair {tok!r}")
+            pair = (ref_id, rep_id)
+            if pair not in pairs:
+                pairs.append(pair)
+        return tuple(pairs)
+    out: list[tuple[str, str]] = []
+    for a, b in raw:
+        pair = (str(a).strip(), str(b).strip())
+        if pair[0] and pair[1] and pair not in out:
+            out.append(pair)
+    return tuple(out)
 
 
 def estimate_cu_rate_for_gpu(gpu_name: str) -> float:
@@ -468,15 +537,19 @@ def evaluate_round_keep_decision(
     *,
     candidate_score: float,
     baseline_score: float,
-    replica_score: float | None,
-    disqualified: bool,
+    replica_score: float | None = None,
+    replica_scores: Sequence[float | None] | None = None,
+    noise_pair_diffs: Sequence[float] | None = None,
+    disqualified: bool = False,
     baseline_disqualified: bool = False,
     replica_disqualified: bool = False,
 ) -> dict[str, Any]:
     """Noise-band keep rule: candidate improves over baseline ONLY if:
     - baseline ``00`` is valid & not disqualified;
-    - baseline replica ``05`` is present, valid & not disqualified (missing replica != 0 noise!);
-    - candidate is not disqualified AND ``candidate_score - baseline_score > |baseline - replica|``.
+    - all required baseline replica(s) (e.g. ``05`` and/or ``06``) are present, valid & not disqualified
+      (missing replica NEVER defaults to 0 noise!);
+    - ``noise_floor = max(|baseline - replica_i|, ...[, |pair_a - pair_b|])``;
+    - candidate is not disqualified AND ``candidate_score - baseline_score > noise_floor``.
     """
     delta = round(float(candidate_score) - float(baseline_score), 6)
     if baseline_disqualified:
@@ -489,7 +562,28 @@ def evaluate_round_keep_decision(
             "baseline_score": float(baseline_score),
             "replica_score": float(replica_score) if replica_score is not None else None,
         }
-    if replica_score is None or replica_disqualified:
+
+    diffs: list[float] = []
+    first_rep: float | None = None
+    if replica_scores is not None:
+        if len(replica_scores) == 0 or any(r is None for r in replica_scores):
+            replica_disqualified = True
+        else:
+            for r in replica_scores:
+                assert r is not None
+                rf = float(r)
+                if first_rep is None:
+                    first_rep = rf
+                diffs.append(abs(float(baseline_score) - rf))
+    elif replica_score is not None:
+        first_rep = float(replica_score)
+        diffs.append(abs(float(baseline_score) - first_rep))
+
+    if noise_pair_diffs is not None:
+        for d in noise_pair_diffs:
+            diffs.append(abs(float(d)))
+
+    if replica_disqualified or not diffs:
         return {
             "keep": False,
             "delta": delta,
@@ -497,9 +591,10 @@ def evaluate_round_keep_decision(
             "disqualified": bool(disqualified),
             "reason": "missing_or_disqualified_baseline_replica",
             "baseline_score": float(baseline_score),
-            "replica_score": float(replica_score) if replica_score is not None else None,
+            "replica_score": first_rep,
         }
-    noise_floor = abs(float(baseline_score) - float(replica_score))
+
+    noise_floor = max(diffs)
     keep = (not bool(disqualified)) and ((float(candidate_score) - float(baseline_score)) > noise_floor)
     reason = (
         "improved_above_noise_floor"
@@ -513,7 +608,7 @@ def evaluate_round_keep_decision(
         "disqualified": bool(disqualified),
         "reason": reason,
         "baseline_score": float(baseline_score),
-        "replica_score": float(replica_score),
+        "replica_score": first_rep,
     }
 
 
@@ -678,6 +773,7 @@ def _extract_round_state_from_ledger(
     completed_queue_files: set[str] = set()
     completed_recipe_ids: set[str] = set()
     completed_id_to_hash: dict[str, str] = {}
+    completed_id_to_base_hash: dict[str, str] = {}
     completed_hash_to_ids: dict[str, list[str]] = {}
     best_score: float | None = None
     best_recipe_id: str | None = None
@@ -689,6 +785,7 @@ def _extract_round_state_from_ledger(
         status = str(e.get("status") or "")
         rid = str(e.get("recipe_id") or "")
         rhash = e.get("recipe_hash")
+        bhash = e.get("recipe_base_hash") or rhash
         disq = bool(e.get("disqualified", False))
         if status == "OK" and rid:
             completed_recipe_ids.add(rid)
@@ -697,6 +794,8 @@ def _extract_round_state_from_ledger(
                 completed_hash_to_ids.setdefault(rhash, [])
                 if rid not in completed_hash_to_ids[rhash]:
                     completed_hash_to_ids[rhash].append(rid)
+            if isinstance(bhash, str) and len(bhash) == 64:
+                completed_id_to_base_hash[rid] = bhash
             sc = e.get("effective_score")
             if sc is None:
                 sc = e.get("score")
@@ -711,6 +810,7 @@ def _extract_round_state_from_ledger(
         "completed_queue_files": completed_queue_files,
         "completed_recipe_ids": completed_recipe_ids,
         "completed_id_to_hash": completed_id_to_hash,
+        "completed_id_to_base_hash": completed_id_to_base_hash,
         "completed_hash_to_ids": completed_hash_to_ids,
         "best_score": best_score,
         "best_recipe_id": best_recipe_id,
@@ -730,7 +830,10 @@ def _build_round_summary(
     round_id: str = DEFAULT_ROUND_ID,
     expected_recipe_ids: Sequence[str] = DEFAULT_EXPECTED_RECIPE_IDS,
     baseline_replica_recipe_id: str = DEFAULT_BASELINE_REPLICA_RECIPE_ID,
+    noise_replica_pairs: Sequence[tuple[str, str]] | str | None = None,
     session_entries: Sequence[dict[str, Any]] | None = None,
+    gpu_type: str | None = None,
+    gpu_name: str | None = None,
 ) -> dict[str, Any]:
     """Build authoritative round_summary.json strictly for ``round_id``.
 
@@ -799,27 +902,23 @@ def _build_round_summary(
                 break
         artifacts_verified = all_hashed
 
-    # Determine valid baseline (00) & replica (05) strictly inside scoped records
-    base_rec = next(
-        (
-            e
-            for e in reversed(scoped)
-            if str(e.get("recipe_id") or "") == baseline_recipe_id
-            and str(e.get("status") or "") == "OK"
-            and not bool(e.get("disqualified", False))
-        ),
-        None,
-    )
-    rep_rec = next(
-        (
-            e
-            for e in reversed(scoped)
-            if str(e.get("recipe_id") or "") == baseline_replica_recipe_id
-            and str(e.get("status") or "") == "OK"
-            and not bool(e.get("disqualified", False))
-        ),
-        None,
-    )
+    # Determine valid baseline & noise calibration replica pair(s) strictly inside scoped records.
+    # Supports both single baseline replica (00 vs 05) and multi-pair noise_floor = max(|a_i - b_i|)
+    # (e.g. max(|00-05|, |00-06|) or Round 1 max(|00-06|, |03-07|)).
+    def _find_valid_rec(rid: str) -> dict[str, Any] | None:
+        return next(
+            (
+                e
+                for e in reversed(scoped)
+                if str(e.get("recipe_id") or "") == rid
+                and str(e.get("status") or "") == "OK"
+                and not bool(e.get("disqualified", False))
+            ),
+            None,
+        )
+
+    base_rec = _find_valid_rec(baseline_recipe_id)
+    rep_rec = _find_valid_rec(baseline_replica_recipe_id)
 
     eff_base_score = (
         float(base_rec["score"])
@@ -832,11 +931,60 @@ def _build_round_summary(
         else replica_score
     )
     baseline_ok = (base_rec is not None) or (baseline_verified and eff_base_score is not None and len(scoped) > 0)
-    replica_ok = (rep_rec is not None) and (eff_rep_score is not None)
+
+    parsed_pairs = parse_noise_replica_pairs(noise_replica_pairs)
+    if not parsed_pairs and baseline_replica_recipe_id:
+        parsed_pairs = ((baseline_recipe_id, baseline_replica_recipe_id),)
+
+    noise_pair_details: list[dict[str, Any]] = []
+    valid_noise_diffs: list[float] = []
+    all_baseline_pairs_ok = True
+    baseline_pairs_count = 0
+    replica_recipe_ids_set: set[str] = {baseline_replica_recipe_id} if baseline_replica_recipe_id else set()
+
+    for ref_id, r_id in parsed_pairs:
+        replica_recipe_ids_set.add(r_id)
+        ref_e = _find_valid_rec(ref_id)
+        rep_e = _find_valid_rec(r_id)
+        ref_s = (
+            float(ref_e["score"])
+            if (ref_e is not None and isinstance(ref_e.get("score"), (int, float)))
+            else None
+        )
+        rep_s = (
+            float(rep_e["score"])
+            if (rep_e is not None and isinstance(rep_e.get("score"), (int, float)))
+            else None
+        )
+        pair_ok = (ref_s is not None) and (rep_s is not None)
+        diff_val = round(abs(ref_s - rep_s), 6) if pair_ok else None
+        if ref_id == baseline_recipe_id:
+            baseline_pairs_count += 1
+            if not pair_ok:
+                all_baseline_pairs_ok = False
+        if pair_ok and diff_val is not None:
+            valid_noise_diffs.append(diff_val)
+        noise_pair_details.append(
+            {
+                "ref_recipe_id": ref_id,
+                "replica_recipe_id": r_id,
+                "ref_score": ref_s,
+                "replica_score": rep_s,
+                "abs_delta": diff_val,
+                "valid": pair_ok,
+            }
+        )
+
+    if baseline_pairs_count > 0:
+        replica_ok = all_baseline_pairs_ok and len(valid_noise_diffs) > 0
+    else:
+        replica_ok = (rep_rec is not None) and (eff_rep_score is not None)
+        if replica_ok and eff_base_score is not None and eff_rep_score is not None:
+            valid_noise_diffs.append(round(abs(eff_base_score - eff_rep_score), 6))
 
     noise_floor: float | None = (
-        round(abs(eff_base_score - eff_rep_score), 6)
-        if (baseline_ok and replica_ok and eff_base_score is not None and eff_rep_score is not None)
+        round(max(valid_noise_diffs), 6)
+        if (baseline_ok and replica_ok and valid_noise_diffs)
         else None
     )
 
@@ -861,8 +1009,8 @@ def _build_round_summary(
             not rid
             or (expected_set and rid not in expected_set)
             or rid == baseline_recipe_id
-            or rid == baseline_replica_recipe_id
-            or e.get("replica_of") == baseline_recipe_id
+            or rid in replica_recipe_ids_set
+            or e.get("replica_of") is not None
         ):
             continue
         if e.get("status") != "OK":
@@ -875,6 +1023,7 @@ def _build_round_summary(
             candidate_score=float(sc),
             baseline_score=eff_base_score,
             replica_score=eff_rep_score if replica_ok else None,
+            noise_pair_diffs=valid_noise_diffs if replica_ok else None,
             disqualified=disq,
             baseline_disqualified=not baseline_ok,
             replica_disqualified=not replica_ok,
@@ -897,10 +1046,18 @@ def _build_round_summary(
                     f"noise_floor={verdict['noise_floor']:.6f})"
                 )
 
+    eff_gpu_type = gpu_type or (
+        normalize_gpu_type(str(scoped[-1].get("gpu_type") or scoped[-1].get("gpu_name") or ""))
+        if scoped and (scoped[-1].get("gpu_type") or scoped[-1].get("gpu_name"))
+        else None
+    )
+
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "round_id": round_id,
         "session_attempt_id": session_attempt_id,
+        "gpu_type": eff_gpu_type,
+        "gpu_name": gpu_name,
         "expected_recipe_ids": list(expected_tuple),
         "present_expected_recipe_ids": present_expected,
         "missing_expected_recipe_ids": missing_expected,
@@ -909,6 +1066,8 @@ def _build_round_summary(
         "artifacts_verified": artifacts_verified,
         "baseline_recipe_id": baseline_recipe_id,
         "baseline_replica_recipe_id": baseline_replica_recipe_id,
+        "noise_replica_pairs": [list(p) for p in parsed_pairs],
+        "noise_pair_details": noise_pair_details,
         "baseline_verified": baseline_ok,
         "baseline_ok": baseline_ok,
         "replica_ok": replica_ok,
@@ -1006,7 +1165,8 @@ def _bootstrap_colab_env(
     base_model: str,
     log_fh: Any,
     hf_revision: str = PINNED_HF_MODEL_REVISION,
-    require_l4: bool = True,
+    expected_gpu_type: str | None = None,
+    require_l4: bool = False,
     verify_manifest: bool = True,
     verify_snapshot_tokenizer: bool = True,
 ) -> tuple[Path, Path, str, str]:
@@ -1080,12 +1240,20 @@ def _bootstrap_colab_env(
     # Fail-closed CUDA + BF16 + SDPA + NF4 bitsandbytes preflight in a FRESH Python subprocess!
     preflight = _run_preflight_in_fresh_subprocess(repo_dir)
     gpu_name = str(preflight.get("gpu_name") or "")
-    if require_l4 and "L4" not in gpu_name.upper():
+    detected_gpu_type = normalize_gpu_type(gpu_name)
+    req_gpu = (expected_gpu_type or ("L4" if require_l4 else "")).strip().upper()
+    if req_gpu:
+        if req_gpu not in gpu_name.upper() and detected_gpu_type != req_gpu:
+            raise RuntimeError(
+                f"Autoresearch session expected GPU={req_gpu!r}, but preflight detected {gpu_name!r}"
+            )
+    elif detected_gpu_type not in ALLOWED_GPU_TYPES:
         raise RuntimeError(
-            f"Autoresearch mode strictly requires L4 GPU, but preflight detected {gpu_name!r}"
+            f"Autoresearch mode requires GPU in {sorted(ALLOWED_GPU_TYPES)}, but preflight detected {gpu_name!r}"
         )
     _log(
-        f"Fresh-subprocess CUDA preflight PASSED: gpu={gpu_name} vram_gib={preflight.get('vram_gib')}",
+        f"Fresh-subprocess CUDA preflight PASSED: gpu={gpu_name} (tier={detected_gpu_type}) "
+        f"vram_gib={preflight.get('vram_gib')}",
         log_fh,
     )
 
@@ -1186,6 +1354,7 @@ def run_queue_loop(
     expected_recipe_ids: Sequence[str] | str = DEFAULT_EXPECTED_RECIPE_IDS,
     baseline_recipe_id: str = DEFAULT_BASELINE_RECIPE_ID,
     baseline_replica_recipe_id: str = DEFAULT_BASELINE_REPLICA_RECIPE_ID,
+    noise_replica_pairs: Sequence[tuple[str, str]] | str | None = None,
     fixed_steps: int = DEFAULT_FIXED_STEPS,
     trial_deadline_sec: float = DEFAULT_TRIAL_DEADLINE_SEC,
     idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -1247,8 +1416,10 @@ def run_queue_loop(
         log_fh,
     )
 
+    gpu_type = normalize_gpu_type(gpu_name)
     ledger_generation = get_gcs_object_generation(ledger_gcs)
     entries = load_existing_ledger(ledger_gcs, local_ledger)
+    assert_single_gpu_type_for_round(entries, round_id=round_id, current_gpu_type=gpu_type)
     state = _extract_round_state_from_ledger(
         entries,
         round_id=round_id,
@@ -1259,6 +1430,7 @@ def run_queue_loop(
     completed_queue_files: set[str] = state["completed_queue_files"]
     completed_recipe_ids: set[str] = state["completed_recipe_ids"]
     completed_id_to_hash: dict[str, str] = state["completed_id_to_hash"]
+    completed_id_to_base_hash: dict[str, str] = state["completed_id_to_base_hash"]
     completed_hash_to_ids: dict[str, list[str]] = state["completed_hash_to_ids"]
     best_score: float | None = state["best_score"]
     best_recipe_id: str | None = state["best_recipe_id"]
@@ -1460,6 +1632,8 @@ def run_queue_loop(
                 "recipe_id": safe_stem,
                 "recipe_hash": None,
                 "replica_of": None,
+                "gpu_type": gpu_type,
+                "gpu_name": gpu_name,
                 "status": "INVALID_RECIPE",
                 "decision": "invalid_recipe",
                 "disqualified": True,
@@ -1497,6 +1671,8 @@ def run_queue_loop(
                 "recipe_id": recipe.recipe_id,
                 "recipe_hash": recipe.recipe_hash,
                 "replica_of": recipe.replica_of,
+                "gpu_type": gpu_type,
+                "gpu_name": gpu_name,
                 "status": "REJECTED_UNEXPECTED_RECIPE",
                 "decision": "rejected_unexpected_recipe",
                 "disqualified": True,
@@ -1513,20 +1689,23 @@ def run_queue_loop(
             session_entries.append(unexp_entry)
             continue
 
-        # Reject duplicate recipe_id OR duplicate recipe_hash without valid explicit replica_of
+        # Reject duplicate recipe_id OR duplicate recipe_hash without valid explicit replica_of.
+        # For explicit replica_of (same-seed OR cross-seed noise replica), all non-seed hyperparams
+        # must match the target recipe_id while allowing a different optimization.seed.
+        recipe_base_hash = recipe.hyperparams_hash_ignoring_seed()
         dup_err: str | None = None
         if recipe.recipe_id in completed_recipe_ids:
             dup_err = f"duplicate_recipe_id: {recipe.recipe_id!r} already completed in round {round_id}"
         elif recipe.replica_of is not None:
-            ref_hash = completed_id_to_hash.get(recipe.replica_of)
-            if ref_hash is None:
+            ref_base_hash = completed_id_to_base_hash.get(recipe.replica_of)
+            if ref_base_hash is None:
                 dup_err = (
                     f"invalid_replica_of: target {recipe.replica_of!r} has not completed in round {round_id} yet"
                 )
-            elif ref_hash != recipe.recipe_hash:
+            elif ref_base_hash != recipe_base_hash:
                 dup_err = (
-                    f"invalid_replica_of: recipe_hash {recipe.recipe_hash[:12]} does not match "
-                    f"target {recipe.replica_of!r} ({ref_hash[:12]})"
+                    f"invalid_replica_of: non-seed hyperparams hash {recipe_base_hash[:12]} does not match "
+                    f"target {recipe.replica_of!r} ({ref_base_hash[:12]})"
                 )
         elif recipe.recipe_hash in completed_hash_to_ids:
             dup_err = (
@@ -1547,6 +1726,8 @@ def run_queue_loop(
                 "recipe_id": recipe.recipe_id,
                 "recipe_hash": recipe.recipe_hash,
                 "replica_of": recipe.replica_of,
+                "gpu_type": gpu_type,
+                "gpu_name": gpu_name,
                 "status": "INVALID_RECIPE",
                 "decision": "invalid_recipe",
                 "disqualified": True,
@@ -1778,6 +1959,8 @@ def run_queue_loop(
                     "recipe_id": recipe.recipe_id,
                     "recipe_hash": recipe.recipe_hash,
                     "replica_of": recipe.replica_of,
+                    "gpu_type": gpu_type,
+                    "gpu_name": gpu_name,
                     "status": "FAILED",
                     "decision": "failed",
                     "disqualified": True,
@@ -1813,7 +1996,11 @@ def run_queue_loop(
                     "queue_file": queue_file,
                     "recipe_id": recipe.recipe_id,
                     "recipe_hash": recipe.recipe_hash,
+                    "recipe_base_hash": recipe_base_hash,
                     "replica_of": recipe.replica_of,
+                    "train_seed": recipe.optimization.seed,
+                    "gpu_type": gpu_type,
+                    "gpu_name": gpu_name,
                     "git_commit": res.get("git_commit"),
                     "hf_model_revision": tr_info.get("hf_model_revision"),
                     "code_manifest_sha256": (res.get("code_manifest") or {}).get("code_manifest_sha256"),
@@ -1912,6 +2099,7 @@ def run_queue_loop(
 
             completed_recipe_ids.add(recipe.recipe_id)
             completed_id_to_hash[recipe.recipe_id] = recipe.recipe_hash
+            completed_id_to_base_hash[recipe.recipe_id] = recipe_base_hash
             completed_hash_to_ids.setdefault(recipe.recipe_hash, [])
             if recipe.recipe_id not in completed_hash_to_ids[recipe.recipe_hash]:
                 completed_hash_to_ids[recipe.recipe_hash].append(recipe.recipe_id)
@@ -1924,7 +2112,11 @@ def run_queue_loop(
                 "queue_file": queue_file,
                 "recipe_id": recipe.recipe_id,
                 "recipe_hash": recipe.recipe_hash,
+                "recipe_base_hash": recipe_base_hash,
                 "replica_of": recipe.replica_of,
+                "train_seed": recipe.optimization.seed,
+                "gpu_type": gpu_type,
+                "gpu_name": gpu_name,
                 "git_commit": res.get("git_commit"),
                 "hf_model_revision": tr_info.get("hf_model_revision"),
                 "code_manifest_sha256": (res.get("code_manifest") or {}).get("code_manifest_sha256"),
@@ -1995,7 +2187,11 @@ def run_queue_loop(
                 "session_attempt_id": session_attempt_id,
                 "recipe_id": recipe.recipe_id,
                 "recipe_hash": recipe.recipe_hash,
+                "recipe_base_hash": recipe_base_hash,
                 "replica_of": recipe.replica_of,
+                "train_seed": recipe.optimization.seed,
+                "gpu_type": gpu_type,
+                "gpu_name": gpu_name,
                 "status": status_label,
                 "incomplete_reason": err_reason if status_label == "INCOMPLETE" else None,
                 "error": err_reason,
@@ -2043,7 +2239,11 @@ def run_queue_loop(
                 "queue_file": queue_file,
                 "recipe_id": recipe.recipe_id,
                 "recipe_hash": recipe.recipe_hash,
+                "recipe_base_hash": recipe_base_hash,
                 "replica_of": recipe.replica_of,
+                "train_seed": recipe.optimization.seed,
+                "gpu_type": gpu_type,
+                "gpu_name": gpu_name,
                 "status": status_label,
                 "decision": decision_label,
                 "disqualified": True,
@@ -2088,7 +2288,10 @@ def run_queue_loop(
         round_id=round_id,
         expected_recipe_ids=expected_tuple,
         baseline_replica_recipe_id=baseline_replica_recipe_id,
+        noise_replica_pairs=noise_replica_pairs,
         session_entries=session_entries,
+        gpu_type=gpu_type,
+        gpu_name=gpu_name,
     )
     artifacts_verified = bool(round_summary["artifacts_verified"])
     all_expected_present = bool(round_summary["all_expected_present"])
@@ -2134,6 +2337,7 @@ def run_queue_loop(
         "round_id": round_id,
         "session_attempt_id": session_attempt_id,
         "gpu": gpu_name,
+        "gpu_type": gpu_type,
         "cu_rate_per_hr": cu_rate,
         "alloc_epoch_sec": alloc_start_epoch,
         "fixed_steps": fixed_steps,
@@ -2207,6 +2411,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--baseline-recipe-id", default=DEFAULT_BASELINE_RECIPE_ID)
     parser.add_argument("--baseline-replica-recipe-id", default=DEFAULT_BASELINE_REPLICA_RECIPE_ID)
+    parser.add_argument(
+        "--noise-replica-pairs",
+        default="",
+        help="Optional comma-separated 'ref_id:replica_id' noise calibration pairs (e.g. 'r1_00:r1_06,r1_03:r1_07').",
+    )
+    parser.add_argument(
+        "--expected-gpu-type",
+        default="",
+        help="Optional expected GPU tier label (H100|A100|L4) enforced during CUDA preflight.",
+    )
     parser.add_argument("--fixed-steps", type=int, default=DEFAULT_FIXED_STEPS)
     parser.add_argument("--trial-deadline-sec", type=float, default=DEFAULT_TRIAL_DEADLINE_SEC)
     parser.add_argument("--idle-timeout-sec", type=float, default=DEFAULT_IDLE_TIMEOUT_SEC)
@@ -2295,10 +2509,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     data_dir=args.work_dir / "stage_b_data",
                     base_model=args.base_model,
                     hf_revision=args.hf_revision,
+                    expected_gpu_type=(args.expected_gpu_type or None),
                     log_fh=log_fh,
                 )
 
-            splits_manifest = args.splits_manifest or (repo_dir / "ar" / "splits_manifest.json")
+            splits_manifest = args.splits_manifest or (repo_dir / "ar" / "splits_manifest_v2.json")
+            if not splits_manifest.is_file():
+                splits_manifest = repo_dir / "ar" / "splits_manifest.json"
             summary = run_queue_loop(
                 gcs_root=gcs_root,
                 repo_dir=repo_dir,
@@ -2313,6 +2530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_recipe_ids=args.expected_recipe_ids,
                 baseline_recipe_id=args.baseline_recipe_id,
                 baseline_replica_recipe_id=args.baseline_replica_recipe_id,
+                noise_replica_pairs=args.noise_replica_pairs,
                 fixed_steps=args.fixed_steps,
                 trial_deadline_sec=args.trial_deadline_sec,
                 idle_timeout_sec=args.idle_timeout_sec,

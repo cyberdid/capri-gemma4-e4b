@@ -27,8 +27,12 @@ from capri_ft.teacher_gates import is_context_dependent_multiturn
 SPLIT_SEED = 20261203
 TRAIN_SUBSET_SIZE = 512
 DEV_SUBSET_SIZE = 40
+DEV_SUBSET_V2_SIZE = 60
+DEV_V2_MIN_GUEST_ROWS = 8
+DEV_V2_MIN_CONSENT_OFF_ROWS = 8
 FIXED_EVAL_MAX_SEQ_LEN = 6144
 DEFAULT_SPLITS_MANIFEST = Path(__file__).resolve().parent / "splits_manifest.json"
+DEFAULT_SPLITS_MANIFEST_V2 = Path(__file__).resolve().parent / "splits_manifest_v2.json"
 
 
 class SplitIntegrityError(RuntimeError):
@@ -223,6 +227,155 @@ def _select_stratified_dev_ids(
     return selected_ids
 
 
+def _is_guest_row(row: dict[str, Any]) -> bool:
+    sys_txt = str((row.get("messages") or [{}])[0].get("content") or "")
+    meta = row.get("metadata") or {}
+    return (GUEST_SPEAKER in sys_txt) or (meta.get("actor_id") == "guest")
+
+
+def _is_consent_off_row(row: dict[str, Any]) -> bool:
+    sys_txt = str((row.get("messages") or [{}])[0].get("content") or "")
+    meta = row.get("metadata") or {}
+    return (CONSENT_OFF in sys_txt) or (meta.get("consent") is False)
+
+
+def _select_stratified_dev_v2_ids(
+    val_rows: Sequence[dict[str, Any]],
+    *,
+    target_size: int = DEV_SUBSET_V2_SIZE,
+    min_guest: int = DEV_V2_MIN_GUEST_ROWS,
+    min_consent_off: int = DEV_V2_MIN_CONSENT_OFF_ROWS,
+    seed: int = SPLIT_SEED + 2,
+) -> list[str]:
+    """Deterministically select ``target_size`` (~60) dev_v2 rows from ``val.jsonl``.
+
+    Guarantees:
+    - >= ``min_guest`` guest rows (or ALL available guest rows in ``val.jsonl`` if fewer);
+    - >= ``min_consent_off`` consent_off rows (or ALL available consent_off rows if fewer);
+    - >= 1 row for every subtype present in ``val.jsonl``;
+    - Remaining slots stratified proportionally across remaining subtypes with UK/EN diversity.
+    """
+    by_subtype: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in val_rows:
+        st = str(row.get("subtype") or "")
+        if not st:
+            raise SplitIntegrityError(f"Val row {row.get('id')!r} missing subtype")
+        by_subtype[st].append(row)
+
+    if target_size > len(val_rows):
+        raise SplitIntegrityError(f"dev_v2 target_size ({target_size}) > val rows ({len(val_rows)})")
+    if target_size < len(by_subtype):
+        raise SplitIntegrityError(
+            f"dev_v2 target_size ({target_size}) < number of val subtypes ({len(by_subtype)})"
+        )
+
+    rng = random.Random(seed)
+    selected_ids: list[str] = []
+    selected_set: set[str] = set()
+
+    def _add(row: dict[str, Any]) -> None:
+        rid = str(row["id"])
+        if rid not in selected_set:
+            selected_ids.append(rid)
+            selected_set.add(rid)
+
+    # 1. Guest rows: take up to min_guest (or all available if fewer), preferring tool-bearing & UK/EN mix.
+    all_guest = sorted([r for r in val_rows if _is_guest_row(r)], key=lambda r: str(r["id"]))
+    guest_goal = min(min_guest, len(all_guest))
+    if len(all_guest) <= guest_goal:
+        for r in all_guest:
+            _add(r)
+    else:
+        with_tools = [r for r in all_guest if len(r.get("tools") or []) > 0]
+        without_tools = [r for r in all_guest if len(r.get("tools") or []) == 0]
+        rng.shuffle(with_tools)
+        rng.shuffle(without_tools)
+        for r in (with_tools + without_tools)[:guest_goal]:
+            _add(r)
+
+    # 2. Consent-off rows: ensure at least min(min_consent_off, total consent_off).
+    all_consent = sorted([r for r in val_rows if _is_consent_off_row(r)], key=lambda r: str(r["id"]))
+    consent_goal = min(min_consent_off, len(all_consent))
+    cur_consent = sum(1 for r in all_consent if str(r["id"]) in selected_set)
+    remaining_consent = [r for r in all_consent if str(r["id"]) not in selected_set]
+    if cur_consent + len(remaining_consent) <= consent_goal:
+        for r in remaining_consent:
+            _add(r)
+    elif cur_consent < consent_goal:
+        rng.shuffle(remaining_consent)
+        for r in remaining_consent[: consent_goal - cur_consent]:
+            _add(r)
+
+    # 3. Guarantee >= 1 row for every subtype present in val.jsonl.
+    covered_subtypes = {
+        str(r.get("subtype") or "") for r in val_rows if str(r["id"]) in selected_set
+    }
+    for st in sorted(by_subtype):
+        if st in covered_subtypes:
+            continue
+        pool = sorted(by_subtype[st], key=lambda r: str(r["id"]))
+        chosen = rng.choice(pool)
+        _add(chosen)
+        covered_subtypes.add(st)
+
+    if len(selected_ids) > target_size:
+        raise SplitIntegrityError(
+            f"dev_v2 target_size ({target_size}) too small for mandatory guest+consent+subtype coverage ({len(selected_ids)})"
+        )
+
+    # 4. Fill remaining slots proportionally across unselected rows by subtype (UK/EN diversity first).
+    rem_slots = target_size - len(selected_ids)
+    if rem_slots > 0:
+        rem_by_st: dict[str, list[dict[str, Any]]] = {}
+        for st in sorted(by_subtype):
+            pool = [
+                r
+                for r in sorted(by_subtype[st], key=lambda x: str(x["id"]))
+                if str(r["id"]) not in selected_set
+            ]
+            if pool:
+                rem_by_st[st] = pool
+        total_rem = sum(len(v) for v in rem_by_st.values())
+        quotas: dict[str, int] = {}
+        remainders: list[tuple[float, str]] = []
+        for st, pool in sorted(rem_by_st.items()):
+            exact = rem_slots * (len(pool) / total_rem)
+            base = min(len(pool), int(math.floor(exact)))
+            quotas[st] = base
+            remainders.append((exact - base, st))
+        assigned = sum(quotas.values())
+        if assigned < rem_slots:
+            remainders.sort(key=lambda x: (-x[0], x[1]))
+            idx = 0
+            while assigned < rem_slots:
+                _, st = remainders[idx % len(remainders)]
+                if quotas[st] < len(rem_by_st[st]):
+                    quotas[st] += 1
+                    assigned += 1
+                idx += 1
+        for st in sorted(rem_by_st):
+            q = quotas[st]
+            if q <= 0:
+                continue
+            pool = list(rem_by_st[st])
+            existing_langs = {
+                r.get("language")
+                for r in by_subtype[st]
+                if str(r["id"]) in selected_set
+            }
+            diff_lang = [r for r in pool if r.get("language") not in existing_langs]
+            same_lang = [r for r in pool if r.get("language") in existing_langs]
+            rng.shuffle(diff_lang)
+            rng.shuffle(same_lang)
+            for r in (diff_lang + same_lang)[:q]:
+                _add(r)
+
+    id_to_row = {str(r["id"]): r for r in val_rows}
+    selected_ids.sort(key=lambda rid: (str(id_to_row[rid].get("subtype") or ""), rid))
+    assert len(selected_ids) == target_size
+    return selected_ids
+
+
 def _canonical_subset_bytes(ids: Sequence[str], id_to_raw: dict[str, str]) -> bytes:
     lines: list[str] = []
     for rid in ids:
@@ -336,6 +489,81 @@ def build_splits_manifest(
     }
 
 
+def build_splits_manifest_v2(
+    train_jsonl: Path,
+    val_jsonl: Path,
+    *,
+    train_subset_size: int = TRAIN_SUBSET_SIZE,
+    dev_subset_size: int = DEV_SUBSET_V2_SIZE,
+    min_guest: int = DEV_V2_MIN_GUEST_ROWS,
+    min_consent_off: int = DEV_V2_MIN_CONSENT_OFF_ROWS,
+    seed: int = SPLIT_SEED,
+) -> dict[str, Any]:
+    """Build locked ``splits_manifest_v2.json`` keeping ``train_subset`` identical to v1
+    and expanding dev evaluation to ``dev_subset_v2`` (~60 rows, >=8 guest & >=8 consent_off
+    or all available in val.jsonl).
+    """
+    train_sha = sha256_file(train_jsonl)
+    val_sha = sha256_file(val_jsonl)
+    train_rows, train_raw = _load_raw_indexed_jsonl(train_jsonl)
+    val_rows, val_raw = _load_raw_indexed_jsonl(val_jsonl)
+
+    if set(train_raw.keys()) & set(val_raw.keys()):
+        raise SplitIntegrityError("Source train.jsonl and val.jsonl share overlapping record IDs!")
+
+    train_ids = _select_stratified_train_ids(train_rows, target_size=train_subset_size, seed=seed)
+    dev_v2_ids = _select_stratified_dev_v2_ids(
+        val_rows,
+        target_size=dev_subset_size,
+        min_guest=min_guest,
+        min_consent_off=min_consent_off,
+        seed=seed + 2,
+    )
+
+    train_sub_bytes = _canonical_subset_bytes(train_ids, train_raw)
+    dev_v2_bytes = _canonical_subset_bytes(dev_v2_ids, val_raw)
+
+    id_to_train = {str(r["id"]): r for r in train_rows}
+    id_to_val = {str(r["id"]): r for r in val_rows}
+    train_st_counts = Counter(str(id_to_train[rid]["subtype"]) for rid in train_ids)
+
+    return {
+        "schema_version": 2,
+        "dev_subset_version": "dev_subset_v2",
+        "split_seed": seed,
+        "dev_v2_seed": seed + 2,
+        "fixed_eval_max_seq_len": FIXED_EVAL_MAX_SEQ_LEN,
+        "source": {
+            "train.jsonl": {
+                "sha256": train_sha,
+                "lines": len(train_rows),
+                "bytes": train_jsonl.stat().st_size,
+            },
+            "val.jsonl": {
+                "sha256": val_sha,
+                "lines": len(val_rows),
+                "bytes": val_jsonl.stat().st_size,
+            },
+        },
+        "train_subset": {
+            "count": len(train_ids),
+            "sha256": sha256_bytes(train_sub_bytes),
+            "bytes": len(train_sub_bytes),
+            "subtypes_covered": len(train_st_counts),
+            "subtype_counts": dict(sorted(train_st_counts.items())),
+            "ids": train_ids,
+        },
+        "dev_subset_v2": {
+            **_summarize_dev_coverage(dev_v2_ids, id_to_val),
+            "min_guest_target": min_guest,
+            "min_consent_off_target": min_consent_off,
+            "sha256": sha256_bytes(dev_v2_bytes),
+            "bytes": len(dev_v2_bytes),
+            "ids": dev_v2_ids,
+        },
+    }
+
+
 def materialize_and_verify_splits(
     train_jsonl: Path,
     val_jsonl: Path,
@@ -370,18 +598,19 @@ def materialize_and_verify_splits(
         raise SplitIntegrityError("Train/val ID overlap detected!")
 
     train_sub_meta = manifest["train_subset"]
-    dev_sub_meta = manifest["dev_subset"]
+    dev_key = "dev_subset_v2" if "dev_subset_v2" in manifest else "dev_subset"
+    dev_sub_meta = manifest[dev_key]
     train_ids: list[str] = list(train_sub_meta["ids"])
     dev_ids: list[str] = list(dev_sub_meta["ids"])
 
     if len(set(train_ids)) != len(train_ids):
         raise SplitIntegrityError("Duplicate IDs in manifest train_subset")
     if len(set(dev_ids)) != len(dev_ids):
-        raise SplitIntegrityError("Duplicate IDs in manifest dev_subset")
+        raise SplitIntegrityError(f"Duplicate IDs in manifest {dev_key}")
     if set(train_ids) & set(val_raw.keys()):
         raise SplitIntegrityError("train_subset leaks IDs from val.jsonl!")
     if not set(dev_ids).issubset(set(val_raw.keys())):
-        raise SplitIntegrityError("dev_subset contains IDs outside val.jsonl!")
+        raise SplitIntegrityError(f"{dev_key} contains IDs outside val.jsonl!")
 
     train_sub_bytes = _canonical_subset_bytes(train_ids, train_raw)
     dev_sub_bytes = _canonical_subset_bytes(dev_ids, val_raw)
@@ -394,18 +623,19 @@ def materialize_and_verify_splits(
         )
     if got_dev_sub_sha != dev_sub_meta["sha256"]:
         raise SplitIntegrityError(
-            f"dev_subset SHA-256 mismatch: manifest={dev_sub_meta['sha256']}, actual={got_dev_sub_sha}"
+            f"{dev_key} SHA-256 mismatch: manifest={dev_sub_meta['sha256']}, actual={got_dev_sub_sha}"
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     train_sub_path = out_dir / "train_subset.jsonl"
-    dev_sub_path = out_dir / "dev_40.jsonl"
+    dev_sub_path = out_dir / ("dev_subset_v2.jsonl" if dev_key == "dev_subset_v2" else "dev_40.jsonl")
     train_sub_path.write_bytes(train_sub_bytes)
     dev_sub_path.write_bytes(dev_sub_bytes)
 
     return {
         "train_subset_path": train_sub_path,
         "dev_subset_path": dev_sub_path,
+        "dev_subset_version": dev_key,
         "val_full_path": val_jsonl,
         "verified_hashes": {
             "source_train_sha256": src["train.jsonl"]["sha256"],
@@ -566,35 +796,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build or verify Capri autoresearch splits manifest.")
     parser.add_argument("--train-jsonl", required=True, type=Path)
     parser.add_argument("--val-jsonl", required=True, type=Path)
-    parser.add_argument("--manifest-out", type=Path, default=DEFAULT_SPLITS_MANIFEST)
+    parser.add_argument("--manifest-out", type=Path, default=None)
+    parser.add_argument("--v2", action="store_true", help="Build dev_subset_v2 manifest (~60 rows).")
     parser.add_argument("--verify-out-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    manifest_out = args.manifest_out or (DEFAULT_SPLITS_MANIFEST_V2 if args.v2 else DEFAULT_SPLITS_MANIFEST)
 
     if args.verify_out_dir is not None:
         info = materialize_and_verify_splits(
             args.train_jsonl,
             args.val_jsonl,
             args.verify_out_dir,
-            manifest_path=args.manifest_out,
+            manifest_path=manifest_out,
         )
         print(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in info.items()}, indent=2))
         return 0
 
-    manifest = build_splits_manifest(args.train_jsonl, args.val_jsonl)
-    args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
-    args.manifest_out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest = (
+        build_splits_manifest_v2(args.train_jsonl, args.val_jsonl)
+        if args.v2
+        else build_splits_manifest(args.train_jsonl, args.val_jsonl)
+    )
+    dev_key = "dev_subset_v2" if "dev_subset_v2" in manifest else "dev_subset"
+    manifest_out.parent.mkdir(parents=True, exist_ok=True)
+    manifest_out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
         json.dumps(
             {
-                "manifest_out": str(args.manifest_out),
+                "manifest_out": str(manifest_out),
+                "dev_subset_version": dev_key,
                 "train_subset_count": manifest["train_subset"]["count"],
                 "train_subset_sha256": manifest["train_subset"]["sha256"],
-                "dev_subset_count": manifest["dev_subset"]["count"],
-                "dev_subset_sha256": manifest["dev_subset"]["sha256"],
-                "dev_subtypes_covered": manifest["dev_subset"]["subtypes_covered"],
-                "dev_consent_off_rows": manifest["dev_subset"]["consent_off_rows"],
-                "dev_guest_rows": manifest["dev_subset"]["guest_rows"],
-                "dev_guest_with_tools_rows": manifest["dev_subset"]["guest_with_tools_rows"],
+                "dev_subset_count": manifest[dev_key]["count"],
+                "dev_subset_sha256": manifest[dev_key]["sha256"],
+                "dev_subtypes_covered": manifest[dev_key]["subtypes_covered"],
+                "dev_consent_off_rows": manifest[dev_key]["consent_off_rows"],
+                "dev_guest_rows": manifest[dev_key]["guest_rows"],
+                "dev_guest_with_tools_rows": manifest[dev_key]["guest_with_tools_rows"],
             },
             indent=2,
         )

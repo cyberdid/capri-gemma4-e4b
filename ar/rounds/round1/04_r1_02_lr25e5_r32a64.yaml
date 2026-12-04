@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r1_02_lr25e5_r32a64"
+description: "Round 1 variant 02 (order 4/8): combine Round 0 top two winners (lr=2.5e-4 + LoRA r=32/alpha=64, scale=2.0)."
+hypothesis: "Both lr=2.5e-4 (+0.107) and r=32/alpha=64 (+0.091) independently improved eval_loss (-0.048) and behavior in Round 0; combining them should yield additive gains in tool/language accuracy and eval_loss."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00025
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

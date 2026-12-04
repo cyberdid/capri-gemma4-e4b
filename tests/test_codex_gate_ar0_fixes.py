@@ -283,16 +283,17 @@ sys.exit(0)
     )
     colab_bin.chmod(colab_bin.stat().st_mode | stat.S_IXUSR)
 
-    # (a) Non-L4 GPU order MUST be refused before colab new!
+    # (a) Unsupported GPU tier (T4) MUST be refused before colab new!
     r_gpu = subprocess.run(
         ["bash", str(LAUNCHER)],
-        env={**env, "COLAB_BIN": str(colab_bin), "CAPRI_GPU_ORDER": "A100 L4", "AR_SCENARIO": "graceful_17"},
+        env={**env, "COLAB_BIN": str(colab_bin), "CAPRI_GPU_ORDER": "T4", "AR_SCENARIO": "graceful_17"},
         capture_output=True,
         text=True,
         timeout=15,
     )
     assert r_gpu.returncode != 0
-    assert "L4" in (r_gpu.stdout + r_gpu.stderr)
+    assert not calls_log.exists()
+    assert "H100 A100 L4" in (r_gpu.stdout + r_gpu.stderr)
 
     # (b) Spent = 17.10 CU MUST trigger GRACEFUL_EXPORT_STOP (<= 17.0 CU)!
     calls_log.unlink(missing_ok=True)
@@ -418,7 +419,7 @@ def test_p0_3_fixed_lr_horizon_per_step_log_and_incomplete_on_deadline(tmp_path:
 
 @pytest.mark.skipif(not (LOCAL_STAGE_B_DIR / "val.jsonl").is_file(), reason="Stage B snapshot missing")
 def test_p0_4_scorer_v2_mutations_and_disqualification(tmp_path: Path) -> None:
-    assert score.SCORE_FORMULA_VERSION == "v2"
+    assert score.SCORE_FORMULA_VERSION == "v3"
 
     split_info = splits.materialize_and_verify_splits(
         LOCAL_STAGE_B_DIR / "train.jsonl",
@@ -929,7 +930,7 @@ def test_p1_private_payload_sanitization_vram_telemetry_and_tokenizer_tamper(tmp
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     res = json.loads((out_dir / "trial_result.json").read_text(encoding="utf-8"))
-    assert res["formula_version"] == "v2"
+    assert res["formula_version"] == "v3"
     assert "details" not in res["metrics"], "Per-row details belong only in private dev_predictions.json!"
     assert "predictions" not in res
     vram = res["training"]["vram_telemetry"]

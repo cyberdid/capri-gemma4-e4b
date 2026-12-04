@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r1_01_lr25e5"
+description: "Round 1 variant 01 (order 3/8): Round 0 best recipe (lr=2.5e-4, all-linear r=16/alpha=32) re-evaluated on dev_subset_v2."
+hypothesis: "r0_01_lr_25e5 achieved +0.107 score over baseline in Round 0; re-measuring on dev_subset_v2 establishes the single-factor lr=2.5e-4 benchmark."
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: "all_linear"
+optimization:
+  lr: 0.00025
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

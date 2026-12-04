@@ -652,8 +652,8 @@ sys.exit(0)
 
 
 def test_ar1_item4_deadline_3000s_3cu_rate_and_alloc_epoch_budget_accounting() -> None:
-    assert run_trial.DEFAULT_TRIAL_DEADLINE_SEC == 3000.0
-    assert colab_queue_driver.DEFAULT_TRIAL_DEADLINE_SEC == 3000.0
+    assert run_trial.DEFAULT_TRIAL_DEADLINE_SEC == 4200.0
+    assert colab_queue_driver.DEFAULT_TRIAL_DEADLINE_SEC == 4200.0
     assert colab_queue_driver.estimate_cu_rate_for_gpu("NVIDIA L4") == pytest.approx(3.0)
     assert colab_queue_driver.DEFAULT_EST_TRIAL_CU == pytest.approx(2.5)
     assert colab_queue_driver.DEFAULT_STOP_RESERVE_CU == pytest.approx(0.5)
