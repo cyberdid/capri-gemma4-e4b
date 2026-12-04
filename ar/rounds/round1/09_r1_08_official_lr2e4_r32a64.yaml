@@ -1,0 +1,18 @@
+schema_version: 1
+recipe_id: "r1_08_official_lr2e4_r32a64"
+description: "Round 1 variant 08 (order 9/9): official Gemma tool-use tuning recommendation (gemma.ai/tuning: lr=2e-4, r=32, alpha=64, dropout=0.0, all_linear)."
+hypothesis: "Official Gemma tool-use QLoRA settings (lr=2e-4, r=32/alpha=64, zero LoRA dropout on all-linear LM-only modules) provide a clean benchmark against our higher-LR (2.5e-4/3.5e-4) and subtype-reweighted variants."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.0
+  target_modules: "all_linear"
+optimization:
+  lr: 0.0002
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}

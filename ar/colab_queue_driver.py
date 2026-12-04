@@ -85,8 +85,8 @@ DEFAULT_FIXED_STEPS = 16
 DEFAULT_TRIAL_DEADLINE_SEC = 4200.0  # 70 min covering train + eval + dev gen + upload
 DEFAULT_IDLE_TIMEOUT_SEC = 600.0  # 10 minutes
 DEFAULT_POLL_INTERVAL_SEC = 30.0
-DEFAULT_BUDGET_LIMIT_CU = 20.0
-DEFAULT_GRACEFUL_STOP_CU = 17.0
+DEFAULT_BUDGET_LIMIT_CU = 60.0
+DEFAULT_GRACEFUL_STOP_CU = 55.0
 DEFAULT_EST_TRIAL_CU = 2.5  # Conservative 50-min trial at 3.0 CU/hr = 2.50 CU
 DEFAULT_STOP_RESERVE_CU = 0.5  # 10-min reserve at 3.0 CU/hr = 0.50 CU
 
@@ -938,8 +938,7 @@ def _build_round_summary(
 
     noise_pair_details: list[dict[str, Any]] = []
     valid_noise_diffs: list[float] = []
-    all_baseline_pairs_ok = True
-    baseline_pairs_count = 0
+    invalid_noise_pairs: list[str] = []
     replica_recipe_ids_set: set[str] = {baseline_replica_recipe_id} if baseline_replica_recipe_id else set()
 
     for ref_id, r_id in parsed_pairs:
@@ -958,12 +957,10 @@ def _build_round_summary(
         )
         pair_ok = (ref_s is not None) and (rep_s is not None)
         diff_val = round(abs(ref_s - rep_s), 6) if pair_ok else None
-        if ref_id == baseline_recipe_id:
-            baseline_pairs_count += 1
-            if not pair_ok:
-                all_baseline_pairs_ok = False
         if pair_ok and diff_val is not None:
             valid_noise_diffs.append(diff_val)
+        else:
+            invalid_noise_pairs.append(f"{ref_id}:{r_id}")
         noise_pair_details.append(
             {
                 "ref_recipe_id": ref_id,
@@ -975,8 +972,10 @@ def _build_round_summary(
             }
         )
 
-    if baseline_pairs_count > 0:
-        replica_ok = all_baseline_pairs_ok and len(valid_noise_diffs) > 0
+    if parsed_pairs:
+        # Fail-closed: EVERY configured noise calibration pair (e.g. BOTH 00:06 AND 03:07)
+        # MUST be OK & non-disqualified — NEVER select a winner from a single partial pair!
+        replica_ok = (len(invalid_noise_pairs) == 0) and (len(valid_noise_diffs) == len(parsed_pairs))
     else:
         replica_ok = (rep_rec is not None) and (eff_rep_score is not None)
         if replica_ok and eff_base_score is not None and eff_rep_score is not None:
@@ -996,7 +995,10 @@ def _build_round_summary(
     if not baseline_ok:
         winner_reason = f"missing_or_invalid_baseline:{baseline_recipe_id}"
     elif not replica_ok:
-        winner_reason = f"missing_or_invalid_baseline_replica:{baseline_replica_recipe_id}"
+        if invalid_noise_pairs:
+            winner_reason = f"missing_or_invalid_noise_replica_pair:{','.join(invalid_noise_pairs)}"
+        else:
+            winner_reason = f"missing_or_invalid_baseline_replica:{baseline_replica_recipe_id}"
     else:
         winner = baseline_recipe_id
         winner_score = eff_base_score
@@ -2044,6 +2046,9 @@ def run_queue_loop(
             disq_reasons = list(metrics.get("disqualification_reasons") or [])
             effective_score = 0.0 if disqualified else float(metrics.get("effective_score", score_val))
 
+            configured_replica_ids = {
+                r_id for _, r_id in parse_noise_replica_pairs(noise_replica_pairs)
+            }
             if disqualified:
                 trials_disqualified += 1
                 decision = "disqualified"
@@ -2063,39 +2068,27 @@ def run_queue_loop(
                 replica_attempt_id = attempt_id
                 nf = abs(baseline_score - score_val) if baseline_score is not None else None
                 reason = (
-                    f"baseline_noise_replica(noise_floor={nf:.6f})"
+                    f"baseline_noise_replica(delta={nf:.6f})"
                     if nf is not None
                     else "baseline_noise_replica(missing_baseline)"
                 )
+            elif recipe.recipe_id in configured_replica_ids or recipe.replica_of is not None:
+                decision = "noise_replica"
+                reason = f"noise_replica_of:{recipe.replica_of or 'configured_pair'}"
             elif baseline_score is None:
-                decision = "pending_baseline"
-                reason = "completed_before_verified_baseline"
-            elif replica_score is None:
-                # Never mark keep before replica 05 calibrates noise floor!
-                decision = "pending_replica_calibration"
-                reason = f"awaiting_baseline_replica:{baseline_replica_recipe_id}"
+                decision = "provisional"
+                reason = "provisional_completed_before_verified_baseline"
             else:
-                verdict = evaluate_round_keep_decision(
-                    candidate_score=score_val,
-                    baseline_score=baseline_score,
-                    replica_score=replica_score,
-                    disqualified=False,
+                # Authoritative keep/winner decisions are computed ONLY in round_summary.json
+                # once ALL noise calibration pairs finish; ledger records provisional only!
+                decision = "provisional"
+                reason = (
+                    f"provisional_awaiting_round_summary"
+                    f"(delta_vs_baseline={score_val - baseline_score:+.6f})"
                 )
-                if verdict["keep"]:
-                    decision = "keep"
-                    reason = (
-                        f"improved_over_baseline_by_{verdict['delta']:+.6f}"
-                        f"(noise_floor={verdict['noise_floor']:.6f})"
-                    )
-                    if best_score is None or score_val > best_score:
-                        best_score = score_val
-                        best_recipe_id = recipe.recipe_id
-                else:
-                    decision = "discard"
-                    reason = (
-                        f"not_above_noise_band(delta={verdict['delta']:+.6f},"
-                        f"noise_floor={verdict['noise_floor']:.6f})"
-                    )
+                if best_score is None or score_val > best_score:
+                    best_score = score_val
+                    best_recipe_id = recipe.recipe_id
 
             completed_recipe_ids.add(recipe.recipe_id)
             completed_id_to_hash[recipe.recipe_id] = recipe.recipe_hash

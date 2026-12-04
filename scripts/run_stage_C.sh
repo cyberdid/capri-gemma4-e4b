@@ -54,6 +54,7 @@ AR_FIXED_STEPS="${CAPRI_AR_FIXED_STEPS:-16}"
 AR_TRIAL_DEADLINE_SEC="${CAPRI_AR_TRIAL_DEADLINE_SEC:-4200}"
 AR_IDLE_TIMEOUT_SEC="${CAPRI_AR_IDLE_TIMEOUT_SEC:-600}"
 AR_POLL_INTERVAL_SEC="${CAPRI_AR_POLL_INTERVAL_SEC:-30}"
+AR_EST_TRIAL_CU_OVERRIDE="${CAPRI_AR_EST_TRIAL_CU:-}"
 AR_EST_TRIAL_CU="${CAPRI_AR_EST_TRIAL_CU:-2.5}"
 AR_STOP_RESERVE_CU="${CAPRI_AR_STOP_RESERVE_CU:-0.5}"
 AR_PRIVATE_GCS_PREFIX="${CAPRI_AR_PRIVATE_GCS_PREFIX:-}"
@@ -63,24 +64,28 @@ RESUME_LOCAL_DIR="${CAPRI_RESUME_LOCAL_DIR:-}"
 NO_REDUCE_MAX_STEPS="${CAPRI_NO_REDUCE_MAX_STEPS:-0}"
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-autoresearch_${RUN_NAME}}"
-  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-45.0}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-60.0}"
   if [[ -n "${CAPRI_GRACEFUL_STOP_CU:-}" ]]; then
     GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU}"
   elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= 20.0 else 1)" "${BUDGET_LIMIT_CU}" 2>/dev/null; then
     GRACEFUL_STOP_CU="17.0"
   else
-    GRACEFUL_STOP_CU="38.0"
+    GRACEFUL_STOP_CU="55.0"
   fi
   if [[ -n "${CAPRI_HARD_STOP_CU:-}" ]]; then
     HARD_STOP_CU="${CAPRI_HARD_STOP_CU}"
   elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= 20.0 else 1)" "${BUDGET_LIMIT_CU}" 2>/dev/null; then
     HARD_STOP_CU="18.5"
   else
-    HARD_STOP_CU="42.0"
+    HARD_STOP_CU="58.0"
   fi
-  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-33000}"
-  WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-32400}"
-  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-70.0}"
+  AR_N_TRIALS="$(python3 -c 'import sys; print(max(1, len([x.strip() for x in sys.argv[1].split(",") if x.strip()])))' "${AR_EXPECTED_RECIPE_IDS}")"
+  AR_MIN_WALL_SEC=$(( AR_N_TRIALS * AR_TRIAL_DEADLINE_SEC + 1800 ))
+  WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-${AR_MIN_WALL_SEC}}"
+  ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-$(( AR_MIN_WALL_SEC + 600 ))}"
+  # Autoresearch graceful stop only needs clean step abort + artifact upload + session stop (~15 min),
+  # NOT a 70-min Stage C GGUF export — prevents H100 (13 CU/hr) from reserving 15+ CU and stopping early!
+  EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-15.0}"
 elif [[ -n "${RESUME_FROM_GCS}" ]]; then
   NO_REDUCE_MAX_STEPS="1"
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C_${RUN_NAME}}"
@@ -365,6 +370,15 @@ min_required_cu_for_gpu() {
     H100*) echo "5.5" ;;
     A100*) echo "5.0" ;;
     *)     echo "2.5" ;;
+  esac
+}
+
+est_trial_cu_for_gpu() {
+  local gpu="$1"
+  case "${gpu^^}" in
+    H100*) echo "4.5" ;;
+    A100*) echo "3.2" ;;
+    *)     echo "3.0" ;;
   esac
 }
 
@@ -938,6 +952,11 @@ for idx in "${!GPU_TIERS[@]}"; do
   EXPORT_RESERVE="$(export_reserve_for_gpu "${GPU_TYPE}")"
   DEFAULT_CU_RATE="$(default_cu_rate_for_gpu "${GPU_TYPE}")"
   MIN_REQUIRED_CU="$(min_required_cu_for_gpu "${GPU_TYPE}")"
+  if [[ -n "${AR_EST_TRIAL_CU_OVERRIDE}" ]]; then
+    AR_EST_TRIAL_CU="${AR_EST_TRIAL_CU_OVERRIDE}"
+  else
+    AR_EST_TRIAL_CU="$(est_trial_cu_for_gpu "${GPU_TYPE}")"
+  fi
   if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
     TIER_STATUS_GCS_URI="${GCS_ROOT}/autoresearch/status_${RUN_ATTEMPT_ID}_${GPU_TYPE,,}_tier$((idx+1)).json"
   else

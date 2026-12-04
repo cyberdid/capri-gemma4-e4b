@@ -701,7 +701,7 @@ def test_queue_driver_processes_valid_and_invalid_recipes_and_exits_on_idle_and_
     assert ledger_lines[0]["hf_model_revision"] == "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
     assert isinstance(ledger_lines[0]["code_manifest_sha256"], str) and len(ledger_lines[0]["code_manifest_sha256"]) == 64
     assert ledger_lines[1]["decision"] == "invalid_recipe"
-    assert ledger_lines[2]["decision"] == "pending_replica_calibration"
+    assert ledger_lines[2]["decision"] == "provisional"
     assert ledger_lines[3]["decision"] == "invalid_recipe"
     assert "duplicate_recipe_id" in ledger_lines[3]["reason"]
     assert ledger_lines[4]["decision"] == "rejected_unexpected_recipe"

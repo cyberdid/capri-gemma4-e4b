@@ -418,7 +418,7 @@ def test_driver_records_gpu_type_in_ledger_and_rejects_cross_gpu_round_mixing() 
 def test_round1_recipes_order_schema_and_seeds() -> None:
     assert ROUND1_DIR.is_dir(), "ar/rounds/round1/ directory must exist!"
     files = sorted(ROUND1_DIR.glob("*.yaml"))
-    assert len(files) == 8, f"Expected 8 Round 1 recipes, got {[f.name for f in files]}"
+    assert len(files) == 9, f"Expected 9 Round 1 recipes, got {[f.name for f in files]}"
 
     recipes = [recipe_schema.validate_recipe_file(f) for f in files]
     ids_in_order = [r.recipe_id for r in recipes]
@@ -431,6 +431,7 @@ def test_round1_recipes_order_schema_and_seeds() -> None:
         "r1_07_replica_best_seed2",
         "r1_04_lr35e5",
         "r1_05_lr35e5_r32a64_subtypes",
+        "r1_08_official_lr2e4_r32a64",
     ]
     by_id = {r.recipe_id: r for r in recipes}
 
