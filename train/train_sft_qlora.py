@@ -126,6 +126,10 @@ class SFTTrainConfig:
     lr_scheduler_type: str = "cosine"
     subtype_weights: dict[str, float] | None = None
     multiturn_weight: float = 1.0
+    model_revision: str | None = None
+    pin_qlora_profile: bool = False
+    allow_resume: bool = True
+    require_full_epochs_for_export: bool = False
 
 
 def parse_target_modules(raw: str | None) -> list[str] | str | None:
@@ -155,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BASE_MODEL,
         help=f"HF model ID or local path (default: {DEFAULT_BASE_MODEL}). "
         "Also supports nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16.",
+    )
+    parser.add_argument(
+        "--model-revision",
+        default=None,
+        help="Optional pinned Hugging Face revision SHA for base model & tokenizer.",
     )
     parser.add_argument(
         "--train-file",
@@ -247,6 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-select BF16 vs 4-bit, gradient checkpointing, bs/ga (batch_eff=16), and optimizer from detected GPU VRAM.",
     )
     parser.add_argument(
+        "--pin-qlora-profile",
+        action="store_true",
+        help="Keep NF4 4-bit QLoRA + paged_adamw_8bit across ALL GPU tiers (H100/A100/L4) even when --auto-gpu-profile is set.",
+    )
+    parser.add_argument(
         "--no-4bit",
         action="store_true",
         help="Train LoRA on pure BF16 base weights instead of 4-bit NF4 QLoRA (faster on A100/H100).",
@@ -300,6 +314,8 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
     # Two-pass parse so JSON --config supplies defaults while explicit CLI flags win
     pre_args, _ = parser.parse_known_args(argv)
     cfg_subtype_weights: dict[str, float] | None = None
+    cfg_allow_resume = True
+    cfg_require_full_epochs = False
     if pre_args.config:
         cfg_data = json.loads(Path(pre_args.config).read_text(encoding="utf-8"))
         if not isinstance(cfg_data, dict):
@@ -315,6 +331,10 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
                 defaults_to_set["no_4bit"] = not bool(v)
             elif k == "gradient_checkpointing":
                 defaults_to_set["no_gradient_checkpointing"] = not bool(v)
+            elif k == "allow_resume":
+                cfg_allow_resume = bool(v)
+            elif k == "require_full_epochs_for_export":
+                cfg_require_full_epochs = bool(v)
             elif k == "subtype_weights":
                 if v is not None:
                     if not isinstance(v, dict):
@@ -347,7 +367,13 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         raise ValueError(
             f"--resume-from-checkpoint must be a local checkpoint directory path, not a gs:// URI: {resume_ckpt}"
         )
-    no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_ckpt)
+    if resume_ckpt and not cfg_allow_resume:
+        raise ValueError(
+            f"Config {pre_args.config!r} forbids resume (allow_resume=false); refusing --resume-from-checkpoint={resume_ckpt!r}."
+        )
+    no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_ckpt) or cfg_require_full_epochs
+    model_rev_raw = str(args.model_revision).strip() if args.model_revision else None
+    model_rev = model_rev_raw or None
 
     return SFTTrainConfig(
         base_model=args.base_model,
@@ -394,6 +420,10 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         lr_scheduler_type=str(args.lr_scheduler_type),
         subtype_weights=resolved_subtype_weights,
         multiturn_weight=float(args.multiturn_weight),
+        model_revision=model_rev,
+        pin_qlora_profile=bool(args.pin_qlora_profile),
+        allow_resume=cfg_allow_resume,
+        require_full_epochs_for_export=cfg_require_full_epochs,
     )
 
 
@@ -1293,26 +1323,26 @@ def resolve_gpu_training_profile(
     vram_gib: float,
     *,
     batch_eff: int = 16,
+    pin_qlora_profile: bool = False,
 ) -> dict[str, Any]:
     """Select quality-preserving speed profile (BF16 vs 4-bit, GC, bs/ga) for the detected GPU.
 
     Preserves ``batch_size * grad_accum == batch_eff`` across all GPU tiers and NEVER drops data.
+    When ``pin_qlora_profile=True``, pins NF4 4-bit QLoRA + ``paged_adamw_8bit`` on EVERY GPU
+    tier (H100/A100/L4) so tuned hyperparameters transfer without optimizer/quantization drift.
     """
     upper = (gpu_name or "").upper()
     if "H100" in upper and vram_gib >= 70.0:
-        bs = min(4, batch_eff) if batch_eff % 4 == 0 else min(2, batch_eff)
-        # 80 GB comfortably fits BF16 Gemma 4 E4B (15.9 GiB) + bs=2 without GC (~49 GiB peak);
-        # keep bs=2, ga=8 so 4,625..6,144-tok batches have >= 25 GiB headroom with GC disabled!
         bs = 2 if batch_eff % 2 == 0 else 1
         return {
             "tier": "H100_80GB",
-            "load_in_4bit": False,
+            "load_in_4bit": bool(pin_qlora_profile),
             "gradient_checkpointing": False,
             "batch_size": bs,
             "grad_accum": max(1, batch_eff // bs),
             "eval_batch_size": 4,
             "group_by_length": True,
-            "optim": "adamw_torch_fused",
+            "optim": "paged_adamw_8bit" if pin_qlora_profile else "adamw_torch_fused",
             "est_cu_per_hour": 15.5,
             "export_reserve_cu": 2.5,
             "est_export_hours": 0.12,
@@ -1321,13 +1351,13 @@ def resolve_gpu_training_profile(
         bs = 2 if batch_eff % 2 == 0 else 1
         return {
             "tier": "A100_80GB",
-            "load_in_4bit": False,
+            "load_in_4bit": bool(pin_qlora_profile),
             "gradient_checkpointing": False,
             "batch_size": bs,
             "grad_accum": max(1, batch_eff // bs),
             "eval_batch_size": 4,
             "group_by_length": True,
-            "optim": "adamw_torch_fused",
+            "optim": "paged_adamw_8bit" if pin_qlora_profile else "adamw_torch_fused",
             "est_cu_per_hour": 13.0,
             "export_reserve_cu": 2.5,
             "est_export_hours": 0.15,
@@ -1336,7 +1366,7 @@ def resolve_gpu_training_profile(
         bs = 2 if batch_eff % 2 == 0 else 1
         return {
             "tier": "A100_40GB",
-            "load_in_4bit": False,
+            "load_in_4bit": bool(pin_qlora_profile),
             "gradient_checkpointing": True,
             "batch_size": bs,
             "grad_accum": max(1, batch_eff // bs),
@@ -2499,7 +2529,11 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         resolve_input_file(cfg.val_file, cache_dir, cfg.gcs_uri) if cfg.val_file else None
     )
 
-    processor = AutoProcessor.from_pretrained(cfg.base_model)
+    hf_rev_kwargs: dict[str, Any] = {}
+    if cfg.model_revision and not Path(cfg.base_model).exists():
+        hf_rev_kwargs["revision"] = cfg.model_revision
+
+    processor = AutoProcessor.from_pretrained(cfg.base_model, **hf_rev_kwargs)
     tokenizer = getattr(processor, "tokenizer", processor)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -2515,7 +2549,12 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         vram_gib = 0.0
 
     batch_eff = max(1, cfg.batch_size * cfg.grad_accum)
-    gpu_profile = resolve_gpu_training_profile(gpu_name, vram_gib, batch_eff=batch_eff)
+    gpu_profile = resolve_gpu_training_profile(
+        gpu_name,
+        vram_gib,
+        batch_eff=batch_eff,
+        pin_qlora_profile=cfg.pin_qlora_profile,
+    )
     if resume_ckpt_meta is not None:
         locked_profile = resolve_resume_training_profile(resume_ckpt_meta, cfg, gpu_profile)
         eff_load_in_4bit = bool(locked_profile["load_in_4bit"])
@@ -2526,7 +2565,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         eff_group_by_len = bool(locked_profile["group_by_length"])
         eff_optim = str(locked_profile["optim"])
         gpu_cu_per_hour = float(locked_profile["est_cu_per_hour"])
-        eff_export_reserve = float(locked_profile["export_reserve_cu"])
+        eff_export_reserve = max(float(cfg.export_reserve_cu), float(locked_profile["export_reserve_cu"]))
         eff_export_hours = float(locked_profile["est_export_hours"])
         print(
             f"[RESUME_PROFILE_LOCKED] checkpoint={resume_ckpt_path} start_step={resume_start_step} "
@@ -2543,10 +2582,10 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         eff_group_by_len = bool(gpu_profile["group_by_length"])
         eff_optim = str(gpu_profile["optim"])
         gpu_cu_per_hour = float(gpu_profile["est_cu_per_hour"])
-        eff_export_reserve = float(gpu_profile["export_reserve_cu"])
+        eff_export_reserve = max(float(cfg.export_reserve_cu), float(gpu_profile["export_reserve_cu"]))
         eff_export_hours = float(gpu_profile["est_export_hours"])
     else:
-        eff_load_in_4bit = bool(cfg.load_in_4bit)
+        eff_load_in_4bit = True if cfg.pin_qlora_profile else bool(cfg.load_in_4bit)
         eff_gc = bool(cfg.gradient_checkpointing)
         eff_bs = int(cfg.batch_size)
         eff_ga = int(cfg.grad_accum)
@@ -2583,6 +2622,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     load_kwargs: dict[str, Any] = {
         "device_map": "auto",
         "dtype": torch.bfloat16,
+        **hf_rev_kwargs,
     }
     if bnb_config is not None:
         load_kwargs["quantization_config"] = bnb_config
@@ -2599,7 +2639,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
             f"[ATTN] Direct dict attn_implementation failed ({exc}); "
             "falling back to per-subconfig AutoConfig override."
         )
-        model_cfg = AutoConfig.from_pretrained(cfg.base_model)
+        model_cfg = AutoConfig.from_pretrained(cfg.base_model, **hf_rev_kwargs)
         for sub_name, sub_attn in resolved_attn.items():
             sub_cfg = getattr(model_cfg, sub_name, None)
             if sub_cfg is not None:
@@ -2922,12 +2962,29 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         if "eval_loss" in e and "step" in e
     ]
 
+    raw_epoch = getattr(trainer.state, "epoch", None)
+    completed_epochs = (
+        round(float(raw_epoch), 6)
+        if raw_epoch is not None and not isinstance(raw_epoch, bool)
+        else round(global_steps / max(1, steps_per_epoch), 6)
+    )
+    completed_full_epochs = bool(
+        (not stop_file_triggered["flag"])
+        and global_steps >= planned_total_steps
+        and completed_epochs + 1e-3 >= float(cfg.epochs)
+    )
+
     manifest = {
         "stage": "sft_qlora",
         "run_name": cfg.run_name,
         "base_model": cfg.base_model,
+        "model_revision": cfg.model_revision,
         "train_examples": len(train_dataset),
         "eval_examples": len(eval_dataset) if eval_dataset is not None else 0,
+        "planned_total_steps": planned_total_steps,
+        "target_epochs": float(cfg.epochs),
+        "completed_epochs": completed_epochs,
+        "completed_full_epochs": completed_full_epochs,
         "train_mask_stats": train_mask_stats,
         "eval_mask_stats": eval_mask_stats,
         "resolved_attn": actual_attn,

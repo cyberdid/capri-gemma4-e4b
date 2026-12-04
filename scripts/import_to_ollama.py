@@ -622,6 +622,55 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp_p, path)
 
 
+def extract_stops_from_modelfile(modelfile_path: Path) -> list[str]:
+    """Extract ordered ``PARAMETER stop ...`` tokens from an exported Ollama Modelfile."""
+    if not modelfile_path.is_file():
+        raise FileNotFoundError(f"Modelfile not found: {modelfile_path}")
+    stops: list[str] = []
+    for raw_line in modelfile_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        directive = line.split()[0].upper()
+        if directive in FORBIDDEN_MODELFILE_DIRECTIVES:
+            raise ValueError(f"Exported Modelfile contains forbidden directive {directive}: {modelfile_path}")
+        m = re.match(r'^PARAMETER\s+stop\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))\s*$', line, re.IGNORECASE)
+        if m:
+            tok = m.group(1) or m.group(2) or m.group(3)
+            if tok and tok not in stops:
+                stops.append(tok)
+    return stops
+
+
+def resolve_import_modelfile_stops(
+    *,
+    explicit_stops: list[str] | None,
+    config_path: str | None,
+    modelfile_path: str | None,
+    gguf_local: Path,
+) -> list[str]:
+    """Resolve Modelfile stop tokens in priority order: CLI flags -> exported Modelfile -> JSON config -> sibling Modelfile."""
+    if explicit_stops:
+        return [str(s) for s in explicit_stops if str(s)]
+    if modelfile_path:
+        return extract_stops_from_modelfile(Path(modelfile_path).expanduser().resolve())
+    if config_path:
+        cfg_p = Path(config_path).expanduser().resolve()
+        if not cfg_p.is_file():
+            raise FileNotFoundError(f"Config JSON not found: {cfg_p}")
+        cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+        if not isinstance(cfg_data, dict):
+            raise ValueError(f"Config JSON must be an object: {cfg_p}")
+        raw_stops = cfg_data.get("modelfile_stops")
+        if isinstance(raw_stops, list):
+            return [str(s) for s in raw_stops if str(s)]
+        return []
+    sibling_mf = gguf_local.parent / "Modelfile"
+    if sibling_mf.is_file():
+        return extract_stops_from_modelfile(sibling_mf)
+    return []
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Import Capri Gemma 4 E4B GGUF into Ollama and generate a B-12 profile JSON."
@@ -673,6 +722,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"B-12 context safety token margin (default: {DEFAULT_SAFETY_TOKENS}).",
     )
     parser.add_argument(
+        "--config",
+        default="",
+        help="Optional SFT JSON config path (e.g. configs/sft_v2.json) to read modelfile_stops.",
+    )
+    parser.add_argument(
+        "--modelfile",
+        default="",
+        help="Optional exported Modelfile path to preserve PARAMETER stop tokens.",
+    )
+    parser.add_argument(
+        "--modelfile-stop",
+        dest="modelfile_stops",
+        action="append",
+        default=None,
+        help="Optional explicit Modelfile stop token (repeatable, overrides --modelfile/--config).",
+    )
+    parser.add_argument(
         "--skip-smoke",
         action="store_true",
         help="Skip live Ollama smoke tests after import.",
@@ -703,7 +769,13 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
     )
 
-    modelfile = build_modelfile(gguf_local)
+    stops = resolve_import_modelfile_stops(
+        explicit_stops=args.modelfile_stops,
+        config_path=args.config or None,
+        modelfile_path=args.modelfile or None,
+        gguf_local=gguf_local,
+    )
+    modelfile = build_modelfile(gguf_local, stops=stops or None)
 
     if args.dry_run:
         if tok_local.is_dir() and all((tok_local / f).is_file() for f in REQUIRED_TOKENIZER_FILES):

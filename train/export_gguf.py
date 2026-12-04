@@ -69,6 +69,7 @@ class ExportGGUFConfig:
     require_best_checkpoint: bool = True
     device_map: str = "auto"
     modelfile_stops: tuple[str, ...] = ()
+    model_revision: str | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -76,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Merge LoRA into BF16 Gemma 4 E4B, convert to GGUF, quantize, and upload to GCS."
     )
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
+    parser.add_argument(
+        "--model-revision",
+        default=None,
+        help="Optional pinned Hugging Face revision SHA for base model & tokenizer during BF16 merge.",
+    )
     parser.add_argument(
         "--adapter-path",
         default=None,
@@ -177,6 +183,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ExportGGUFConfig:
         require_best_checkpoint=not args.allow_unverified_checkpoint,
         device_map=args.device_map,
         modelfile_stops=tuple(s for s in (args.modelfile_stops or []) if str(s)),
+        model_revision=(str(args.model_revision).strip() or None) if args.model_revision else None,
     )
 
 
@@ -412,8 +419,14 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
         )
 
     # 2. Load BF16 base (+ merge LoRA when adapter_path is provided)
-    print(f"[EXPORT] Loading BF16 base model: {cfg.base_model} (device_map={cfg.device_map})")
-    load_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
+    hf_rev_kwargs: dict[str, Any] = {}
+    if cfg.model_revision and not Path(cfg.base_model).exists():
+        hf_rev_kwargs["revision"] = cfg.model_revision
+    print(
+        f"[EXPORT] Loading BF16 base model: {cfg.base_model} "
+        f"(revision={cfg.model_revision}, device_map={cfg.device_map})"
+    )
+    load_kwargs: dict[str, Any] = {"dtype": torch.bfloat16, **hf_rev_kwargs}
     if cfg.device_map and cfg.device_map != "cpu":
         load_kwargs["device_map"] = cfg.device_map
     base_model = AutoModelForMultimodalLM.from_pretrained(
@@ -438,12 +451,13 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
         else cfg.base_model
     )
     try:
-        processor = AutoProcessor.from_pretrained(proc_src)
+        proc_rev = hf_rev_kwargs if proc_src == cfg.base_model else {}
+        processor = AutoProcessor.from_pretrained(proc_src, **proc_rev)
     except OSError:
         try:
-            processor = AutoProcessor.from_pretrained(cfg.base_model)
+            processor = AutoProcessor.from_pretrained(cfg.base_model, **hf_rev_kwargs)
         except OSError:
-            processor = AutoTokenizer.from_pretrained(proc_src)
+            processor = AutoTokenizer.from_pretrained(proc_src, **(hf_rev_kwargs if proc_src == cfg.base_model else {}))
     processor.save_pretrained(str(merged_dir))
     # Preserve canonical chat_template.jinja if tokenizer.save_pretrained omits standalone file
     for src_dir in (adapter_local, Path(cfg.base_model)):
@@ -508,8 +522,10 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
         "stage": "export_gguf",
         "run_name": cfg.run_name,
         "base_model": cfg.base_model,
+        "model_revision": cfg.model_revision,
         "adapter_path": cfg.adapter_path,
         "quant": cfg.quant,
+        "modelfile_stops": list(cfg.modelfile_stops),
         "gguf_file": final_gguf.name,
         "gguf_size_bytes": final_gguf.stat().st_size,
         "sha256": checksums,

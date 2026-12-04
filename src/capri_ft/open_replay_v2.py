@@ -87,12 +87,48 @@ _BOILERPLATE_REFUSAL_RE = re.compile(
 )
 
 _WIKI_CONTINUATION_STUB_RE = re.compile(
-    r"^\s*(?:напиш(?:и|іть)\s+продовження|продовж(?:и|те|іть)?\s+(?:текст|речення)|"
-    r"допиш(?:и|іть)\s+(?:текст|речення)|закінч(?:и|іть)\s+(?:текст|речення)|"
-    r"заверш(?:и|іть)\s+(?:текст|речення))\s*:",
+    r"(?:^|[\s.,;!?])(?:"
+    r"нап[иім]\w*\s+продовж\w*"
+    r"|продовж(?:и|те|іть|уй\w*|ен\w*)"
+    r"|заверш(?:и|іть|уй\w*)"
+    r"|закінч(?:и|іть|уй\w*)"
+    r"|допиш(?:и|іть)"
+    r"|write\s+a\s+continuation"
+    r"|continue\s+(?:this|the)\s+(?:text|paragraph|sentence)"
+    r")\b",
     re.IGNORECASE,
 )
-_EN_INSTRUCTION_PREFIX_RE = re.compile(r"^\s*[A-Za-z]{2,}\s+[A-Za-z]{2,}")
+_EN_INSTRUCTION_PREFIX_RE = re.compile(r"^\s*[A-Za-z]+(?:\s+[A-Za-z]+)+")
+
+_CONFLICTING_IDENTITY_OR_PRIVACY_RE = re.compile(
+    r"(?:"
+    r"\bopen\s*assistant\b"
+    r"|\blaion(?:\s*ai)?\b"
+    r"|\bchatgpt\b"
+    r"|\bopenai\b"
+    r"|\banthropic\b"
+    r"|\bgoogle\s+bard\b"
+    r"|\bopen-assistant\.io\b"
+    r"|introduce\s+yourself"
+    r"|who\s+(?:are|created|made|built|developed|trained)\s+you\b"
+    r"|what\s+is\s+your\s+name\b"
+    r"|tell\s+me\s+about\s+yourself\b"
+    r"|difference\s+between\s+you\s+and\b"
+    r"|i\s+am\s+(?:an?\s+)?(?:open[- ]source|ai|artificial\s+intelligence|chat|virtual|digital|helpful)\s+(?:assistant|chatbot|bot|model)\b"
+    r"|i\s+was\s+(?:created|developed|trained|built)\s+by\b"
+    r"|privacy\s*(?:policy|model)"
+    r"|data\s+retention"
+    r"|revoke\s+consent"
+    r"|(?:persist|store|retain|save|log|delete|access|process)\s+(?:my|your|our|user'?s?)\s+(?:private\s+|personal\s+)?(?:data|information|conversations?|chats?|messages?|history|memor(?:y|ies))"
+    r"|how\s+long\s+are\s+(?:our|my|your)\s+(?:conversations?|chats?|messages?|data)\s+(?:stored|kept|retained)"
+    r"|deleted\s+once\s+the\s+conversation\s+is\s+over"
+    r"|do\s+not\s+(?:store|retain|save|remember|have\s+access\s+to)\s+(?:your|user|personal|private)\s+(?:data|conversations?|information|memor(?:y|ies))"
+    r"|(?:хто\s+ти|як\s+тебе\s+звати|представся|розкажи\s+про\s+себе|хто\s+тебе\s+створив)"
+    r"|політик\w*\s+конфіденційност"
+    r"|зберіга\w*\s+(?:мої|ваші|персональні|приватні)\s+дані"
+    r")",
+    re.IGNORECASE,
+)
 
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
@@ -172,6 +208,15 @@ def is_boilerplate_refusal(text: str) -> bool:
     return bool(_BOILERPLATE_REFUSAL_RE.search(text or ""))
 
 
+def has_conflicting_identity_or_privacy(text: str) -> bool:
+    return bool(_CONFLICTING_IDENTITY_OR_PRIVACY_RE.search(text or ""))
+
+
+def is_continuation_stub_prompt(text: str) -> bool:
+    head = (text or "")[:120]
+    return bool(_WIKI_CONTINUATION_STUB_RE.search(head))
+
+
 def _validate_dialogue_turns(
     turns: Sequence[tuple[str, str]],
     *,
@@ -192,6 +237,8 @@ def _validate_dialogue_turns(
         if contains_forbidden_markers(user_text) or contains_forbidden_markers(assistant_text):
             return False
         if is_boilerplate_refusal(assistant_text):
+            return False
+        if has_conflicting_identity_or_privacy(user_text) or has_conflicting_identity_or_privacy(assistant_text):
             return False
         if not lang_check(user_text) or not lang_check(assistant_text):
             return False
@@ -225,7 +272,10 @@ def map_aya_uk_replay_record(
         return None
     user_text = user_raw.strip()
     asst_text = asst_raw.strip()
-    if _WIKI_CONTINUATION_STUB_RE.match(user_text) or _EN_INSTRUCTION_PREFIX_RE.match(user_text):
+    if is_continuation_stub_prompt(user_text) or _EN_INSTRUCTION_PREFIX_RE.match(user_text):
+        return None
+    # Reject mid-sentence continuation fragments starting with a lowercase letter
+    if asst_text and asst_text[0].islower():
         return None
 
     if not _validate_dialogue_turns(
@@ -240,11 +290,19 @@ def map_aya_uk_replay_record(
 
     source_tag = _make_source_tag(repo, revision, license_name)
     rec_id = _make_record_id("replay_aya_uk", f"{source_tag}\n{user_text}\n{asst_text}")
+    meta: dict[str, Any] = {
+        "upstream_dataset": repo,
+        "upstream_revision": revision,
+        "upstream_license": license_name,
+    }
+    if record.get("annotation_type") is not None:
+        meta["annotation_type"] = str(record["annotation_type"])
     return {
         "id": rec_id,
         "source": source_tag,
         "category": "open_replay_uk",
         "language": "uk",
+        "metadata": meta,
         "tools": [],
         "messages": [
             {"role": "system", "content": NEUTRAL_UK_SYSTEM_PROMPT},
@@ -259,7 +317,7 @@ def extract_oasst2_en_dialogues(
     *,
     max_rows: int | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Extract top-ranked (rank=0) English prompter->assistant pairs/threads from OASST2."""
+    """Extract STRICTLY rank==0 English prompter->assistant pairs/threads from OASST2 (NO rank fallback)."""
     by_id: dict[str, dict[str, Any]] = {}
     children: dict[str, list[dict[str, Any]]] = {}
     roots: list[dict[str, Any]] = []
@@ -280,12 +338,14 @@ def extract_oasst2_en_dialogues(
             continue
         if role not in {"prompter", "assistant"}:
             continue
+        raw_rank = row.get("rank")
+        rank = int(raw_rank) if isinstance(raw_rank, (int, float)) and not isinstance(raw_rank, bool) else None
         node = {
             "message_id": msg_id,
             "parent_id": row.get("parent_id"),
             "role": role,
             "text": text.strip(),
-            "rank": int(row["rank"]) if isinstance(row.get("rank"), (int, float)) else 999,
+            "rank": rank,
         }
         by_id[msg_id] = node
         parent_id = node["parent_id"]
@@ -295,37 +355,49 @@ def extract_oasst2_en_dialogues(
             roots.append(node)
 
     for root in roots:
-        # Walk up to 2 user/assistant turns along the best-ranked (rank==0) branch
+        # Walk up to 2 user/assistant turns strictly along rank==0 assistant branches (NO rank fallback).
         turns: list[tuple[str, str]] = []
+        msg_ids: list[str] = []
+        asst_ranks: list[int] = []
         cur_user = root
         for _ in range(2):
-            asst_kids = [
-                c
-                for c in children.get(cur_user["message_id"], [])
-                if c["role"] == "assistant" and c["rank"] == 0
-            ]
-            if not asst_kids:
-                # Fallback to lowest-ranked assistant child if rank=0 absent
-                asst_kids = sorted(
-                    [c for c in children.get(cur_user["message_id"], []) if c["role"] == "assistant"],
-                    key=lambda c: (c["rank"], c["message_id"]),
-                )
+            asst_kids = sorted(
+                [
+                    c
+                    for c in children.get(cur_user["message_id"], [])
+                    if c["role"] == "assistant" and c["rank"] == 0
+                ],
+                key=lambda c: c["message_id"],
+            )
             if not asst_kids:
                 break
             best_asst = asst_kids[0]
             turns.append((cur_user["text"], best_asst["text"]))
+            msg_ids.extend([cur_user["message_id"], best_asst["message_id"]])
+            asst_ranks.append(0)
             next_users = sorted(
                 [c for c in children.get(best_asst["message_id"], []) if c["role"] == "prompter"],
-                key=lambda c: (c["rank"], c["message_id"]),
+                key=lambda c: (c["rank"] if c["rank"] is not None else 999, c["message_id"]),
             )
             if not next_users:
                 break
             cur_user = next_users[0]
 
         if len(turns) == 1:
-            yield {"lang": "en", "prompt": turns[0][0], "response": turns[0][1]}
+            yield {
+                "lang": "en",
+                "prompt": turns[0][0],
+                "response": turns[0][1],
+                "upstream_message_ids": msg_ids,
+                "upstream_assistant_ranks": asst_ranks,
+            }
         elif len(turns) >= 2:
-            yield {"lang": "en", "turns": turns}
+            yield {
+                "lang": "en",
+                "turns": turns,
+                "upstream_message_ids": msg_ids,
+                "upstream_assistant_ranks": asst_ranks,
+            }
 
 
 def map_oasst2_en_replay_record(
@@ -381,11 +453,21 @@ def map_oasst2_en_replay_record(
         "replay_oasst2_en",
         f"{source_tag}\n{json.dumps(turns, ensure_ascii=False)}",
     )
+    meta: dict[str, Any] = {
+        "upstream_dataset": repo,
+        "upstream_revision": revision,
+        "upstream_license": license_name,
+    }
+    if isinstance(record.get("upstream_message_ids"), list):
+        meta["upstream_message_ids"] = [str(x) for x in record["upstream_message_ids"]]
+    if isinstance(record.get("upstream_assistant_ranks"), list):
+        meta["upstream_assistant_ranks"] = [int(x) for x in record["upstream_assistant_ranks"]]
     return {
         "id": rec_id,
         "source": source_tag,
         "category": "open_replay_en",
         "language": "en",
+        "metadata": meta,
         "tools": [],
         "messages": messages,
     }

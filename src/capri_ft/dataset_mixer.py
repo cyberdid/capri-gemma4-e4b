@@ -840,6 +840,9 @@ def mix_datasets(
     subtypes_missing_from_val = sorted(all_subtypes - val_subtypes)
     subtypes_missing_from_train = sorted(all_subtypes - train_subtypes)
 
+    open_in_train_count = sum(1 for item in train_items if item.origin == "open")
+    open_in_val_count = sum(1 for item in val_items if item.origin == "open")
+
     report: dict[str, Any] = {
         "config": {
             "capri_path": str(capri_path),
@@ -873,8 +876,11 @@ def mix_datasets(
             "total_kept": total_kept,
             "train_count": len(train_items),
             "val_count": len(val_items),
+            "open_train_count": open_in_train_count,
+            "open_val_count": open_in_val_count,
             "actual_open_ratio": round(len(open_kept) / total_kept, 4) if total_kept else 0.0,
-            "train_open_ratio": round(len(open_kept) / len(train_items), 4) if train_items else 0.0,
+            "train_open_ratio": round(open_in_train_count / len(train_items), 4) if train_items else 0.0,
+            "val_open_ratio": round(open_in_val_count / len(val_items), 4) if val_items else 0.0,
             "actual_val_ratio": round(len(val_items) / total_kept, 4) if total_kept else 0.0,
             "train_groups": train_group_count,
             "val_groups": val_group_count,

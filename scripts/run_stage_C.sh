@@ -21,20 +21,117 @@ if [[ "${LAUNCHER_MODE}" != "stage_c" && "${LAUNCHER_MODE}" != "autoresearch" ]]
   echo "ERROR: Invalid CAPRI_LAUNCHER_MODE='${LAUNCHER_MODE}' (expected stage_c|autoresearch)" >&2
   exit 1
 fi
-RUN_NAME="${CAPRI_RUN_NAME:-capri-sft-v1}"
+SFT_CONFIG_EXPLICIT="${CAPRI_CONFIG:-}"
 SFT_CONFIG_REL="${CAPRI_CONFIG:-configs/sft_v1.json}"
-DATA_SUBDIR="${CAPRI_DATA_SUBDIR:-data/stage_B/final}"
-SESSION_BASE="${CAPRI_COLAB_SESSION:-capri-stage-C-v1}"
-if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
-  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
-else
-  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
-fi
 SA_KEY="${CAPRI_SA_KEY:-${HOME}/.config/oe-colab/sa-key.json}"
 JOB_DIR="${CAPRI_JOB_DIR:-${HOME}/capri_jobs}"
 GCS_ROOT="${CAPRI_GCS_ROOT:-gs://your-gcs-bucket/capri-gemma4-e4b}"
-STAGE_B_MANIFEST="${CAPRI_STAGE_B_MANIFEST:-${REPO_ROOT}/manifests/stage_B_manifest.json}"
-if [[ ! -f "${STAGE_B_MANIFEST}" && -f "${JOB_DIR}/stage_B_manifest.json" ]]; then
+
+# Single-source config resolution BEFORE preflight (for stage_c mode):
+# Explicit CAPRI_* env overrides win; otherwise JSON config supplies run_name, data_subdir,
+# stage_b_manifest, export_subdir, gpu_order, budget_limit_cu, export_reserve_cu, allow_resume,
+# and measured throughput sizing. Fails closed if CAPRI_CONFIG is set but missing/invalid.
+CFG_RUN_NAME=""
+CFG_DATA_SUBDIR=""
+CFG_STAGE_B_MANIFEST=""
+CFG_EXPORT_SUBDIR=""
+CFG_GPU_ORDER=""
+CFG_BUDGET_LIMIT_CU=""
+CFG_EXPORT_RESERVE_CU=""
+CFG_PROBE_STEPS=""
+CFG_ALLOW_RESUME="1"
+CFG_EPOCHS="2.0"
+CFG_BATCH_EFF="16"
+CFG_MEASURED_L4_SPS="0"
+CFG_MEASURED_EXPORT_SEC="0"
+CFG_WALL_MARGIN_SEC="3600"
+
+if [[ "${LAUNCHER_MODE}" == "stage_c" && -n "${SFT_CONFIG_EXPLICIT}" ]]; then
+  CFG_JSON_EXPORTS="$(python3 - "${SFT_CONFIG_REL}" "${REPO_ROOT}" "${JOB_DIR}/capri_repo_C.tar.gz" "${SFT_CONFIG_EXPLICIT}" <<'PY'
+import json, shlex, sys, tarfile
+from pathlib import Path
+
+cfg_rel, repo_root_s, tar_path_s, explicit = sys.argv[1:5]
+repo_root = Path(repo_root_s)
+tar_path = Path(tar_path_s)
+
+def load_cfg():
+    for cand in (Path(cfg_rel), repo_root / cfg_rel):
+        if cand.is_file():
+            return json.loads(cand.read_text(encoding="utf-8"))
+    if tar_path.is_file():
+        norm_rel = cfg_rel.lstrip("./")
+        try:
+            with tarfile.open(tar_path, "r:*") as tf:
+                for m in tf.getmembers():
+                    if m.isfile() and m.name.lstrip("./") == norm_rel:
+                        fh = tf.extractfile(m)
+                        if fh is not None:
+                            return json.loads(fh.read().decode("utf-8"))
+        except tarfile.TarError:
+            pass
+    if explicit:
+        print(f"ERROR: CAPRI_CONFIG={cfg_rel!r} not found on disk or inside {tar_path}", file=sys.stderr)
+        sys.exit(1)
+    return {}
+
+data = load_cfg()
+if not isinstance(data, dict):
+    print(f"ERROR: Config {cfg_rel!r} must decode to a JSON object", file=sys.stderr)
+    sys.exit(1)
+
+def emit(var: str, val: str) -> None:
+    print(f"{var}={shlex.quote(val)}")
+
+if isinstance(data.get("run_name"), str) and data["run_name"].strip():
+    emit("CFG_RUN_NAME", data["run_name"].strip())
+if isinstance(data.get("data_subdir"), str) and data["data_subdir"].strip():
+    emit("CFG_DATA_SUBDIR", data["data_subdir"].strip().strip("/"))
+if isinstance(data.get("stage_b_manifest"), str) and data["stage_b_manifest"].strip():
+    m_rel = data["stage_b_manifest"].strip()
+    m_path = Path(m_rel) if Path(m_rel).is_absolute() else (repo_root / m_rel)
+    emit("CFG_STAGE_B_MANIFEST", str(m_path))
+if isinstance(data.get("export_subdir"), str) and data["export_subdir"].strip():
+    emit("CFG_EXPORT_SUBDIR", data["export_subdir"].strip().strip("/"))
+if isinstance(data.get("gpu_order"), list) and data["gpu_order"]:
+    emit("CFG_GPU_ORDER", " ".join(str(g).strip() for g in data["gpu_order"] if str(g).strip()))
+if data.get("budget_limit_cu") is not None:
+    emit("CFG_BUDGET_LIMIT_CU", str(float(data["budget_limit_cu"])))
+if data.get("export_reserve_cu") is not None:
+    emit("CFG_EXPORT_RESERVE_CU", str(float(data["export_reserve_cu"])))
+if data.get("probe_steps") is not None:
+    emit("CFG_PROBE_STEPS", str(int(data["probe_steps"])))
+if data.get("allow_resume") is False:
+    emit("CFG_ALLOW_RESUME", "0")
+if data.get("epochs") is not None:
+    emit("CFG_EPOCHS", str(float(data["epochs"])))
+bs = int(data.get("batch_size", 1) or 1)
+ga = int(data.get("grad_accum", 16) or 16)
+emit("CFG_BATCH_EFF", str(max(1, bs * ga)))
+if data.get("measured_l4_sec_per_step") is not None:
+    emit("CFG_MEASURED_L4_SPS", str(float(data["measured_l4_sec_per_step"])))
+if data.get("measured_export_sec") is not None:
+    emit("CFG_MEASURED_EXPORT_SEC", str(float(data["measured_export_sec"])))
+if data.get("wall_timeout_margin_sec") is not None:
+    emit("CFG_WALL_MARGIN_SEC", str(float(data["wall_timeout_margin_sec"])))
+PY
+)"
+  eval "${CFG_JSON_EXPORTS}"
+fi
+
+RUN_NAME="${CAPRI_RUN_NAME:-${CFG_RUN_NAME:-capri-sft-v1}}"
+DATA_SUBDIR="${CAPRI_DATA_SUBDIR:-${CFG_DATA_SUBDIR:-data/stage_B/final}}"
+EXPORT_SUBDIR="${CAPRI_EXPORT_SUBDIR:-${CFG_EXPORT_SUBDIR:-exports/${RUN_NAME}}}"
+SESSION_BASE="${CAPRI_COLAB_SESSION:-capri-stage-C-${RUN_NAME#capri-sft-}}"
+if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
+else
+  GPU_ORDER_STR="${CAPRI_GPU_ORDER:-${CFG_GPU_ORDER:-H100 A100 L4}}"
+fi
+STAGE_B_MANIFEST="${CAPRI_STAGE_B_MANIFEST:-${CFG_STAGE_B_MANIFEST:-${REPO_ROOT}/manifests/stage_B_manifest.json}}"
+if [[ ! -f "${STAGE_B_MANIFEST}" && -f "${JOB_DIR}/$(basename "${STAGE_B_MANIFEST}")" ]]; then
+  STAGE_B_MANIFEST="${JOB_DIR}/$(basename "${STAGE_B_MANIFEST}")"
+elif [[ ! -f "${STAGE_B_MANIFEST}" && -z "${CFG_STAGE_B_MANIFEST}" && -f "${JOB_DIR}/stage_B_manifest.json" ]]; then
   STAGE_B_MANIFEST="${JOB_DIR}/stage_B_manifest.json"
 fi
 AR_DRIVER_LOCAL="${CAPRI_AR_DRIVER:-${JOB_DIR}/colab_queue_driver.py}"
@@ -102,27 +199,36 @@ PY
   # NOT a 70-min Stage C GGUF export — prevents H100 (13 CU/hr) from reserving 15+ CU and stopping early!
   EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-15.0}"
 elif [[ -n "${RESUME_FROM_GCS}" ]]; then
+  if [[ "${CFG_ALLOW_RESUME}" == "0" ]]; then
+    echo "ERROR: Resume is forbidden by config ${SFT_CONFIG_REL} (allow_resume=false); refusing CAPRI_RESUME_FROM_GCS=${RESUME_FROM_GCS}." >&2
+    exit 1
+  fi
   NO_REDUCE_MAX_STEPS="1"
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C_${RUN_NAME}}"
-  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-${CFG_BUDGET_LIMIT_CU:-24.0}}"
   GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-0}"
   HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-0}"
   ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-0}"
   WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-25200}"
   EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
 else
+  if [[ "${CFG_ALLOW_RESUME}" == "0" && -n "${RESUME_LOCAL_DIR}" ]]; then
+    echo "ERROR: Resume is forbidden by config ${SFT_CONFIG_REL} (allow_resume=false); refusing CAPRI_RESUME_LOCAL_DIR=${RESUME_LOCAL_DIR}." >&2
+    exit 1
+  fi
   LOG_PREFIX="${CAPRI_LOG_PREFIX:-stage_C}"
-  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-24.0}"
+  BUDGET_LIMIT_CU="${CAPRI_BUDGET_LIMIT_CU:-${CFG_BUDGET_LIMIT_CU:-24.0}}"
   GRACEFUL_STOP_CU="${CAPRI_GRACEFUL_STOP_CU:-0}"
   HARD_STOP_CU="${CAPRI_HARD_STOP_CU:-0}"
   ALLOC_TO_STOP_DEADLINE_SEC="${CAPRI_ALLOC_TO_STOP_DEADLINE_SEC:-0}"
   WALL_TIMEOUT_SEC="${CAPRI_WALL_TIMEOUT_SEC:-25200}"
   EXPORT_WRAPUP_MIN="${CAPRI_EXPORT_WRAPUP_MIN:-25.0}"
 fi
+EXPORT_RESERVE_FLOOR_CU="${CAPRI_EXPORT_RESERVE_CU:-${CFG_EXPORT_RESERVE_CU:-0}}"
 OUT_LOG="${JOB_DIR}/${LOG_PREFIX}.out"
 HARD_STOP_MARGIN_CU="${CAPRI_HARD_STOP_MARGIN_CU:-0.3}"
 RATE_MIN_ELAPSED_SEC="${CAPRI_RATE_MIN_ELAPSED_SEC:-60}"
-PROBE_STEPS="${CAPRI_PROBE_STEPS:-5}"
+PROBE_STEPS="${CAPRI_PROBE_STEPS:-${CFG_PROBE_STEPS:-5}}"
 WATCHDOG_POLL_SEC="${CAPRI_WATCHDOG_POLL_SEC:-90}"
 ORPHAN_WATCHDOG_POLL_SEC="${CAPRI_ORPHAN_WATCHDOG_POLL_SEC:-300}"
 WATCHDOG_MAX_POLL_FAILURES="${CAPRI_WATCHDOG_MAX_POLL_FAILURES:-3}"
@@ -260,9 +366,95 @@ fi
 GCS_ROOT="${GCS_ROOT%/}"
 DATA_SUBDIR="${DATA_SUBDIR#/}"
 DATA_SUBDIR="${DATA_SUBDIR%/}"
+EXPORT_SUBDIR="${EXPORT_SUBDIR#/}"
+EXPORT_SUBDIR="${EXPORT_SUBDIR%/}"
 TRAIN_GCS_URI="${GCS_ROOT}/${DATA_SUBDIR}/train.jsonl"
 VAL_GCS_URI="${GCS_ROOT}/${DATA_SUBDIR}/val.jsonl"
-EXPORT_GCS_URI="${GCS_ROOT}/exports/${RUN_NAME}"
+EXPORT_GCS_URI="${GCS_ROOT}/${EXPORT_SUBDIR}"
+
+export_reserve_for_gpu() {
+  local gpu="$1"
+  local tier_default
+  case "${gpu^^}" in
+    H100*) tier_default="2.5" ;;
+    A100*) tier_default="2.5" ;;
+    *)     tier_default="1.0" ;;
+  esac
+  python3 -c 'import sys; a, b = float(sys.argv[1]), float(sys.argv[2]); print(f"{max(a, b):.2f}")' "${tier_default}" "${EXPORT_RESERVE_FLOOR_CU}"
+}
+
+wall_timeout_for_gpu() {
+  local gpu="$1"
+  if [[ -n "${CAPRI_WALL_TIMEOUT_SEC:-}" || "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+    echo "${WALL_TIMEOUT_SEC}"
+    return 0
+  fi
+  python3 - "${gpu}" "${WALL_TIMEOUT_SEC}" "${STAGE_B_MANIFEST}" "${CFG_EPOCHS}" "${CFG_BATCH_EFF}" "${CFG_MEASURED_L4_SPS}" "${CFG_MEASURED_EXPORT_SEC}" "${CFG_WALL_MARGIN_SEC}" <<'PY'
+import json, math, sys
+from pathlib import Path
+
+gpu, base_timeout_s, manifest_s, epochs_s, batch_eff_s, l4_sps_s, exp_sec_s, margin_s = sys.argv[1:9]
+base_timeout = int(float(base_timeout_s))
+l4_sps = float(l4_sps_s)
+if l4_sps <= 0.0:
+    print(base_timeout)
+    sys.exit(0)
+
+train_lines = 0
+mp = Path(manifest_s)
+if mp.is_file():
+    try:
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        train_lines = int(((m.get("files") or {}).get("train.jsonl") or {}).get("lines") or 0)
+    except Exception:
+        train_lines = 0
+if train_lines <= 0:
+    print(base_timeout)
+    sys.exit(0)
+
+epochs = max(1.0, float(epochs_s))
+batch_eff = max(1, int(float(batch_eff_s)))
+planned_steps = int(round(math.ceil(train_lines / batch_eff) * epochs))
+exp_sec = max(0.0, float(exp_sec_s))
+margin = max(0.0, float(margin_s))
+gpu_u = gpu.upper()
+if "H100" in gpu_u:
+    scale = 0.35
+elif "A100" in gpu_u:
+    scale = 0.50
+else:
+    scale = 1.0
+needed = int(math.ceil(planned_steps * l4_sps * scale + exp_sec + margin))
+print(max(base_timeout, needed))
+PY
+}
+
+if [[ "${CAPRI_PRINT_RESOLVED_CONFIG:-0}" == "1" ]]; then
+  python3 - "${RUN_NAME}" "${SFT_CONFIG_REL}" "${DATA_SUBDIR}" "${TRAIN_GCS_URI}" "${VAL_GCS_URI}" "${EXPORT_GCS_URI}" "${STAGE_B_MANIFEST}" "${GPU_ORDER_STR}" "${BUDGET_LIMIT_CU}" "${EXPORT_RESERVE_FLOOR_CU}" "${CFG_ALLOW_RESUME}" "$(export_reserve_for_gpu H100)" "$(export_reserve_for_gpu A100)" "$(export_reserve_for_gpu L4)" "$(wall_timeout_for_gpu H100)" "$(wall_timeout_for_gpu A100)" "$(wall_timeout_for_gpu L4)" <<'PY'
+import json, sys
+(
+    run_name, cfg_rel, data_subdir, train_uri, val_uri, export_uri, manifest,
+    gpu_order_s, budget, res_floor, allow_res, res_h100, res_a100, res_l4,
+    wt_h100, wt_a100, wt_l4
+) = sys.argv[1:18]
+print(json.dumps({
+    "run_name": run_name,
+    "config": cfg_rel,
+    "data_subdir": data_subdir,
+    "train_gcs_uri": train_uri,
+    "val_gcs_uri": val_uri,
+    "export_gcs_uri": export_uri,
+    "stage_b_manifest": manifest,
+    "gpu_order": gpu_order_s.split(),
+    "budget_limit_cu": float(budget),
+    "export_reserve_floor_cu": float(res_floor),
+    "allow_resume": allow_res != "0",
+    "export_reserve_by_gpu": {"H100": float(res_h100), "A100": float(res_a100), "L4": float(res_l4)},
+    "wall_timeout_by_gpu": {"H100": int(wt_h100), "A100": int(wt_a100), "L4": int(wt_l4)},
+}, indent=2))
+PY
+  exit 0
+fi
 
 # 0. Pre-flight Stage B SHA-256 verification BEFORE touching Colab (0 CU spent on mismatch!)
 echo "=== PRE-FLIGHT STAGE B SHA-256 VERIFICATION (${STAGE_B_MANIFEST}) ==="
@@ -357,15 +549,6 @@ print(int(m.group(1)))
 PY
 }
 
-export_reserve_for_gpu() {
-  local gpu="$1"
-  case "${gpu^^}" in
-    H100*) echo "2.5" ;;
-    A100*) echo "2.5" ;;
-    *)     echo "1.0" ;;
-  esac
-}
-
 default_cu_rate_for_gpu() {
   local gpu="$1"
   case "${gpu^^}" in
@@ -383,11 +566,14 @@ default_cu_rate_for_gpu() {
 
 min_required_cu_for_gpu() {
   local gpu="$1"
+  local tier_min reserve
   case "${gpu^^}" in
-    H100*) echo "5.5" ;;
-    A100*) echo "5.0" ;;
-    *)     echo "2.5" ;;
+    H100*) tier_min="5.5" ;;
+    A100*) tier_min="5.0" ;;
+    *)     tier_min="2.5" ;;
   esac
+  reserve="$(export_reserve_for_gpu "${gpu}")"
+  python3 -c 'import sys; t, r = float(sys.argv[1]), float(sys.argv[2]); print(f"{max(t, r + 1.0):.2f}")' "${tier_min}" "${reserve}"
 }
 
 est_trial_cu_for_gpu() {
@@ -967,6 +1153,7 @@ for idx in "${!GPU_TIERS[@]}"; do
   fi
   SESSION="${SESSION_BASE}-${GPU_TYPE,,}"
   EXPORT_RESERVE="$(export_reserve_for_gpu "${GPU_TYPE}")"
+  TIER_WALL_TIMEOUT_SEC="$(wall_timeout_for_gpu "${GPU_TYPE}")"
   DEFAULT_CU_RATE="$(default_cu_rate_for_gpu "${GPU_TYPE}")"
   MIN_REQUIRED_CU="$(min_required_cu_for_gpu "${GPU_TYPE}")"
   if [[ -n "${AR_EST_TRIAL_CU_OVERRIDE}" ]]; then
@@ -1409,6 +1596,7 @@ cmd = [
     "--config", ${SFT_CONFIG_REL@Q},
     "--train-uri", ${TRAIN_GCS_URI@Q},
     "--val-uri", ${VAL_GCS_URI@Q},
+    "--export-subdir", ${EXPORT_SUBDIR@Q},
     "--stage-b-manifest", "/content/stage_B_manifest.json",
     "--status-gcs-uri", ${TIER_STATUS_GCS_URI@Q},
     "--budget-limit-cu", "${REMAINING_BUDGET}",
@@ -1430,8 +1618,8 @@ sys.exit(rc)
 EOF
   fi
 
-  echo "=== EXECUTING ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} (wall_timeout=${WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
-  timeout -k 15 "${WALL_TIMEOUT_SEC}" "${COLAB}" exec --session "${SESSION}" --timeout "${WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
+  echo "=== EXECUTING ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} (wall_timeout=${TIER_WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
+  timeout -k 15 "${TIER_WALL_TIMEOUT_SEC}" "${COLAB}" exec --session "${SESSION}" --timeout "${TIER_WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
   EXEC_PID=$!
   echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
   set +e

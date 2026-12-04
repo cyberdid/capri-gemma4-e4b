@@ -4,7 +4,7 @@
   "parent_stage_b_manifest": "manifests/stage_B_manifest.json",
   "val_byte_identical_to_v1": true,
   "v1_val_sha256": "a5a5c2cb8a21a995c10d69e05ab6f50e80a9df09efd97fbdea2ad9308b8f1937",
-  "open_anchor_policy": "open_train_only_apache2_replay_v2",
+  "open_anchor_policy": "open_train_only_apache2_replay_v2_strict_rank0_filtered",
   "open_replay_sources": {
     "aya_uk": {
       "repo": "CohereLabs/aya_dataset",
@@ -32,17 +32,17 @@
   "open_replay_counts": {
     "aya_uk_scanned": 202362,
     "aya_uk_kept": 162,
-    "oasst2_en_scanned": 432,
+    "oasst2_en_scanned": 447,
     "oasst2_en_kept": 68,
     "self_replay_scanned": 0,
     "self_replay_kept": 0,
-    "dropped_filter": 202277,
+    "dropped_filter": 202343,
     "dropped_duplicate": 13,
     "dropped_skeleton": 1,
-    "dropped_smoke_overlap": 58,
+    "dropped_smoke_overlap": 52,
     "dropped_leakage": 1,
     "total_written": 230,
-    "multiturn_count": 27,
+    "multiturn_count": 25,
     "max_assistant_reply_chars": 1197,
     "by_language": {
       "en": 68,
@@ -75,10 +75,13 @@
       "total_kept": 2105,
       "train_count": 1945,
       "val_count": 160,
+      "open_train_count": 230,
+      "open_val_count": 0,
       "actual_open_ratio": 0.1093,
       "train_open_ratio": 0.1183,
+      "val_open_ratio": 0.0,
       "actual_val_ratio": 0.076,
-      "train_groups": 941,
+      "train_groups": 939,
       "val_groups": 136,
       "group_overlap": 0
     },
@@ -87,13 +90,13 @@
     },
     "token_distribution": {
       "count": 2105,
-      "min": 51,
+      "min": 59,
       "p50": 3845.0,
       "p90": 4191.6,
       "p95": 4309.0,
       "p99": 4439.0,
       "max": 4796,
-      "mean": 3424.4
+      "mean": 3424.22
     },
     "category_breakdown": {
       "total": {
@@ -172,8 +175,8 @@
   ],
   "files": {
     "train.jsonl": {
-      "sha256": "32f5b613a245f2f90652b1c93ed5b471b542c724e4141f57fb60aea5f6c1252a",
-      "bytes": 39842597,
+      "sha256": "24afa5ace31347fc12e8b4e8864d4afda73eb7662dabb64fb6528156ad7112c2",
+      "bytes": 39893285,
       "lines": 1945
     },
     "val.jsonl": {
@@ -182,16 +185,16 @@
       "lines": 160
     },
     "open_replay_v2.jsonl": {
-      "sha256": "e72489130cd12b6c646a4bb6de071cdcce83cce960b08c4ce9956c21dedb8e1e",
-      "bytes": 308731,
+      "sha256": "19435a13a242251fa4a730fbb320765daa5cd69b7ab092df0504bc164bce21ba",
+      "bytes": 359419,
       "lines": 230
     },
     "mix_report.json": {
-      "sha256": "bac06b54429488c1072aa5a69938f170e0765c4d604176edc63643963df3d786",
-      "bytes": 12276
+      "sha256": "401d88898dc725baee02d8231f9708c43359a70893db089f3de55c78d391692c",
+      "bytes": 12358
     },
     "open_replay_v2_report.json": {
-      "sha256": "7f29bbce0c98b051dea2ae3793a636b51a1964200387ccf8f1e9e7f5e79d0e19",
+      "sha256": "9b5eff2aec27d62433e20bdc07b02a53b07b57e98dd94ff48d241cc1f4fa1a5b",
       "bytes": 1246
     }
   }

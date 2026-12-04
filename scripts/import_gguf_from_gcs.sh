@@ -198,10 +198,15 @@ echo "  Tag:           ${OLLAMA_TAG}"
 echo "  Profile out:   ${PROFILE_OUT}"
 
 cd "${REPO_ROOT}"
+EXTRA_IMPORT_ARGS=(--modelfile "${DOWNLOAD_DIR}/Modelfile")
+if [[ -n "${CAPRI_CONFIG:-}" ]]; then
+  EXTRA_IMPORT_ARGS+=(--config "${CAPRI_CONFIG}")
+fi
 exec uv run python scripts/import_to_ollama.py \
   --gguf "${DOWNLOAD_DIR}/${GGUF_REL}" \
   --tokenizer-dir "${DOWNLOAD_DIR}/tokenizer" \
   --tag "${OLLAMA_TAG}" \
   --asset-root "${ASSET_ROOT}" \
   --profile-out "${PROFILE_OUT}" \
+  "${EXTRA_IMPORT_ARGS[@]}" \
   "${PASS_ARGS[@]}"

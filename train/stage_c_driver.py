@@ -581,9 +581,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gcs-root", default=DEFAULT_GCS_ROOT)
     p.add_argument("--run-name", default=None)
     p.add_argument("--config", default="configs/sft_v1.json")
+    p.add_argument("--repo-tar", default=str(REPO_TAR), help="Path to uploaded repo tarball on Colab.")
     p.add_argument("--stage-b-manifest", default="/content/stage_B_manifest.json")
     p.add_argument("--train-uri", default=None)
     p.add_argument("--val-uri", default=None)
+    p.add_argument("--export-subdir", default=None)
     p.add_argument("--export-outtype", default=None, choices=["bf16", "f16"])
     p.add_argument("--export-quant", default=None)
     p.add_argument("--budget-limit-cu", type=float, default=None)
@@ -620,17 +622,71 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _load_optional_json_config(config_arg: str) -> dict[str, Any]:
-    candidates = [
-        Path(config_arg),
-        Path(__file__).resolve().parents[1] / config_arg,
-        REPO_DIR / config_arg,
-    ]
+def load_stage_c_config(
+    config_arg: str,
+    *,
+    repo_tar: Path = REPO_TAR,
+    repo_dir: Path = REPO_DIR,
+) -> tuple[dict[str, Any], str]:
+    """Fail-closed loader for Stage C JSON config (disk, extracted repo, or uploaded bundle tar).
+
+    Never silently returns ``{}`` and falls back to v1 defaults on a fresh Colab VM where the
+    config exists only inside ``capri_repo_C.tar.gz``.
+    """
+    cfg_p = Path(config_arg)
+    candidates: list[Path] = []
+    if cfg_p.is_absolute():
+        candidates.append(cfg_p)
+    else:
+        candidates.extend([cfg_p, repo_dir / config_arg, Path(__file__).resolve().parents[1] / config_arg])
+
     for cand in candidates:
         if cand.is_file():
             raw = json.loads(cand.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
-    return {}
+            if not isinstance(raw, dict):
+                raise ValueError(f"Stage C config must be a JSON object: {cand}")
+            return raw, str(cand)
+
+    if repo_tar.is_file():
+        norm_rel = config_arg.lstrip("./")
+        with tarfile.open(repo_tar, "r:*") as tf:
+            for member in tf.getmembers():
+                if member.isfile() and member.name.lstrip("./") == norm_rel:
+                    fh = tf.extractfile(member)
+                    if fh is not None:
+                        raw = json.loads(fh.read().decode("utf-8"))
+                        if not isinstance(raw, dict):
+                            raise ValueError(f"Stage C config in {repo_tar}:{member.name} must be a JSON object")
+                        return raw, f"{repo_tar}!{member.name}"
+
+    raise FileNotFoundError(
+        f"Stage C config {config_arg!r} not found on disk, in {repo_dir}, or inside {repo_tar}; "
+        "refusing silent fallback to v1 defaults."
+    )
+
+
+def check_full_epochs_completed(
+    manifest: dict[str, Any],
+    *,
+    required_epochs: float,
+) -> tuple[bool, str]:
+    """Verify training completed the required full epochs without early budget stop."""
+    if manifest.get("graceful_budget_stop_triggered"):
+        return False, "graceful_budget_stop_triggered_before_full_epochs"
+    if manifest.get("completed_full_epochs") is False:
+        comp = manifest.get("completed_epochs")
+        gstep = manifest.get("global_steps")
+        planned = manifest.get("planned_total_steps")
+        return False, f"incomplete_epochs(completed_epochs={comp},steps={gstep}/{planned},required={required_epochs})"
+    planned = manifest.get("planned_total_steps")
+    gstep = manifest.get("global_steps")
+    if isinstance(planned, int) and planned > 0 and isinstance(gstep, int) and gstep < planned:
+        return False, f"incomplete_steps({gstep}/{planned})"
+    comp_ep = manifest.get("completed_epochs")
+    if comp_ep is not None and not isinstance(comp_ep, bool):
+        if float(comp_ep) + 1e-3 < float(required_epochs):
+            return False, f"incomplete_epochs({comp_ep}<{required_epochs})"
+    return True, "ok"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -642,10 +698,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
-    cfg_json = _load_optional_json_config(args.config)
+    repo_tar_path = Path(args.repo_tar)
+    if not args.dry_run:
+        # Extract uploaded bundle BEFORE resolving ANY paths, URIs, or config settings so a
+        # fresh Colab VM always reads the exact single-source config from the bundle.
+        if not repo_tar_path.is_file():
+            raise FileNotFoundError(f"Missing repo bundle tarball at {repo_tar_path}")
+        if REPO_DIR.exists():
+            subprocess.run(["rm", "-rf", str(REPO_DIR)], check=True)
+        REPO_DIR.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(repo_tar_path, "r:gz") as tf:
+            tf.extractall(path=REPO_DIR, filter="data")
+
+    cfg_json, cfg_source_resolved = load_stage_c_config(
+        args.config,
+        repo_tar=repo_tar_path,
+        repo_dir=REPO_DIR,
+    )
     eff_run_name = args.run_name or str(cfg_json.get("run_name") or "capri-sft-v1")
     eff_data_subdir = str(cfg_json.get("data_subdir") or "data/stage_B/final").strip("/")
     eff_manifest_rel = str(cfg_json.get("stage_b_manifest") or "manifests/stage_B_manifest.json")
+    eff_export_subdir = (
+        args.export_subdir.strip("/")
+        if args.export_subdir
+        else str(cfg_json.get("export_subdir") or f"exports/{eff_run_name}").strip("/")
+    )
     eff_export_outtype = args.export_outtype or str(cfg_json.get("export_outtype") or "bf16")
     eff_export_quant = args.export_quant or str(cfg_json.get("export_quant") or "Q4_K_M")
     eff_budget_limit_cu = (
@@ -669,6 +746,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(raw_stops, list)
         else []
     )
+    eff_model_revision = (
+        str(cfg_json["model_revision"]).strip()
+        if isinstance(cfg_json.get("model_revision"), str) and cfg_json["model_revision"].strip()
+        else None
+    )
+    eff_allow_resume = bool(cfg_json.get("allow_resume", True))
+    eff_require_full_epochs = bool(cfg_json.get("require_full_epochs_for_export", False))
+    eff_target_epochs = float(cfg_json.get("epochs", 2.0))
+    eff_pin_qlora_profile = bool(cfg_json.get("pin_qlora_profile", False))
+
+    if not eff_allow_resume and (args.resume_from_gcs or args.resume_local_dir):
+        raise ValueError(
+            f"Config {args.config!r} forbids resume (allow_resume=false); "
+            f"refusing --resume-from-gcs={args.resume_from_gcs!r} / --resume-local-dir={args.resume_local_dir!r}."
+        )
 
     gcs_root = args.gcs_root.rstrip("/")
     resume_cfg = resolve_resume_config(
@@ -677,12 +769,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_name=eff_run_name,
         gcs_root=gcs_root,
     )
-    eff_no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_cfg["enabled"])
-    eff_require_4bit = bool(args.require_4bit) or bool(resume_cfg["enabled"])
+    eff_no_reduce_max_steps = (
+        bool(args.no_reduce_max_steps)
+        or bool(resume_cfg["enabled"])
+        or bool(cfg_json.get("no_reduce_max_steps", False))
+        or eff_require_full_epochs
+    )
+    eff_require_4bit = (
+        bool(args.require_4bit)
+        or bool(resume_cfg["enabled"])
+        or eff_pin_qlora_profile
+    )
     train_uri = args.train_uri or f"{gcs_root}/{eff_data_subdir}/train.jsonl"
     val_uri = args.val_uri or f"{gcs_root}/{eff_data_subdir}/val.jsonl"
     sft_gcs_uri = f"{gcs_root}/runs/{eff_run_name}"
-    export_gcs_uri = f"{gcs_root}/exports/{eff_run_name}"
+    export_gcs_uri = f"{gcs_root}/{eff_export_subdir}"
     gcs_log_uri = f"{gcs_root}/logs/{eff_run_name}.log"
     canonical_status_uri = f"{sft_gcs_uri}/stage_c_status.json"
     gcs_status_uri = args.status_gcs_uri or canonical_status_uri
@@ -691,6 +792,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "stage": "stage_C",
         "run_name": eff_run_name,
         "config": args.config,
+        "config_resolved_from": cfg_source_resolved,
         "stage_b_manifest": args.stage_b_manifest,
         "stage_b_manifest_repo_fallback": eff_manifest_rel,
         "train_uri": train_uri,
@@ -702,6 +804,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "export_outtype": eff_export_outtype,
         "export_quant": eff_export_quant,
         "modelfile_stops": eff_modelfile_stops,
+        "model_revision": eff_model_revision,
+        "pin_qlora_profile": eff_pin_qlora_profile,
+        "allow_resume": eff_allow_resume,
+        "require_full_epochs_for_export": eff_require_full_epochs,
+        "target_epochs": eff_target_epochs,
         "budget_limit_cu": eff_budget_limit_cu,
         "export_reserve_cu": eff_export_reserve_cu,
         "probe_steps": eff_probe_steps,
@@ -740,12 +847,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             _stream_cmd(["nvidia-smi"], "NVIDIA_SMI", log_fh)
             _stream_cmd(["df", "-h", "/content"], "DISK_START", log_fh)
-
-            if REPO_DIR.exists():
-                subprocess.run(["rm", "-rf", str(REPO_DIR)], check=True)
-            REPO_DIR.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(REPO_TAR, "r:gz") as tf:
-                tf.extractall(path=REPO_DIR, filter="data")
+            log_fh.write(f"[STAGE_C_CONFIG_OK] source={cfg_source_resolved} run_name={eff_run_name}\n")
+            log_fh.flush()
 
             # 1. Download Stage B train/val locally and VERIFY exact SHA-256 against Stage B manifest
             data_dir = Path("/content/stage_c_data")
@@ -973,6 +1076,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             # 5. Confirmed best-checkpoint gate BEFORE GGUF export (path exists + finite eval_loss)
             verify_best_checkpoint_for_export(manifest, require_path_exists=True)
 
+            # 5b. For v2 (require_full_epochs_for_export=True), budget stop / <2 full epochs MUST
+            # report INCOMPLETE (non-zero) and skip declaring export DONE.
+            if eff_require_full_epochs:
+                full_ok, full_reason = check_full_epochs_completed(
+                    manifest, required_epochs=eff_target_epochs
+                )
+                if not full_ok:
+                    rc_final = 2
+                    write_stage_c_status(
+                        STATUS_PATH,
+                        status="INCOMPLETE",
+                        exit_code=2,
+                        gcs_status_uri=gcs_status_uri,
+                        canonical_gcs_status_uri=canonical_status_uri,
+                        details={
+                            "run_name": eff_run_name,
+                            "reason": full_reason,
+                            "adapter_gcs_uri": adapter_gcs_uri,
+                            "best_model_checkpoint": manifest.get("best_model_checkpoint"),
+                            "best_eval_loss": manifest.get("best_eval_loss"),
+                            "global_steps": manifest.get("global_steps"),
+                            "planned_total_steps": manifest.get("planned_total_steps"),
+                            "completed_epochs": manifest.get("completed_epochs"),
+                            "target_epochs": eff_target_epochs,
+                            "graceful_budget_stop_triggered": manifest.get("graceful_budget_stop_triggered"),
+                        },
+                        log_fh=log_fh,
+                    )
+                    status_written = True
+                    return rc_final
+
             export_info: dict[str, Any] = {}
             if not args.skip_export:
                 export_out_dir = Path(f"/content/export_{eff_run_name}")
@@ -996,6 +1130,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--gcs-uri",
                     export_gcs_uri,
                 ]
+                if eff_model_revision:
+                    export_cmd.extend(["--model-revision", eff_model_revision])
                 for stop_tok in eff_modelfile_stops:
                     export_cmd.extend(["--modelfile-stop", stop_tok])
                 rc_exp = _stream_cmd(export_cmd, "STAGE_C_EXPORT_GGUF", log_fh, cwd=str(REPO_DIR))
