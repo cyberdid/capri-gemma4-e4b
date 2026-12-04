@@ -25,7 +25,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SFT_V2_CONFIG = REPO_ROOT / "configs" / "sft_v2.json"
-R1_SUBTYPES_YAML = REPO_ROOT / "ar" / "rounds" / "round1" / "05_r1_03_lr25e5_r32a64_subtypes.yaml"
+R1_WINNER_YAML = REPO_ROOT / "ar" / "rounds" / "round1" / "09_r1_08_official_lr2e4_r32a64.yaml"
 STAGE_B_V1_MANIFEST = REPO_ROOT / "manifests" / "stage_B_manifest.json"
 V1_VAL_SHA256 = "a5a5c2cb8a21a995c10d69e05ab6f50e80a9df09efd97fbdea2ad9308b8f1937"
 
@@ -434,16 +434,16 @@ def test_sft_v2_config_matches_spec_and_has_no_bucket_secret() -> None:
     assert "gs://" not in raw_text, "Never commit real GCS bucket URIs into git config!"
 
     cfg = json.loads(raw_text)
-    r1_yaml = yaml.safe_load(R1_SUBTYPES_YAML.read_text(encoding="utf-8"))
+    r1_yaml = yaml.safe_load(R1_WINNER_YAML.read_text(encoding="utf-8"))
     expected_weights = r1_yaml["data"]["subtype_weights"]
 
     assert cfg["run_name"] == "capri-sft-v2"
     assert cfg["base_model"] == "google/gemma-4-E4B-it"
-    assert cfg["lr"] == pytest.approx(2.5e-4)
+    assert cfg["lr"] == pytest.approx(2.0e-4)
     assert cfg["lora_r"] == 32
     assert cfg["lora_alpha"] == 64
-    assert cfg["lora_dropout"] == pytest.approx(0.05)
-    assert cfg["subtype_weights"] == expected_weights
+    assert cfg["lora_dropout"] == pytest.approx(0.0)
+    assert cfg["subtype_weights"] == expected_weights == {}
     assert cfg["epochs"] == pytest.approx(2.0)
     assert cfg["lr_scheduler_type"] == "cosine"
     assert cfg["warmup_ratio"] == pytest.approx(0.05)
@@ -465,12 +465,12 @@ def test_train_sft_qlora_json_only_hyperparams_and_subtype_weights(tmp_path: Pat
     sys.path.insert(0, str(REPO_ROOT / "train"))
     import train_sft_qlora
 
-    # 1. Load configs/sft_v2.json directly
+    # 1. Load configs/sft_v2.json directly (finalized to Round 1 winner r1_08_official_lr2e4_r32a64)
     cfg = train_sft_qlora.parse_args(["--config", str(SFT_V2_CONFIG), "--dry-run"])
-    assert cfg.lr == pytest.approx(2.5e-4)
+    assert cfg.lr == pytest.approx(2.0e-4)
     assert cfg.lora_r == 32
     assert cfg.lora_alpha == 64
-    assert cfg.lora_dropout == pytest.approx(0.05)
+    assert cfg.lora_dropout == pytest.approx(0.0)
     assert cfg.lr_scheduler_type == "cosine"
     assert cfg.epochs == pytest.approx(2.0)
     assert cfg.eval_steps == 25
@@ -481,8 +481,7 @@ def test_train_sft_qlora_json_only_hyperparams_and_subtype_weights(tmp_path: Pat
     assert cfg.budget_limit_cu == pytest.approx(40.0)
     assert cfg.export_reserve_cu == pytest.approx(4.0)
     assert cfg.resume_from_checkpoint is None
-    assert cfg.subtype_weights["consent_off_refusal"] == pytest.approx(2.0)
-    assert cfg.subtype_weights["refuse_sudo_in_run_command"] == pytest.approx(1.5)
+    assert cfg.subtype_weights == {}
 
     # 2. Mutating ONLY JSON changes hyperparameters without any code edits
     mutated = json.loads(SFT_V2_CONFIG.read_text(encoding="utf-8"))
