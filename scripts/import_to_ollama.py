@@ -195,6 +195,7 @@ def build_modelfile(
     draft_num_predict: int = 0,
     temperature: float = 0.0,
     top_p: float = 1.0,
+    stops: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Generate an Ollama Modelfile matching Gemma 4 & B-12 expectations.
 
@@ -217,6 +218,10 @@ def build_modelfile(
         f"PARAMETER temperature {temperature}",
         f"PARAMETER top_p {top_p}",
     ]
+    for tok in stops or ():
+        if "\n" in tok or "\r" in tok:
+            raise ValueError(f"Modelfile stop token must not contain newlines: {tok!r}")
+        lines.append(f'PARAMETER stop "{tok}"')
     modelfile = "\n".join(lines) + "\n"
     for line in lines:
         directive = line.split()[0].upper()

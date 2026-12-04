@@ -123,6 +123,9 @@ class SFTTrainConfig:
     dry_run: bool
     resume_from_checkpoint: str | None = None
     no_reduce_max_steps: bool = False
+    lr_scheduler_type: str = "cosine"
+    subtype_weights: dict[str, float] | None = None
+    multiturn_weight: float = 1.0
 
 
 def parse_target_modules(raw: str | None) -> list[str] | str | None:
@@ -200,8 +203,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Group batches by sequence length (useful if --batch-size > 1).",
     )
     parser.add_argument("--lr", type=float, default=1.5e-4)
+    parser.add_argument("--lr-scheduler-type", default="cosine")
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument(
+        "--subtype-weights-json",
+        default=None,
+        help="Optional JSON object mapping Capri subtype -> positive float weight (or set subtype_weights in --config JSON).",
+    )
+    parser.add_argument("--multiturn-weight", type=float, default=1.0)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
@@ -289,6 +299,7 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
     parser = build_parser()
     # Two-pass parse so JSON --config supplies defaults while explicit CLI flags win
     pre_args, _ = parser.parse_known_args(argv)
+    cfg_subtype_weights: dict[str, float] | None = None
     if pre_args.config:
         cfg_data = json.loads(Path(pre_args.config).read_text(encoding="utf-8"))
         if not isinstance(cfg_data, dict):
@@ -304,16 +315,30 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
                 defaults_to_set["no_4bit"] = not bool(v)
             elif k == "gradient_checkpointing":
                 defaults_to_set["no_gradient_checkpointing"] = not bool(v)
+            elif k == "subtype_weights":
+                if v is not None:
+                    if not isinstance(v, dict):
+                        raise ValueError("subtype_weights in --config must be a JSON object")
+                    cfg_subtype_weights = _parse_subtype_weights_dict(v)
             elif k in valid_dests:
                 defaults_to_set[k] = v
         parser.set_defaults(**defaults_to_set)
     args = parser.parse_args(argv)
+    if args.subtype_weights_json:
+        raw_sw = json.loads(args.subtype_weights_json)
+        if not isinstance(raw_sw, dict):
+            raise ValueError("--subtype-weights-json must decode to a JSON object")
+        resolved_subtype_weights = _parse_subtype_weights_dict(raw_sw)
+    else:
+        resolved_subtype_weights = cfg_subtype_weights
     if args.max_seq_len < 256:
         raise ValueError(f"--max-seq-len must be >= 256, got {args.max_seq_len}")
     if args.lora_r < 1 or args.lora_alpha < 1:
         raise ValueError("--lora-r and --lora-alpha must be positive integers")
     if args.lr <= 0:
         raise ValueError(f"--lr must be > 0, got {args.lr}")
+    if not math.isfinite(float(args.multiturn_weight)) or float(args.multiturn_weight) <= 0.0:
+        raise ValueError(f"--multiturn-weight must be finite and > 0, got {args.multiturn_weight}")
     if args.gcs_uri and not args.gcs_uri.startswith("gs://"):
         raise ValueError(f"--gcs-uri must start with gs://, got {args.gcs_uri}")
     resume_ckpt_raw = str(args.resume_from_checkpoint).strip() if args.resume_from_checkpoint else None
@@ -366,7 +391,154 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         dry_run=args.dry_run,
         resume_from_checkpoint=resume_ckpt,
         no_reduce_max_steps=no_reduce_max_steps,
+        lr_scheduler_type=str(args.lr_scheduler_type),
+        subtype_weights=resolved_subtype_weights,
+        multiturn_weight=float(args.multiturn_weight),
     )
+
+
+def _parse_subtype_weights_dict(raw: dict[Any, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, bool):
+            raise ValueError(f"subtype_weights[{key!r}] must be numeric, got bool")
+        val = float(v)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"subtype_weights[{key!r}] must be finite and > 0, got {v!r}")
+        out[key] = val
+    return out
+
+
+def apply_sft_subtype_weights(
+    rows: Sequence[dict[str, Any]],
+    *,
+    subtype_weights: dict[str, float] | None,
+    multiturn_weight: float = 1.0,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministically reweight ONLY Capri train rows by subtype while preserving open replay rows.
+
+    - Separates Capri rows (having a non-empty non-open ``subtype``) from open replay rows.
+    - Applies deterministic largest-remainder subtype quota resampling (matching
+      ``ar.splits.apply_recipe_train_weights_with_stats``) strictly on the Capri pool so total
+      Capri count stays fixed and open replay count/ratio is never distorted.
+    - If ``subtype_weights`` is empty/all-1.0 and ``multiturn_weight == 1.0``, returns ``list(rows)``
+      unchanged (identity).
+    """
+    import random
+    import zlib
+    from collections import Counter, defaultdict
+
+    weights = dict(subtype_weights or {})
+    if not rows or (
+        all(abs(float(w) - 1.0) <= 1e-9 for w in weights.values())
+        and abs(float(multiturn_weight) - 1.0) <= 1e-9
+    ):
+        return list(rows), {
+            "applied": False,
+            "total_rows": len(rows),
+            "capri_rows_reweighted": 0,
+            "open_rows_preserved": 0,
+        }
+
+    capri_rows: list[dict[str, Any]] = []
+    open_rows: list[dict[str, Any]] = []
+    for row in rows:
+        st = str(row.get("subtype") or "").strip()
+        cat = str(row.get("category") or "").strip()
+        if st and not st.startswith("open_") and not cat.startswith("open_"):
+            capri_rows.append(row)
+        else:
+            open_rows.append(row)
+
+    if not capri_rows:
+        return list(rows), {
+            "applied": False,
+            "total_rows": len(rows),
+            "capri_rows_reweighted": 0,
+            "open_rows_preserved": len(open_rows),
+        }
+
+    by_subtype: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
+    for row in capri_rows:
+        st = str(row.get("subtype") or "").strip()
+        w_st = float(weights.get(st, 1.0))
+        user_turns = sum(
+            1 for m in (row.get("messages") or []) if isinstance(m, dict) and m.get("role") == "user"
+        )
+        w_mt = float(multiturn_weight) if (abs(multiturn_weight - 1.0) > 1e-9 and user_turns >= 2) else 1.0
+        eff_w = max(1e-6, w_st * w_mt)
+        by_subtype[st].append((row, eff_w))
+
+    baseline_counts = {st: len(items) for st, items in sorted(by_subtype.items())}
+    n_capri = len(capri_rows)
+    subtype_mass = {st: sum(w for _, w in items) for st, items in by_subtype.items()}
+    total_mass = sum(subtype_mass.values())
+
+    quotas: dict[str, int] = {}
+    remainders: list[tuple[float, str]] = []
+    for st in sorted(by_subtype):
+        exact = n_capri * (subtype_mass[st] / total_mass)
+        base = max(1, int(math.floor(exact)))
+        quotas[st] = base
+        remainders.append((exact - base, st))
+
+    assigned = sum(quotas.values())
+    if assigned < n_capri:
+        remainders.sort(key=lambda t: (-t[0], t[1]))
+        idx = 0
+        while assigned < n_capri:
+            _, st = remainders[idx % len(remainders)]
+            quotas[st] += 1
+            assigned += 1
+            idx += 1
+    elif assigned > n_capri:
+        trim_order = sorted(quotas.keys(), key=lambda s: (-quotas[s], s))
+        idx = 0
+        while assigned > n_capri:
+            st = trim_order[idx % len(trim_order)]
+            if quotas[st] > 1:
+                quotas[st] -= 1
+                assigned -= 1
+            idx += 1
+
+    reweighted_capri: list[dict[str, Any]] = []
+    for st in sorted(by_subtype):
+        pool = sorted(by_subtype[st], key=lambda pair: str(pair[0].get("id") or ""))
+        q = quotas[st]
+        st_rng = random.Random(seed ^ (zlib.crc32(st.encode("utf-8")) & 0xFFFFFFFF))
+        pool_rows = [r for r, _ in pool]
+        pool_weights = [w for _, w in pool]
+        uniform_intra = all(abs(w - pool_weights[0]) <= 1e-9 for w in pool_weights)
+        if uniform_intra:
+            full_copies = q // len(pool_rows)
+            rem = q % len(pool_rows)
+            for _ in range(full_copies):
+                reweighted_capri.extend(pool_rows)
+            if rem > 0:
+                shuffled = list(pool_rows)
+                st_rng.shuffle(shuffled)
+                reweighted_capri.extend(shuffled[:rem])
+        else:
+            reweighted_capri.extend(st_rng.choices(pool_rows, weights=pool_weights, k=q))
+
+    combined = [*reweighted_capri, *open_rows]
+    final_rng = random.Random(seed)
+    final_rng.shuffle(combined)
+    actual_counts = dict(sorted(Counter(str(r.get("subtype") or "") for r in reweighted_capri).items()))
+    return combined, {
+        "applied": True,
+        "total_rows": len(combined),
+        "capri_rows_reweighted": len(reweighted_capri),
+        "open_rows_preserved": len(open_rows),
+        "subtype_weights": weights,
+        "multiturn_weight": float(multiturn_weight),
+        "baseline_subtype_counts": baseline_counts,
+        "actual_subtype_counts": actual_counts,
+    }
 
 
 def gcs_cp(src: str, dst: str, recursive: bool = False) -> None:
@@ -2020,7 +2192,7 @@ def run_dry_run(cfg: SFTTrainConfig) -> dict[str, Any]:
             "bf16": True,
             "gradient_checkpointing": True,
             "optim": "paged_adamw_8bit",
-            "lr_scheduler_type": "cosine",
+            "lr_scheduler_type": cfg.lr_scheduler_type,
             "max_length": cfg.max_seq_len,
             "assistant_only_loss": cfg.assistant_only_loss,
             "enable_thinking": cfg.enable_thinking,
@@ -2450,6 +2622,20 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         jsonl_path: Path, split_name: str, *, log_preview: bool = False
     ) -> tuple[Dataset, dict[str, Any]]:
         rows = load_jsonl_rows(jsonl_path)
+        weighting_stats: dict[str, Any] | None = None
+        if split_name == "train" and (cfg.subtype_weights or abs(cfg.multiturn_weight - 1.0) > 1e-9):
+            rows, weighting_stats = apply_sft_subtype_weights(
+                rows,
+                subtype_weights=cfg.subtype_weights,
+                multiturn_weight=cfg.multiturn_weight,
+                seed=cfg.seed,
+            )
+            print(
+                f"[SUBTYPE_WEIGHTS:train] applied={weighting_stats['applied']} "
+                f"capri_reweighted={weighting_stats['capri_rows_reweighted']} "
+                f"open_preserved={weighting_stats['open_rows_preserved']}",
+                flush=True,
+            )
         markers = Gemma4TurnTokenIds.from_tokenizer(tokenizer)
         tokenized_records, filter_stats = tokenize_and_filter_sft_rows(
             rows,
@@ -2483,6 +2669,8 @@ def run_training(cfg: SFTTrainConfig) -> Path:
             assistant_only_loss=cfg.assistant_only_loss,
         )
         mask_stats["length_filter"] = filter_stats
+        if weighting_stats is not None:
+            mask_stats["subtype_weighting"] = weighting_stats
         print(
             f"[MASK_STATS:{split_name}] examples={mask_stats['num_examples']} "
             f"total_tokens={mask_stats['total_tokens']} "
@@ -2605,7 +2793,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
             "learning_rate": cfg.lr,
             "warmup_steps": cfg.warmup_ratio,
             "weight_decay": cfg.weight_decay,
-            "lr_scheduler_type": "cosine",
+            "lr_scheduler_type": cfg.lr_scheduler_type,
             "optim": eff_optim,
             "bf16": True,
             "tf32": torch.cuda.is_available(),

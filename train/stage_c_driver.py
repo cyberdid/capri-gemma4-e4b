@@ -577,17 +577,18 @@ def _ensure_adapter_uploaded_to_gcs(adapter_dir: Path, gcs_adapter_uri: str, log
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Colab Stage C SFT v1 + GGUF export driver.")
+    p = argparse.ArgumentParser(description="Colab Stage C SFT + GGUF export driver.")
     p.add_argument("--gcs-root", default=DEFAULT_GCS_ROOT)
-    p.add_argument("--run-name", default="capri-sft-v1")
+    p.add_argument("--run-name", default=None)
     p.add_argument("--config", default="configs/sft_v1.json")
     p.add_argument("--stage-b-manifest", default="/content/stage_B_manifest.json")
     p.add_argument("--train-uri", default=None)
     p.add_argument("--val-uri", default=None)
-    p.add_argument("--export-quant", default="Q4_K_M")
-    p.add_argument("--budget-limit-cu", type=float, default=24.0)
-    p.add_argument("--export-reserve-cu", type=float, default=2.5)
-    p.add_argument("--probe-steps", type=int, default=5)
+    p.add_argument("--export-outtype", default=None, choices=["bf16", "f16"])
+    p.add_argument("--export-quant", default=None)
+    p.add_argument("--budget-limit-cu", type=float, default=None)
+    p.add_argument("--export-reserve-cu", type=float, default=None)
+    p.add_argument("--probe-steps", type=int, default=None)
     p.add_argument("--has-cheaper-fallback", action="store_true")
     p.add_argument("--stop-file", default="/content/STAGE_C_STOP_FOR_EXPORT")
     p.add_argument("--status-gcs-uri", default=None)
@@ -619,6 +620,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _load_optional_json_config(config_arg: str) -> dict[str, Any]:
+    candidates = [
+        Path(config_arg),
+        Path(__file__).resolve().parents[1] / config_arg,
+        REPO_DIR / config_arg,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+    return {}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.run_preflight_only:
@@ -628,38 +642,69 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
+    cfg_json = _load_optional_json_config(args.config)
+    eff_run_name = args.run_name or str(cfg_json.get("run_name") or "capri-sft-v1")
+    eff_data_subdir = str(cfg_json.get("data_subdir") or "data/stage_B/final").strip("/")
+    eff_manifest_rel = str(cfg_json.get("stage_b_manifest") or "manifests/stage_B_manifest.json")
+    eff_export_outtype = args.export_outtype or str(cfg_json.get("export_outtype") or "bf16")
+    eff_export_quant = args.export_quant or str(cfg_json.get("export_quant") or "Q4_K_M")
+    eff_budget_limit_cu = (
+        float(args.budget_limit_cu)
+        if args.budget_limit_cu is not None
+        else float(cfg_json.get("budget_limit_cu", 24.0))
+    )
+    eff_export_reserve_cu = (
+        float(args.export_reserve_cu)
+        if args.export_reserve_cu is not None
+        else float(cfg_json.get("export_reserve_cu", 2.5))
+    )
+    eff_probe_steps = (
+        int(args.probe_steps)
+        if args.probe_steps is not None
+        else int(cfg_json.get("probe_steps", 5))
+    )
+    raw_stops = cfg_json.get("modelfile_stops")
+    eff_modelfile_stops: list[str] = (
+        [str(s) for s in raw_stops if str(s)]
+        if isinstance(raw_stops, list)
+        else []
+    )
+
     gcs_root = args.gcs_root.rstrip("/")
     resume_cfg = resolve_resume_config(
         args.resume_from_gcs,
         args.resume_local_dir,
-        run_name=args.run_name,
+        run_name=eff_run_name,
         gcs_root=gcs_root,
     )
     eff_no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_cfg["enabled"])
     eff_require_4bit = bool(args.require_4bit) or bool(resume_cfg["enabled"])
-    train_uri = args.train_uri or f"{gcs_root}/data/stage_B/final/train.jsonl"
-    val_uri = args.val_uri or f"{gcs_root}/data/stage_B/final/val.jsonl"
-    sft_gcs_uri = f"{gcs_root}/runs/{args.run_name}"
-    export_gcs_uri = f"{gcs_root}/exports/{args.run_name}"
-    gcs_log_uri = f"{gcs_root}/logs/{args.run_name}.log"
+    train_uri = args.train_uri or f"{gcs_root}/{eff_data_subdir}/train.jsonl"
+    val_uri = args.val_uri or f"{gcs_root}/{eff_data_subdir}/val.jsonl"
+    sft_gcs_uri = f"{gcs_root}/runs/{eff_run_name}"
+    export_gcs_uri = f"{gcs_root}/exports/{eff_run_name}"
+    gcs_log_uri = f"{gcs_root}/logs/{eff_run_name}.log"
     canonical_status_uri = f"{sft_gcs_uri}/stage_c_status.json"
     gcs_status_uri = args.status_gcs_uri or canonical_status_uri
 
     plan = {
         "stage": "stage_C",
-        "run_name": args.run_name,
+        "run_name": eff_run_name,
         "config": args.config,
         "stage_b_manifest": args.stage_b_manifest,
+        "stage_b_manifest_repo_fallback": eff_manifest_rel,
         "train_uri": train_uri,
         "val_uri": val_uri,
         "sft_gcs_uri": sft_gcs_uri,
         "export_gcs_uri": export_gcs_uri,
         "gcs_log_uri": gcs_log_uri,
         "gcs_status_uri": gcs_status_uri,
-        "export_quant": args.export_quant,
-        "budget_limit_cu": args.budget_limit_cu,
-        "export_reserve_cu": args.export_reserve_cu,
-        "probe_steps": args.probe_steps,
+        "export_outtype": eff_export_outtype,
+        "export_quant": eff_export_quant,
+        "modelfile_stops": eff_modelfile_stops,
+        "budget_limit_cu": eff_budget_limit_cu,
+        "export_reserve_cu": eff_export_reserve_cu,
+        "probe_steps": eff_probe_steps,
         "has_cheaper_fallback": args.has_cheaper_fallback,
         "stop_file": args.stop_file,
         "resume_from_gcs": resume_cfg["resume_from_gcs"],
@@ -714,7 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             manifest_p_stage_b = Path(args.stage_b_manifest)
             if not manifest_p_stage_b.is_file():
-                repo_fallback = REPO_DIR / "manifests" / "stage_B_manifest.json"
+                repo_fallback = REPO_DIR / eff_manifest_rel
                 if repo_fallback.is_file():
                     manifest_p_stage_b = repo_fallback
             hash_check = verify_stage_b_dataset_hashes(manifest_p_stage_b, local_train, local_val)
@@ -779,7 +824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gcs_status_uri=None,
                 canonical_gcs_status_uri=canonical_status_uri,
                 details={
-                    "run_name": args.run_name,
+                    "run_name": eff_run_name,
                     "phase": "training",
                     "preflight": preflight_info,
                     "stage_b_verified_sha256": hash_check["verified_sha256"],
@@ -800,12 +845,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 log_fh.flush()
 
-            sft_out_dir = Path("/content/outputs") / args.run_name
+            sft_out_dir = Path("/content/outputs") / eff_run_name
+            cfg_path_in_repo = Path(args.config) if Path(args.config).is_absolute() else (REPO_DIR / args.config)
             train_cmd = [
                 sys.executable,
                 str(REPO_DIR / "train" / "train_sft_qlora.py"),
                 "--config",
-                str(REPO_DIR / args.config),
+                str(cfg_path_in_repo),
                 "--train-file",
                 str(local_train),
                 "--val-file",
@@ -815,13 +861,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--gcs-uri",
                 sft_gcs_uri,
                 "--run-name",
-                args.run_name,
+                eff_run_name,
                 "--budget-limit-cu",
-                str(args.budget_limit_cu),
+                str(eff_budget_limit_cu),
                 "--export-reserve-cu",
-                str(args.export_reserve_cu),
+                str(eff_export_reserve_cu),
                 "--probe-steps",
-                str(args.probe_steps),
+                str(eff_probe_steps),
                 "--stop-file",
                 str(args.stop_file),
             ]
@@ -831,7 +877,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 train_cmd.extend(["--resume-from-checkpoint", str(resume_local_path)])
             if eff_no_reduce_max_steps:
                 train_cmd.append("--no-reduce-max-steps")
-            rc_train = _stream_cmd(train_cmd, "STAGE_C_SFT_V1", log_fh, cwd=str(REPO_DIR))
+            rc_train = _stream_cmd(train_cmd, "STAGE_C_SFT", log_fh, cwd=str(REPO_DIR))
             if rc_train == 43:
                 rc_final = 43
                 write_stage_c_status(
@@ -840,7 +886,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     exit_code=43,
                     gcs_status_uri=gcs_status_uri,
                     canonical_gcs_status_uri=canonical_status_uri,
-                    details={"run_name": args.run_name, "reason": "5_step_forecast_exceeded_budget"},
+                    details={"run_name": eff_run_name, "reason": "5_step_forecast_exceeded_budget"},
                     log_fh=log_fh,
                 )
                 status_written = True
@@ -855,14 +901,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "to bs=1/ga=16/group_by_length=False because changing batch/sampler "
                             "profile breaks checkpoint resume integrity."
                         )
-                    cfg_obj = json.loads((REPO_DIR / args.config).read_text(encoding="utf-8"))
+                    cfg_obj = json.loads(cfg_path_in_repo.read_text(encoding="utf-8"))
                     cfg_obj["auto_gpu_profile"] = False
                     cfg_obj["load_in_4bit"] = True
                     cfg_obj["gradient_checkpointing"] = True
                     cfg_obj["batch_size"] = 1
                     cfg_obj["grad_accum"] = 16
                     cfg_obj["group_by_length"] = False
-                    safe_cfg_path = Path("/content/sft_v1_oom_safe.json")
+                    safe_cfg_path = Path("/content/sft_oom_safe.json")
                     safe_cfg_path.write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
                     safe_cmd = [
                         sys.executable,
@@ -878,17 +924,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "--gcs-uri",
                         sft_gcs_uri,
                         "--run-name",
-                        args.run_name,
+                        eff_run_name,
                         "--batch-size",
                         "1",
                         "--grad-accum",
                         "16",
                         "--budget-limit-cu",
-                        str(args.budget_limit_cu),
+                        str(eff_budget_limit_cu),
                         "--export-reserve-cu",
-                        str(args.export_reserve_cu),
+                        str(eff_export_reserve_cu),
                         "--probe-steps",
-                        str(args.probe_steps),
+                        str(eff_probe_steps),
                         "--stop-file",
                         str(args.stop_file),
                     ]
@@ -896,7 +942,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         safe_cmd.append("--has-cheaper-fallback")
                     if eff_no_reduce_max_steps:
                         safe_cmd.append("--no-reduce-max-steps")
-                    rc_train = _stream_cmd(safe_cmd, "STAGE_C_SFT_V1_OOM_SAFE", log_fh, cwd=str(REPO_DIR))
+                    rc_train = _stream_cmd(safe_cmd, "STAGE_C_SFT_OOM_SAFE", log_fh, cwd=str(REPO_DIR))
                     if rc_train == 43:
                         rc_final = 43
                         write_stage_c_status(
@@ -905,7 +951,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             exit_code=43,
                             gcs_status_uri=gcs_status_uri,
                             canonical_gcs_status_uri=canonical_status_uri,
-                            details={"run_name": args.run_name, "reason": "5_step_forecast_exceeded_budget_oom_safe"},
+                            details={"run_name": eff_run_name, "reason": "5_step_forecast_exceeded_budget_oom_safe"},
                             log_fh=log_fh,
                         )
                         status_written = True
@@ -929,7 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             export_info: dict[str, Any] = {}
             if not args.skip_export:
-                export_out_dir = Path(f"/content/export_{args.run_name}")
+                export_out_dir = Path(f"/content/export_{eff_run_name}")
                 export_cmd = [
                     sys.executable,
                     str(REPO_DIR / "train" / "export_gguf.py"),
@@ -938,18 +984,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--adapter-path",
                     str(adapter_dir),
                     "--run-name",
-                    args.run_name,
+                    eff_run_name,
                     "--output-dir",
                     str(export_out_dir),
                     "--llama-cpp-dir",
                     "/content/llama.cpp",
                     "--outtype",
-                    "bf16",
+                    eff_export_outtype,
                     "--quant",
-                    args.export_quant,
+                    eff_export_quant,
                     "--gcs-uri",
                     export_gcs_uri,
                 ]
+                for stop_tok in eff_modelfile_stops:
+                    export_cmd.extend(["--modelfile-stop", stop_tok])
                 rc_exp = _stream_cmd(export_cmd, "STAGE_C_EXPORT_GGUF", log_fh, cwd=str(REPO_DIR))
                 if rc_exp != 0:
                     raise RuntimeError(f"GGUF export failed with rc={rc_exp}")
@@ -963,7 +1011,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gcs_status_uri=gcs_status_uri,
                 canonical_gcs_status_uri=canonical_status_uri,
                 details={
-                    "run_name": args.run_name,
+                    "run_name": eff_run_name,
                     "adapter_gcs_uri": adapter_gcs_uri,
                     "export_gcs_uri": export_gcs_uri,
                     "best_model_checkpoint": manifest.get("best_model_checkpoint"),
@@ -988,7 +1036,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     exit_code=rc_final if rc_final != 0 else 1,
                     gcs_status_uri=gcs_status_uri,
                     canonical_gcs_status_uri=canonical_status_uri,
-                    details={"run_name": args.run_name, "error": status_error or "aborted"},
+                    details={"run_name": eff_run_name, "error": status_error or "aborted"},
                     log_fh=log_fh,
                 )
             stop_sync.set()

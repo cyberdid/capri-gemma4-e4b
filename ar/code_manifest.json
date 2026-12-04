@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "ce823a558e09647f4f9e5693da6665e0d9f321e1",
+  "git_commit": "ba15eeb4d6586c89583632c6a047f156cce9848e",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -19,9 +19,9 @@
     "ar/colab_queue_driver.py": "ef82930a80e1ba20a0deb683288624a278c2df51fcd5d067abbb5be4ae5368e0",
     "ar/run_autoresearch.sh": "b0dc9e6140d1df713ba2b637affdf5bd54248366202d5da7a5b4246c94860cc7",
     "ar/build_code_manifest.py": "4d8512ee862c243ade675eec483a03cf31f8147dcaf0ff2aa7ff351d194bf984",
-    "scripts/run_stage_C.sh": "e5cf2f2ef4aea0cec68995c7c796672751ce29ee3a880aa954f9f5e06b201e42",
-    "train/train_sft_qlora.py": "6d7c4b54aa77047573a486e3f3eb22fff93472f3eda4d775388e0c416368159b",
-    "train/stage_c_driver.py": "6b773930647ca53ee340c42b4c72389ccbcaafd15061552e2f9e4360dc6e5ab8",
+    "scripts/run_stage_C.sh": "55116fe85bfe542f5b2ce42edb6dd9a5e24f572c1769d891d937786916aee84c",
+    "train/train_sft_qlora.py": "053a5819b6a081d474c55b8226170151f5ee9e6c4f82c5968b0f9dc7dacbebcb",
+    "train/stage_c_driver.py": "d1ad4c60b11932a189e656aa887afbdf8c3117406053d28e4a1f281b5371815a",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
     "src/capri_ft/prompts.py": "3ceb08bb49532d9547456cd85a0c5a38cc6a1080ede761109ccf7155482cd201",
     "src/capri_ft/teacher_gates.py": "0790a9208d725020e574370c43c05bc3788367c01836deebb5ea4b91fc82fe12",
@@ -34,5 +34,5 @@
     "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
     "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c"
   },
-  "generated_utc": "2026-12-04T05:02:59Z"
+  "generated_utc": "2026-12-04T13:00:44Z"
 }

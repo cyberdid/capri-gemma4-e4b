@@ -22,6 +22,8 @@ if [[ "${LAUNCHER_MODE}" != "stage_c" && "${LAUNCHER_MODE}" != "autoresearch" ]]
   exit 1
 fi
 RUN_NAME="${CAPRI_RUN_NAME:-capri-sft-v1}"
+SFT_CONFIG_REL="${CAPRI_CONFIG:-configs/sft_v1.json}"
+DATA_SUBDIR="${CAPRI_DATA_SUBDIR:-data/stage_B/final}"
 SESSION_BASE="${CAPRI_COLAB_SESSION:-capri-stage-C-v1}"
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
   GPU_ORDER_STR="${CAPRI_GPU_ORDER:-H100 A100 L4}"
@@ -256,8 +258,10 @@ if [[ -n "${RESUME_FROM_GCS}" ]]; then
 fi
 
 GCS_ROOT="${GCS_ROOT%/}"
-TRAIN_GCS_URI="${GCS_ROOT}/data/stage_B/final/train.jsonl"
-VAL_GCS_URI="${GCS_ROOT}/data/stage_B/final/val.jsonl"
+DATA_SUBDIR="${DATA_SUBDIR#/}"
+DATA_SUBDIR="${DATA_SUBDIR%/}"
+TRAIN_GCS_URI="${GCS_ROOT}/${DATA_SUBDIR}/train.jsonl"
+VAL_GCS_URI="${GCS_ROOT}/${DATA_SUBDIR}/val.jsonl"
 EXPORT_GCS_URI="${GCS_ROOT}/exports/${RUN_NAME}"
 
 # 0. Pre-flight Stage B SHA-256 verification BEFORE touching Colab (0 CU spent on mismatch!)
@@ -1402,6 +1406,9 @@ cmd = [
     "/content/stage_c_driver.py",
     "--gcs-root", ${GCS_ROOT@Q},
     "--run-name", ${RUN_NAME@Q},
+    "--config", ${SFT_CONFIG_REL@Q},
+    "--train-uri", ${TRAIN_GCS_URI@Q},
+    "--val-uri", ${VAL_GCS_URI@Q},
     "--stage-b-manifest", "/content/stage_B_manifest.json",
     "--status-gcs-uri", ${TIER_STATUS_GCS_URI@Q},
     "--budget-limit-cu", "${REMAINING_BUDGET}",

@@ -68,6 +68,7 @@ class ExportGGUFConfig:
     dry_run: bool
     require_best_checkpoint: bool = True
     device_map: str = "auto"
+    modelfile_stops: tuple[str, ...] = ()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -139,6 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Transformers device_map for base model load (default: auto; use 'cpu' for CPU tests).",
     )
+    parser.add_argument(
+        "--modelfile-stop",
+        dest="modelfile_stops",
+        action="append",
+        default=None,
+        help="Optional Ollama Modelfile stop token (repeatable, e.g. --modelfile-stop '<turn|>' --modelfile-stop '<eos>').",
+    )
     return parser
 
 
@@ -168,6 +176,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ExportGGUFConfig:
         dry_run=args.dry_run,
         require_best_checkpoint=not args.allow_unverified_checkpoint,
         device_map=args.device_map,
+        modelfile_stops=tuple(s for s in (args.modelfile_stops or []) if str(s)),
     )
 
 
@@ -259,20 +268,26 @@ def render_ollama_modelfile(
     draft_num_predict: int = 0,
     temperature: float = 0.0,
     top_p: float = 1.0,
+    stops: Sequence[str] | None = None,
 ) -> str:
     """Generate a B-12-compatible Ollama Modelfile for Gemma 4 E4B.
 
     Preserves Ollama's native Gemma 4 GGUF detection by omitting RENDERER, PARSER,
     and TEMPLATE overrides (aligned with ``scripts/import_to_ollama.py``).
     """
-    return (
-        f"FROM ./{gguf_filename}\n"
-        f"PARAMETER num_ctx {num_ctx}\n"
-        f"PARAMETER num_predict {num_predict}\n"
-        f"PARAMETER draft_num_predict {draft_num_predict}\n"
-        f"PARAMETER temperature {temperature}\n"
-        f"PARAMETER top_p {top_p}\n"
-    )
+    lines = [
+        f"FROM ./{gguf_filename}",
+        f"PARAMETER num_ctx {num_ctx}",
+        f"PARAMETER num_predict {num_predict}",
+        f"PARAMETER draft_num_predict {draft_num_predict}",
+        f"PARAMETER temperature {temperature}",
+        f"PARAMETER top_p {top_p}",
+    ]
+    for tok in stops or ():
+        if "\n" in tok or "\r" in tok:
+            raise ValueError(f"Modelfile stop token must not contain newlines: {tok!r}")
+        lines.append(f'PARAMETER stop "{tok}"')
+    return "\n".join(lines) + "\n"
 
 
 def build_tokenizer_bundle(merged_dir: Path, bundle_dir: Path) -> dict[str, str]:
@@ -477,7 +492,10 @@ def run_export(cfg: ExportGGUFConfig) -> Path:
     checksums.update(build_tokenizer_bundle(merged_dir, bundle_dir / "tokenizer"))
 
     modelfile_path = bundle_dir / "Modelfile"
-    modelfile_path.write_text(render_ollama_modelfile(final_gguf.name), encoding="utf-8")
+    modelfile_path.write_text(
+        render_ollama_modelfile(final_gguf.name, stops=cfg.modelfile_stops or None),
+        encoding="utf-8",
+    )
     checksums[modelfile_path.name] = compute_sha256(modelfile_path)
 
     sha_lines = [f"{digest}  {rel_path}" for rel_path, digest in sorted(checksums.items())]

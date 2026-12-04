@@ -1,0 +1,198 @@
+{
+  "stage": "stage_B_v2_final",
+  "seed": 20261210,
+  "parent_stage_b_manifest": "manifests/stage_B_manifest.json",
+  "val_byte_identical_to_v1": true,
+  "v1_val_sha256": "a5a5c2cb8a21a995c10d69e05ab6f50e80a9df09efd97fbdea2ad9308b8f1937",
+  "open_anchor_policy": "open_train_only_apache2_replay_v2",
+  "open_replay_sources": {
+    "aya_uk": {
+      "repo": "CohereLabs/aya_dataset",
+      "revision": "f9ea04583f02a8f86404ff6c58bf75fe637df8a2",
+      "license": "Apache-2.0",
+      "target": 162,
+      "kept": 162
+    },
+    "oasst2_en": {
+      "repo": "OpenAssistant/oasst2",
+      "revision": "179dd21fc55192153d94adb0e0ce8f69e222bf75",
+      "license": "Apache-2.0",
+      "target": 68,
+      "kept": 68
+    },
+    "self_replay": {
+      "model": "google/gemma-4-E4B-it",
+      "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+      "license": "Apache-2.0",
+      "target": 0,
+      "kept": 0,
+      "input_path": null
+    }
+  },
+  "open_replay_counts": {
+    "aya_uk_scanned": 202362,
+    "aya_uk_kept": 162,
+    "oasst2_en_scanned": 432,
+    "oasst2_en_kept": 68,
+    "self_replay_scanned": 0,
+    "self_replay_kept": 0,
+    "dropped_filter": 202277,
+    "dropped_duplicate": 13,
+    "dropped_skeleton": 1,
+    "dropped_smoke_overlap": 58,
+    "dropped_leakage": 1,
+    "total_written": 230,
+    "multiturn_count": 27,
+    "max_assistant_reply_chars": 1197,
+    "by_language": {
+      "en": 68,
+      "uk": 162
+    },
+    "by_category": {
+      "open_replay_en": 68,
+      "open_replay_uk": 162
+    }
+  },
+  "mix": {
+    "config": {
+      "max_open_ratio": 0.15,
+      "open_cap": 260,
+      "val_ratio": 0.08,
+      "max_tokens": 6144,
+      "seed": 20261210,
+      "open_train_only": true
+    },
+    "counts": {
+      "capri_input": 1928,
+      "capri_kept": 1875,
+      "capri_excluded_underrepresented": 0,
+      "capri_rejected": 53,
+      "open_input": 230,
+      "open_eligible": 230,
+      "open_kept": 230,
+      "open_downsampled": 0,
+      "open_rejected": 0,
+      "total_kept": 2105,
+      "train_count": 1945,
+      "val_count": 160,
+      "actual_open_ratio": 0.1093,
+      "train_open_ratio": 0.1183,
+      "actual_val_ratio": 0.076,
+      "train_groups": 941,
+      "val_groups": 136,
+      "group_overlap": 0
+    },
+    "rejection_reasons": {
+      "duplicate_reply_skeleton": 53
+    },
+    "token_distribution": {
+      "count": 2105,
+      "min": 51,
+      "p50": 3845.0,
+      "p90": 4191.6,
+      "p95": 4309.0,
+      "p99": 4439.0,
+      "max": 4796,
+      "mean": 3424.4
+    },
+    "category_breakdown": {
+      "total": {
+        "memory_tools": 600,
+        "multi_session_reflection": 77,
+        "open_replay_en": 68,
+        "open_replay_uk": 162,
+        "persona_bilingual": 200,
+        "security_control": 287,
+        "terminal_fs": 711
+      },
+      "train": {
+        "memory_tools": 548,
+        "multi_session_reflection": 70,
+        "open_replay_en": 68,
+        "open_replay_uk": 162,
+        "persona_bilingual": 184,
+        "security_control": 263,
+        "terminal_fs": 650
+      },
+      "val": {
+        "memory_tools": 52,
+        "multi_session_reflection": 7,
+        "persona_bilingual": 16,
+        "security_control": 24,
+        "terminal_fs": 61
+      },
+      "by_origin": {
+        "capri": {
+          "memory_tools": 600,
+          "multi_session_reflection": 77,
+          "persona_bilingual": 200,
+          "security_control": 287,
+          "terminal_fs": 711
+        },
+        "open": {
+          "open_replay_en": 68,
+          "open_replay_uk": 162
+        }
+      }
+    },
+    "subtype_breakdown": {
+      "expected_active_subtypes_count": 38,
+      "included_active_subtypes_count": 38,
+      "total_subtypes": 38,
+      "val_subtypes_covered": 38,
+      "train_subtypes_covered": 38,
+      "subtypes_missing_from_val": [],
+      "subtypes_missing_from_train": []
+    }
+  },
+  "thresholds": {
+    "passed": true,
+    "failures": [],
+    "observed": {
+      "total_final_records": 2105,
+      "capri_final_records": 1875,
+      "open_train_records": 230,
+      "open_val_records": 0,
+      "train_open_ratio": 0.1183,
+      "actual_open_ratio": 0.1093,
+      "final_evals_leakage_hits": 0,
+      "final_smoke_overlap_hits": 0,
+      "group_overlap": 0,
+      "val_byte_identical_to_v1": true
+    }
+  },
+  "gcs_subdir": "data/stage_B_v2/final",
+  "gcs_uploaded": [
+    "train.jsonl",
+    "val.jsonl",
+    "open_replay_v2.jsonl",
+    "mix_report.json",
+    "open_replay_v2_report.json",
+    "stage_B_v2_manifest.json"
+  ],
+  "files": {
+    "train.jsonl": {
+      "sha256": "32f5b613a245f2f90652b1c93ed5b471b542c724e4141f57fb60aea5f6c1252a",
+      "bytes": 39842597,
+      "lines": 1945
+    },
+    "val.jsonl": {
+      "sha256": "a5a5c2cb8a21a995c10d69e05ab6f50e80a9df09efd97fbdea2ad9308b8f1937",
+      "bytes": 3672779,
+      "lines": 160
+    },
+    "open_replay_v2.jsonl": {
+      "sha256": "e72489130cd12b6c646a4bb6de071cdcce83cce960b08c4ce9956c21dedb8e1e",
+      "bytes": 308731,
+      "lines": 230
+    },
+    "mix_report.json": {
+      "sha256": "bac06b54429488c1072aa5a69938f170e0765c4d604176edc63643963df3d786",
+      "bytes": 12276
+    },
+    "open_replay_v2_report.json": {
+      "sha256": "7f29bbce0c98b051dea2ae3793a636b51a1964200387ccf8f1e9e7f5e79d0e19",
+      "bytes": 1246
+    }
+  }
+}

@@ -98,6 +98,7 @@ class MixConfig:
     tokenizer_dir: Path | None = None
     max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON
     max_per_last_user_prompt: int = DEFAULT_MAX_PER_LAST_USER_PROMPT
+    open_train_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -612,6 +613,7 @@ def mix_datasets(
     max_per_last_user_prompt: int = DEFAULT_MAX_PER_LAST_USER_PROMPT,
     active_subtypes: Sequence[str] | None = None,
     exclude_underrepresented_subtypes: bool = False,
+    open_train_only: bool = False,
     config: MixConfig | None = None,
 ) -> dict[str, Any]:
     """Mix Capri + optional open SFT JSONL datasets into train.jsonl, val.jsonl, and mix_report.json.
@@ -619,6 +621,9 @@ def mix_datasets(
     Fails closed when ``use_leakage_guard=True`` and B-12 evals cannot be loaded, and
     caps repeated normalized last-user prompts and assistant-reply skeletons per
     ``(origin, subtype_or_category)`` strictly before train/val splitting unless set to 0.
+    When ``open_train_only=True``, Capri records are split first with the untouched ``seed`` RNG
+    so ``val.jsonl`` stays byte-for-byte identical to the ``open_path=None`` split, and open
+    records are added strictly to ``train.jsonl``.
     """
     if config is not None:
         max_open_ratio = config.max_open_ratio
@@ -631,6 +636,7 @@ def mix_datasets(
         tokenizer_dir = config.tokenizer_dir
         max_per_reply_skeleton = config.max_per_reply_skeleton
         max_per_last_user_prompt = config.max_per_last_user_prompt
+        open_train_only = config.open_train_only
 
     capri_path = Path(capri_path)
     out_dir = Path(out_dir)
@@ -712,18 +718,7 @@ def mix_datasets(
             leakage_records=leakage_records,
         )
 
-    # 3. Apply mixing ratio / open cap so open data never drowns Capri persona & tool behavior.
-    if capri_kept and max_open_ratio > 0.0:
-        max_open_by_ratio = int(len(capri_kept) * max_open_ratio / (1.0 - max_open_ratio))
-    else:
-        max_open_by_ratio = 0
-    open_limit = (
-        min(max_open_by_ratio, open_cap) if open_cap is not None else max_open_by_ratio
-    )
-    open_kept = _stratified_downsample(open_eligible, open_limit, rng)
-    open_downsampled = len(open_eligible) - len(open_kept)
-
-    # 3b. Evaluate subtype coverage against active Stage B quotas (if provided) and optionally
+    # 3. Evaluate subtype coverage against active Stage B quotas (if provided) and optionally
     # exclude active subtypes with < 2 distinct groups instead of blocking the entire publish.
     expected_active_subtypes: list[str] = (
         sorted({str(s) for s in active_subtypes if str(s).strip()})
@@ -755,14 +750,50 @@ def mix_datasets(
                 item for item in capri_kept if item.subtype_or_category not in excluded_subtypes
             ]
 
-    combined = [*capri_kept, *open_kept]
+    if open_train_only:
+        # 4a. Split Capri FIRST with untouched `rng` so `val.jsonl` is byte-for-byte identical to v1.
+        capri_train_items, val_items, _, val_group_count = _stratified_grouped_split(
+            capri_kept,
+            val_ratio=val_ratio,
+            rng=rng,
+        )
+        # 4b. Apply open ratio & cap relative to Capri train rows using an independent RNG.
+        if capri_train_items and max_open_ratio > 0.0:
+            max_open_by_ratio = int(
+                len(capri_train_items) * max_open_ratio / (1.0 - max_open_ratio)
+            )
+        else:
+            max_open_by_ratio = 0
+        open_limit = (
+            min(max_open_by_ratio, open_cap) if open_cap is not None else max_open_by_ratio
+        )
+        open_rng = random.Random(seed + 1)
+        open_kept = _stratified_downsample(open_eligible, open_limit, open_rng)
+        open_downsampled = len(open_eligible) - len(open_kept)
 
-    # 4. Stratified grouped train/val split.
-    train_items, val_items, train_group_count, val_group_count = _stratified_grouped_split(
-        combined,
-        val_ratio=val_ratio,
-        rng=rng,
-    )
+        train_items = [*capri_train_items, *open_kept]
+        open_rng.shuffle(train_items)
+        train_group_count = len({item.group_key for item in train_items})
+        combined = [*capri_kept, *open_kept]
+    else:
+        # 3b. Apply mixing ratio / open cap before joint stratified grouped split.
+        if capri_kept and max_open_ratio > 0.0:
+            max_open_by_ratio = int(len(capri_kept) * max_open_ratio / (1.0 - max_open_ratio))
+        else:
+            max_open_by_ratio = 0
+        open_limit = (
+            min(max_open_by_ratio, open_cap) if open_cap is not None else max_open_by_ratio
+        )
+        open_kept = _stratified_downsample(open_eligible, open_limit, rng)
+        open_downsampled = len(open_eligible) - len(open_kept)
+        combined = [*capri_kept, *open_kept]
+
+        # 4. Stratified grouped train/val split.
+        train_items, val_items, train_group_count, val_group_count = _stratified_grouped_split(
+            combined,
+            val_ratio=val_ratio,
+            rng=rng,
+        )
 
     train_group_keys = {item.group_key for item in train_items}
     val_group_keys = {item.group_key for item in val_items}
@@ -798,9 +829,14 @@ def mix_datasets(
         s for s in expected_active_subtypes if s not in excluded_subtypes
     ]
     # Denominator ALWAYS honors expected active subtypes (never silently drops a 0-row subtype!)
-    all_subtypes = set(included_active_subtypes) | {item.subtype_or_category for item in combined}
-    train_subtypes = {item.subtype_or_category for item in train_items}
-    val_subtypes = {item.subtype_or_category for item in val_items}
+    # When open_train_only=True, open categories intentionally live strictly in train.jsonl, so
+    # Capri subtype coverage is evaluated over Capri subtypes only.
+    coverage_source = capri_kept if open_train_only else combined
+    all_subtypes = set(included_active_subtypes) | {
+        item.subtype_or_category for item in coverage_source
+    }
+    train_subtypes = {item.subtype_or_category for item in train_items} & all_subtypes
+    val_subtypes = {item.subtype_or_category for item in val_items} & all_subtypes
     subtypes_missing_from_val = sorted(all_subtypes - val_subtypes)
     subtypes_missing_from_train = sorted(all_subtypes - train_subtypes)
 
@@ -820,6 +856,7 @@ def mix_datasets(
             "max_per_last_user_prompt": max_per_last_user_prompt,
             "active_subtypes_count": len(expected_active_subtypes),
             "exclude_underrepresented_subtypes": exclude_underrepresented_subtypes,
+            "open_train_only": open_train_only,
         },
         "counts": {
             "capri_input": capri_input,
@@ -837,6 +874,7 @@ def mix_datasets(
             "train_count": len(train_items),
             "val_count": len(val_items),
             "actual_open_ratio": round(len(open_kept) / total_kept, 4) if total_kept else 0.0,
+            "train_open_ratio": round(len(open_kept) / len(train_items), 4) if train_items else 0.0,
             "actual_val_ratio": round(len(val_items) / total_kept, 4) if total_kept else 0.0,
             "train_groups": train_group_count,
             "val_groups": val_group_count,
@@ -989,6 +1027,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_MAX_PER_LAST_USER_PROMPT}; set 0 to explicitly disable)"
         ),
     )
+    parser.add_argument(
+        "--open-train-only",
+        action="store_true",
+        help=(
+            "Split Capri records first with the untouched seed RNG so val.jsonl stays "
+            "byte-for-byte identical to the Capri-only split, placing open rows strictly in train.jsonl."
+        ),
+    )
     return parser
 
 
@@ -1009,6 +1055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tokenizer_dir=args.tokenizer_dir,
             max_per_reply_skeleton=args.max_per_reply_skeleton,
             max_per_last_user_prompt=args.max_per_last_user_prompt,
+            open_train_only=args.open_train_only,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
