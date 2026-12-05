@@ -52,7 +52,11 @@ def _make_clean_git_repo(repo_dir: Path) -> str:
     (repo_dir / "README.md").write_text("clean repo fixture\n", encoding="utf-8")
 
     env_git = {
-        **os.environ,
+        "PATH": os.environ["PATH"],
+        "HOME": str(repo_dir.parent),
+        "TMPDIR": str(repo_dir.parent),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Test",
         "GIT_AUTHOR_EMAIL": "test@example.com",
         "GIT_COMMITTER_NAME": "Test",
@@ -106,7 +110,11 @@ def _setup_env(
     )
     # Re-commit manifest so repo stays clean!
     env_git = {
-        **os.environ,
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Test",
         "GIT_AUTHOR_EMAIL": "test@example.com",
         "GIT_COMMITTER_NAME": "Test",
@@ -159,8 +167,11 @@ sys.exit(0)
     gcloud_bin.chmod(gcloud_bin.stat().st_mode | stat.S_IXUSR)
 
     env = {
-        **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "CAPRI_REPO_ROOT": str(repo_dir),
         "CAPRI_CONFIG": "configs/sft_v2.json",
         "CAPRI_RUN_NAME": run_name,
@@ -176,7 +187,7 @@ sys.exit(0)
         "CAPRI_COLAB_PROBE_RETRIES": "1",
         "CAPRI_STAGE_C_MONITOR_POLL_SEC": "1",
         "CAPRI_STAGE_C_STARTUP_STALL_SEC": "5",
-        "CAPRI_STAGE_C_LOG_STALE_SEC": "1200",
+        "CAPRI_STAGE_C_LOG_STALE_SEC": "1500",
     }
     return fake_gcs, job_dir, bin_dir, env
 
@@ -336,6 +347,7 @@ def test_c_detached_launch_and_gcs_done_succeeds_even_with_failed_probe(tmp_path
     ev_log = tmp_path / "colab_events.log"
     gcs_root_dir = fake_gcs / "bucket" / "capri-gemma4-e4b"
     probe_cnt = tmp_path / "probe.cnt"
+    tier_uri_file = tmp_path / "tier_uri.txt"
 
     colab_bin = bin_dir / "colab"
     colab_bin.write_text(
@@ -344,7 +356,9 @@ import hashlib, json, re, sys, time
 from pathlib import Path
 EV = Path({str(ev_log)!r})
 GCS = Path({str(gcs_root_dir)!r})
+FAKE_GCS = Path({str(fake_gcs)!r})
 PCNT = Path({str(probe_cnt)!r})
+TUF = Path({str(tier_uri_file)!r})
 args = sys.argv[1:]
 cmd = args[0] if args else ""
 with EV.open("a") as fh:
@@ -364,16 +378,16 @@ if cmd == "exec":
     if "STAGE_C_DRIVER_LAUNCHED" in txt:
         # Verify entry script launches detached with start_new_session=True (setsid semantics)
         assert "start_new_session=True" in txt or "setsid" in txt
-        # Write fresh log + RUNNING status in GCS; DONE will arrive on 2nd poll!
+        m = re.search(r'"--status-gcs-uri",\\s*\\x27([^\\x27]+)\\x27', txt)
+        assert m, txt
+        TUF.write_text(m.group(1), encoding="utf-8")
+        # Write fresh log in GCS; authoritative tier DONE will arrive on 1st probe!
         log_f = GCS / "logs" / "capri-sft-v2.log"
         log_f.parent.mkdir(parents=True, exist_ok=True)
         log_f.write_text("[STAGE_C_CONFIG_OK] run_name=capri-sft-v2\\n", encoding="utf-8")
-        st_f = GCS / "runs" / "capri-sft-v2" / "stage_c_status.json"
-        st_f.parent.mkdir(parents=True, exist_ok=True)
-        st_f.write_text(json.dumps({{"status": "RUNNING", "exit_code": 0, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}))
         print("STAGE_C_DRIVER_LAUNCHED pid=9876")
         sys.exit(0)
-    # Diagnostic probe: 1st probe FAILS (transient error must NOT fail the run!) and writes DONE to GCS!
+    # Diagnostic probe: 1st probe FAILS (transient error must NOT fail the run!) and writes authoritative tier DONE to GCS!
     n = int(PCNT.read_text()) if PCNT.exists() else 0
     PCNT.write_text(str(n + 1))
     exp_dir = GCS / "exports" / "capri-sft-v2"
@@ -382,7 +396,9 @@ if cmd == "exec":
     gguf.write_bytes(b"VALID_V2_GGUF")
     h = hashlib.sha256(gguf.read_bytes()).hexdigest()
     (exp_dir / "SHA256SUMS").write_text(f"{{h}}  capri-sft-v2-q4_k_m.gguf\\n", encoding="utf-8")
-    st_f = GCS / "runs" / "capri-sft-v2" / "stage_c_status.json"
+    tier_uri = TUF.read_text(encoding="utf-8").strip()
+    st_f = FAKE_GCS / tier_uri[5:]
+    st_f.parent.mkdir(parents=True, exist_ok=True)
     st_f.write_text(json.dumps({{"status": "DONE", "exit_code": 0, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}))
     print("RuntimeError: transient probe drop", file=sys.stderr)
     sys.exit(1)
@@ -420,11 +436,11 @@ def test_d_auto_staging_uses_git_archive_head_and_fails_closed_on_dirty_tree(tmp
     fake_gcs, job_dir, bin_dir, env = _setup_env(tmp_path, repo_dir=repo_dir)
     head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), text=True).strip()
 
-    # Seed STALE files into JOB_DIR — auto-staging MUST overwrite them from HEAD!
-    (job_dir / "capri_repo_C.tar.gz").write_bytes(b"STALE_OLD_TARBALL_BYTES")
+    # Seed STALE / autoresearch files into JOB_DIR — attempt-local staging MUST NOT overwrite them,
+    # and MUST stage exact HEAD archive & driver into JOB_DIR/attempts/<attempt_id>/!
+    (job_dir / "capri_repo_C.tar.gz").write_bytes(b"AR_SHARED_TARBALL_BYTES")
     (job_dir / "stage_c_driver.py").write_text("# STALE OLD DRIVER FROM C2\n", encoding="utf-8")
 
-    uploaded_files: list[str] = []
     colab_bin = bin_dir / "colab"
     colab_bin.write_text(
         """#!/usr/bin/env python3
@@ -444,7 +460,7 @@ sys.exit(0)
     )
     colab_bin.chmod(colab_bin.stat().st_mode | stat.S_IXUSR)
 
-    # 1. Clean repo -> auto-staging runs BEFORE allocation, overwrites stale files with exact HEAD
+    # 1. Clean repo -> auto-staging runs BEFORE allocation into attempt-local dir without touching shared JOB_DIR tarball
     res_clean = subprocess.run(
         ["bash", str(LAUNCHER)],
         env={**env, "COLAB_BIN": str(colab_bin)},
@@ -455,24 +471,28 @@ sys.exit(0)
     # Launcher fails later at `colab usage` (intentional), AFTER auto-staging completed
     assert head_sha[:12] in res_clean.stdout or head_sha in res_clean.stdout, res_clean.stdout + res_clean.stderr
     assert "AUTO_STAGE_OK" in res_clean.stdout, res_clean.stdout + res_clean.stderr
+    assert (job_dir / "capri_repo_C.tar.gz").read_bytes() == b"AR_SHARED_TARBALL_BYTES"
 
-    staged_driver = (job_dir / "stage_c_driver.py").read_text(encoding="utf-8")
+    attempt_dirs = sorted((job_dir / "attempts").iterdir())
+    assert len(attempt_dirs) == 1
+    stage_dir = attempt_dirs[0]
+
+    staged_driver = (stage_dir / "stage_c_driver.py").read_text(encoding="utf-8")
     expected_driver = subprocess.check_output(
-        ["git", "show", "HEAD:train/stage_c_driver.py"], cwd=str(repo_dir), text=True
+        ["git", "show", f"{head_sha}:train/stage_c_driver.py"], cwd=str(repo_dir), text=True
     )
     assert staged_driver == expected_driver
     assert "STALE OLD DRIVER" not in staged_driver
 
-    # Verify staged tarball has exact same contents as `git archive HEAD`
+    # Verify staged tarball has exact same contents as `git archive <head_sha>`
     expected_tar = tmp_path / "expected_head.tar.gz"
     with expected_tar.open("wb") as fh:
         subprocess.run(
-            ["git", "archive", "--format=tar.gz", "HEAD"],
+            ["git", "archive", "--format=tar.gz", head_sha],
             cwd=str(repo_dir),
             stdout=fh,
             check=True,
         )
-    # Compare tar member names + exact file bytes (gzip header timestamp can vary by 1s, or check sha256 if deterministic)
     def _tar_contents(p: Path) -> dict[str, bytes]:
         out: dict[str, bytes] = {}
         with tarfile.open(p, "r:gz") as tf:
@@ -483,9 +503,9 @@ sys.exit(0)
                     out[m.name] = fh.read()
         return out
 
-    assert _tar_contents(job_dir / "capri_repo_C.tar.gz") == _tar_contents(expected_tar)
-    assert _sha256_file(job_dir / "capri_repo_C.tar.gz") in res_clean.stdout
-    assert _sha256_file(job_dir / "stage_c_driver.py") in res_clean.stdout
+    assert _tar_contents(stage_dir / "capri_repo_C.tar.gz") == _tar_contents(expected_tar)
+    assert _sha256_file(stage_dir / "capri_repo_C.tar.gz") in res_clean.stdout
+    assert _sha256_file(stage_dir / "stage_c_driver.py") in res_clean.stdout
 
     # 2. Dirty working tree -> MUST fail closed BEFORE any colab call!
     (repo_dir / "README.md").write_text("UNCOMMITTED DIRTY EDIT\n", encoding="utf-8")
