@@ -1,0 +1,33 @@
+# Cloud Build specification for Capri Gemma 4 E4B Vertex AI trainer image.
+# PREPARED ONLY — DO NOT SUBMIT WITHOUT OWNER/GATE APPROVAL.
+#
+# Usage (after Artifact Registry repo `capri` is created in us-central1):
+#   gcloud builds submit \
+#     --project=gen-lang-client-0673870453 \
+#     --region=us-central1 \
+#     --config=vertex/cloudbuild.yaml \
+#     --substitutions=_IMAGE_TAG=$(git rev-parse --short HEAD) \
+#     .
+
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "-f"
+      - "vertex/Dockerfile"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE_NAME}:${_IMAGE_TAG}"
+      - "."
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE_NAME}:${_IMAGE_TAG}"
+
+substitutions:
+  _REGION: "us-central1"
+  _REPO: "capri"
+  _IMAGE_NAME: "capri-trainer"
+  _IMAGE_TAG: "latest"
+
+options:
+  machineType: "E2_HIGHCPU_8"
+  logging: "CLOUD_LOGGING_ONLY"

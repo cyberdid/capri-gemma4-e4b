@@ -130,6 +130,7 @@ class SFTTrainConfig:
     pin_qlora_profile: bool = False
     allow_resume: bool = True
     require_full_epochs_for_export: bool = False
+    require_deterministic_resume: bool = False
 
 
 def parse_target_modules(raw: str | None) -> list[str] | str | None:
@@ -302,6 +303,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(automatically enforced whenever --resume-from-checkpoint is set).",
     )
     parser.add_argument(
+        "--require-deterministic-resume",
+        action="store_true",
+        help="Fail closed on resume if checkpoint lacks verified capri_sampler_state.json matching "
+        "exact deterministic epoch data ordering (required for Spot preemption resume on Vertex AI).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate CLI config and sample formatting offline without GPU or model weights.",
@@ -424,6 +431,7 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         pin_qlora_profile=bool(args.pin_qlora_profile),
         allow_resume=cfg_allow_resume,
         require_full_epochs_for_export=cfg_require_full_epochs,
+        require_deterministic_resume=bool(args.require_deterministic_resume),
     )
 
 
@@ -2260,6 +2268,311 @@ def run_dry_run(cfg: SFTTrainConfig) -> dict[str, Any]:
     return summary
 
 
+SAMPLER_STATE_FILENAME = "capri_sampler_state.json"
+SAMPLER_STATE_VERSION = "deterministic_epoch_v1"
+
+
+def _epoch_sampler_seed(base_seed: int, epoch: int) -> int:
+    """Derive an isolated 63-bit deterministic seed for ``(base_seed, epoch)``."""
+    return ((int(base_seed) * 1000003) ^ ((int(epoch) + 1) * 6364136223846793005)) & 0x7FFFFFFFFFFFFFFF
+
+
+def compute_epoch_sampler_indices(
+    lengths: Sequence[int],
+    *,
+    mega_batch_size: int,
+    seed: int,
+    epoch: int,
+    group_by_length: bool,
+) -> list[int]:
+    """Compute a deterministic epoch sample order using an isolated private ``torch.Generator``.
+
+    Immune to global ``torch`` RNG drift across steps/epochs, fixing the Stage C2 mid-epoch
+    resume defect where ``LengthGroupedSampler`` drew a different permutation before
+    ``_load_rng_state`` ran.
+    """
+    import torch
+
+    n = len(lengths)
+    if n == 0:
+        return []
+    gen = torch.Generator()
+    gen.manual_seed(_epoch_sampler_seed(seed, epoch))
+    if group_by_length:
+        from transformers.trainer_pt_utils import get_length_grouped_indices
+
+        return list(
+            get_length_grouped_indices(
+                list(lengths),
+                max(1, int(mega_batch_size)),
+                generator=gen,
+            )
+        )
+    return torch.randperm(n, generator=gen).tolist()
+
+
+def epoch_order_sha256(indices: Sequence[int]) -> str:
+    import hashlib
+
+    payload = ",".join(str(int(i)) for i in indices).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+class DeterministicEpochSampler:
+    """Resumable epoch-seeded PyTorch Sampler supporting both ``group_by_length`` and random order."""
+
+    def __init__(
+        self,
+        *,
+        lengths: Sequence[int],
+        mega_batch_size: int,
+        seed: int = 42,
+        group_by_length: bool = True,
+        initial_epoch: int = 0,
+    ) -> None:
+        self.lengths = [int(x) for x in lengths]
+        self.mega_batch_size = max(1, int(mega_batch_size))
+        self.seed = int(seed)
+        self.group_by_length = bool(group_by_length)
+        self.epoch = int(initial_epoch)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return len(self.lengths)
+
+    def __iter__(self):
+        return iter(
+            compute_epoch_sampler_indices(
+                self.lengths,
+                mega_batch_size=self.mega_batch_size,
+                seed=self.seed,
+                epoch=self.epoch,
+                group_by_length=self.group_by_length,
+            )
+        )
+
+
+def write_sampler_state_file(
+    ckpt_dir: Path,
+    *,
+    seed: int,
+    group_by_length: bool,
+    dataset_len: int,
+    lengths: Sequence[int],
+    mega_batch_size: int,
+    current_epoch: int,
+) -> Path:
+    """Write ``capri_sampler_state.json`` into a saved checkpoint directory."""
+    idx_e0 = compute_epoch_sampler_indices(
+        lengths,
+        mega_batch_size=mega_batch_size,
+        seed=seed,
+        epoch=0,
+        group_by_length=group_by_length,
+    )
+    idx_cur = compute_epoch_sampler_indices(
+        lengths,
+        mega_batch_size=mega_batch_size,
+        seed=seed,
+        epoch=current_epoch,
+        group_by_length=group_by_length,
+    )
+    payload = {
+        "sampler_version": SAMPLER_STATE_VERSION,
+        "seed": int(seed),
+        "group_by_length": bool(group_by_length),
+        "dataset_len": int(dataset_len),
+        "mega_batch_size": max(1, int(mega_batch_size)),
+        "current_epoch": int(current_epoch),
+        "epoch0_order_sha256": epoch_order_sha256(idx_e0),
+        "current_epoch_order_sha256": epoch_order_sha256(idx_cur),
+    }
+    out_p = Path(ckpt_dir) / SAMPLER_STATE_FILENAME
+    out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return out_p
+
+
+def verify_resumable_sampler_checkpoint(
+    ckpt_dir: Path | str,
+    *,
+    expected_seed: int,
+    expected_group_by_length: bool,
+    expected_dataset_len: int,
+    lengths: Sequence[int],
+    mega_batch_size: int,
+) -> dict[str, Any]:
+    """Fail-closed check that ``ckpt_dir`` carries a matching ``capri_sampler_state.json``."""
+    ckpt_path = Path(ckpt_dir)
+    state_path = ckpt_path / SAMPLER_STATE_FILENAME
+    if not state_path.is_file():
+        raise ValueError(
+            f"Checkpoint {ckpt_path} is missing {SAMPLER_STATE_FILENAME}; refusing unsafe resume "
+            "without verified deterministic epoch sampler state (C2 RNG drift guard)."
+        )
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON in {state_path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("sampler_version") != SAMPLER_STATE_VERSION:
+        raise ValueError(
+            f"Unsupported sampler_version in {state_path}: {data.get('sampler_version')!r} "
+            f"(expected {SAMPLER_STATE_VERSION!r})"
+        )
+    if int(data.get("seed", -1)) != int(expected_seed):
+        raise ValueError(f"Sampler seed mismatch in {state_path}: {data.get('seed')} != {expected_seed}")
+    if bool(data.get("group_by_length")) != bool(expected_group_by_length):
+        raise ValueError(
+            f"Sampler group_by_length mismatch in {state_path}: "
+            f"{data.get('group_by_length')} != {expected_group_by_length}"
+        )
+    if int(data.get("dataset_len", -1)) != int(expected_dataset_len):
+        raise ValueError(
+            f"Sampler dataset_len mismatch in {state_path}: "
+            f"{data.get('dataset_len')} != {expected_dataset_len}"
+        )
+    if int(data.get("mega_batch_size", -1)) != max(1, int(mega_batch_size)):
+        raise ValueError(
+            f"Sampler mega_batch_size mismatch in {state_path}: "
+            f"{data.get('mega_batch_size')} != {max(1, int(mega_batch_size))}"
+        )
+    exp_e0_sha = epoch_order_sha256(
+        compute_epoch_sampler_indices(
+            lengths,
+            mega_batch_size=mega_batch_size,
+            seed=expected_seed,
+            epoch=0,
+            group_by_length=expected_group_by_length,
+        )
+    )
+    if data.get("epoch0_order_sha256") != exp_e0_sha:
+        raise ValueError(
+            f"Sampler epoch0_order_sha256 mismatch in {state_path}: "
+            f"ckpt={data.get('epoch0_order_sha256')} != current={exp_e0_sha}"
+        )
+    cur_ep = int(data.get("current_epoch", 0))
+    exp_cur_sha = epoch_order_sha256(
+        compute_epoch_sampler_indices(
+            lengths,
+            mega_batch_size=mega_batch_size,
+            seed=expected_seed,
+            epoch=cur_ep,
+            group_by_length=expected_group_by_length,
+        )
+    )
+    if data.get("current_epoch_order_sha256") != exp_cur_sha:
+        raise ValueError(
+            f"Sampler current_epoch_order_sha256 mismatch in {state_path}: "
+            f"ckpt={data.get('current_epoch_order_sha256')} != current={exp_cur_sha}"
+        )
+    return data
+
+
+def _make_deterministic_sampler_callback_cls() -> type:
+    from transformers import TrainerCallback
+
+    class _Callback(TrainerCallback):
+        def __init__(
+            self,
+            *,
+            seed: int,
+            group_by_length: bool,
+            dataset_len: int,
+            lengths: Sequence[int],
+            mega_batch_size: int,
+        ) -> None:
+            self.seed = int(seed)
+            self.group_by_length = bool(group_by_length)
+            self.dataset_len = int(dataset_len)
+            self.lengths = [int(x) for x in lengths]
+            self.mega_batch_size = max(1, int(mega_batch_size))
+
+        def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+            ckpt_dir = Path(args.output_dir) / f"checkpoint-{state.global_step}"
+            if ckpt_dir.is_dir():
+                cur_epoch = int(math.floor(float(getattr(state, "epoch", 0.0) or 0.0)))
+                write_sampler_state_file(
+                    ckpt_dir,
+                    seed=self.seed,
+                    group_by_length=self.group_by_length,
+                    dataset_len=self.dataset_len,
+                    lengths=self.lengths,
+                    mega_batch_size=self.mega_batch_size,
+                    current_epoch=cur_epoch,
+                )
+
+    return _Callback
+
+
+def DeterministicSamplerCheckpointCallback(
+    *,
+    seed: int,
+    group_by_length: bool,
+    dataset_len: int,
+    lengths: Sequence[int],
+    mega_batch_size: int,
+) -> Any:
+    """Create a ``TrainerCallback`` persisting ``capri_sampler_state.json`` on every checkpoint save."""
+    cls = _make_deterministic_sampler_callback_cls()
+    return cls(
+        seed=seed,
+        group_by_length=group_by_length,
+        dataset_len=dataset_len,
+        lengths=lengths,
+        mega_batch_size=mega_batch_size,
+    )
+
+
+def _build_deterministic_resumable_trainer_cls(base_trainer_cls: type) -> type:
+    class _Trainer(base_trainer_cls):
+        def __init__(
+            self,
+            *args: Any,
+            capri_sampler_seed: int = 42,
+            capri_group_by_length: bool = True,
+            **kwargs: Any,
+        ) -> None:
+            self._capri_sampler_seed = int(capri_sampler_seed)
+            self._capri_group_by_length = bool(capri_group_by_length)
+            self._capri_epoch_sampler: DeterministicEpochSampler | None = None
+            super().__init__(*args, **kwargs)
+
+        def _get_train_sampler(self, train_dataset: Any = None) -> Any:
+            ds = self.train_dataset if train_dataset is None else train_dataset
+            if ds is None:
+                return None
+            lengths = [len(ds[i]["input_ids"]) for i in range(len(ds))]
+            mega_bs = max(1, int(self.args.train_batch_size) * int(self.args.gradient_accumulation_steps))
+            self._capri_epoch_sampler = DeterministicEpochSampler(
+                lengths=lengths,
+                mega_batch_size=mega_bs,
+                seed=self._capri_sampler_seed,
+                group_by_length=self._capri_group_by_length,
+            )
+            return self._capri_epoch_sampler
+
+        def _run_epoch(self, *args: Any, **kwargs: Any) -> Any:
+            epoch_val = kwargs.get("epoch")
+            if epoch_val is None and len(args) >= 2:
+                epoch_val = args[1]
+            if self._capri_epoch_sampler is not None and epoch_val is not None:
+                self._capri_epoch_sampler.set_epoch(int(epoch_val))
+            return super()._run_epoch(*args, **kwargs)
+
+    _Trainer.__name__ = "_DeterministicResumableSFTTrainer"
+    return _Trainer
+
+
+def get_deterministic_resumable_trainer_cls(base_trainer_cls: type | None = None) -> type:
+    """Lazily construct ``_DeterministicResumableSFTTrainer`` without eager ``transformers`` import."""
+    if base_trainer_cls is None:
+        from transformers import Trainer
+
+        base_trainer_cls = Trainer
+    return _build_deterministic_resumable_trainer_cls(base_trainer_cls)
+
+
 def build_sft_training_kwargs(
     args_cls: Any,
     *,
@@ -2748,7 +3061,27 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     if val_path:
         eval_dataset, eval_mask_stats = _build_dataset(val_path, "val", log_preview=False)
 
-    callbacks: list[Any] = []
+    train_lengths = [len(train_dataset[i]["input_ids"]) for i in range(len(train_dataset))]
+    sampler_mega_bs = max(1, int(eff_bs) * int(eff_ga))
+    if resume_ckpt_path is not None and cfg.require_deterministic_resume:
+        verify_resumable_sampler_checkpoint(
+            resume_ckpt_path,
+            expected_seed=cfg.seed,
+            expected_group_by_length=eff_group_by_len,
+            expected_dataset_len=len(train_dataset),
+            lengths=train_lengths,
+            mega_batch_size=sampler_mega_bs,
+        )
+
+    callbacks: list[Any] = [
+        DeterministicSamplerCheckpointCallback(
+            seed=cfg.seed,
+            group_by_length=eff_group_by_len,
+            dataset_len=len(train_dataset),
+            lengths=train_lengths,
+            mega_batch_size=sampler_mega_bs,
+        )
+    ]
     if cfg.gcs_uri:
         gcs_ckpt_uri = f"{cfg.gcs_uri}/checkpoints"
 
@@ -2866,23 +3199,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         else _make_gemma4_fallback_collator(tokenizer)
     )
 
-    trainer_cls = SFTTrainer
-    if use_custom_length_sampler:
-        from transformers.trainer_pt_utils import LengthGroupedSampler
-
-        class _LengthGroupedSFTTrainer(SFTTrainer):
-            def _get_train_sampler(self, train_dataset: Any = None) -> Any:
-                ds = self.train_dataset if train_dataset is None else train_dataset
-                if ds is None:
-                    return None
-                lengths = [len(ds[i]["input_ids"]) for i in range(len(ds))]
-                return LengthGroupedSampler(
-                    self.args.train_batch_size * self.args.gradient_accumulation_steps,
-                    dataset=ds,
-                    lengths=lengths,
-                )
-
-        trainer_cls = _LengthGroupedSFTTrainer
+    trainer_cls = _build_deterministic_resumable_trainer_cls(SFTTrainer)
 
     trainer = trainer_cls(
         model=model,
@@ -2893,6 +3210,8 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         processing_class=tokenizer,
         data_collator=collator,
         callbacks=callbacks,
+        capri_sampler_seed=cfg.seed,
+        capri_group_by_length=eff_group_by_len,
     )
 
     lora_module_paths = sorted(
