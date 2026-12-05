@@ -13,7 +13,7 @@ set -euo pipefail
 # PREPARED ONLY — DO NOT RUN UNTIL GATE GO!
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${CAPRI_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 
 COLAB="${COLAB_BIN:-${HOME}/.local/bin/colab}"
 LAUNCHER_MODE="${CAPRI_LAUNCHER_MODE:-stage_c}"
@@ -237,6 +237,13 @@ STOP_CONFIRM_WAIT_SEC="${CAPRI_STOP_CONFIRM_WAIT_SEC:-5}"
 STOP_FLAG_REMOTE="${CAPRI_STOP_FLAG_REMOTE:-/content/STAGE_C_STOP_FOR_EXPORT}"
 COLAB_RPC_TIMEOUT_SEC="${CAPRI_COLAB_RPC_TIMEOUT_SEC:-30}"
 COLAB_NEW_TIMEOUT_SEC="${CAPRI_COLAB_NEW_TIMEOUT_SEC:-60}"
+COLAB_LAUNCH_TIMEOUT_SEC="${CAPRI_COLAB_LAUNCH_TIMEOUT_SEC:-120}"
+COLAB_PROBE_TIMEOUT_SEC="${CAPRI_COLAB_PROBE_TIMEOUT_SEC:-45}"
+COLAB_PROBE_RETRIES="${CAPRI_COLAB_PROBE_RETRIES:-2}"
+STAGE_C_MONITOR_POLL_SEC="${CAPRI_STAGE_C_MONITOR_POLL_SEC:-180}"
+STAGE_C_STARTUP_STALL_SEC="${CAPRI_STAGE_C_STARTUP_STALL_SEC:-1800}"
+STAGE_C_LOG_STALE_SEC="${CAPRI_STAGE_C_LOG_STALE_SEC:-1200}"
+DRIVER_LAUNCH_VERIFY_SEC="${CAPRI_DRIVER_LAUNCH_VERIFY_SEC:-2.0}"
 GCLOUD_RPC_TIMEOUT_SEC="${CAPRI_GCLOUD_RPC_TIMEOUT_SEC:-30}"
 MAX_ALLOC_WAIT_SEC="${CAPRI_MAX_ALLOC_WAIT_SEC:-3600}"
 ALLOC_RETRY_SLEEP_SEC="${CAPRI_ALLOC_RETRY_SLEEP_SEC:-15}"
@@ -247,11 +254,11 @@ if [[ ! -f "${SA_KEY}" ]]; then
   echo "ERROR: SA key missing at ${SA_KEY}" >&2
   exit 1
 fi
-if [[ ! -f "${JOB_DIR}/capri_repo_C.tar.gz" ]]; then
-  echo "ERROR: Missing ${JOB_DIR}/capri_repo_C.tar.gz" >&2
-  exit 1
-fi
 if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+  if [[ ! -f "${JOB_DIR}/capri_repo_C.tar.gz" ]]; then
+    echo "ERROR: Missing ${JOB_DIR}/capri_repo_C.tar.gz" >&2
+    exit 1
+  fi
   # Strict GPU tier validation (H100 / A100 / L4 only; single GPU type locked once allocated!)
   # and finite positive CU budget/deadline bounds BEFORE any RPC!
   TRIMMED_GPU_ORDER="$(echo "${GPU_ORDER_STR}" | xargs)"
@@ -339,10 +346,7 @@ for label, key, p in (
     print(f"[CODE_PROVENANCE_OK] {label} sha256={got} git_commit={commit[:12]}")
 PY
 else
-  if [[ ! -f "${JOB_DIR}/stage_c_driver.py" ]]; then
-    echo "ERROR: Missing ${JOB_DIR}/stage_c_driver.py" >&2
-    exit 1
-  fi
+  : # stage_c auto-stages capri_repo_C.tar.gz and stage_c_driver.py from clean git HEAD below (before preflight/allocation).
 fi
 if [[ ! -f "${STAGE_B_MANIFEST}" ]]; then
   echo "ERROR: Missing Stage B finalization manifest at ${STAGE_B_MANIFEST}. Finalize Stage B first!" >&2
@@ -454,6 +458,33 @@ print(json.dumps({
 }, indent=2))
 PY
   exit 0
+fi
+
+# 0a. Stage C auto-staging from clean git HEAD BEFORE preflight/allocation (no stale JOB_DIR files!).
+# Autoresearch mode keeps its separate code_bundle_manifest.json provenance flow unchanged.
+if [[ "${LAUNCHER_MODE}" == "stage_c" ]]; then
+  echo "=== AUTO-STAGING STAGE C CODE BUNDLE FROM GIT HEAD (${REPO_ROOT}) ==="
+  if ! git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "ERROR: REPO_ROOT (${REPO_ROOT}) is not a git repository; refusing Stage C launch." >&2
+    exit 1
+  fi
+  DIRTY_STATUS="$(git -C "${REPO_ROOT}" status --porcelain)"
+  if [[ -n "${DIRTY_STATUS}" ]]; then
+    echo "ERROR: Refusing Stage C auto-staging from dirty git working tree (${REPO_ROOT}); commit or clean changes first:" >&2
+    echo "${DIRTY_STATUS}" | head -n 20 >&2
+    exit 1
+  fi
+  STAGED_GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+  TAR_TMP="${JOB_DIR}/.capri_repo_C.tar.gz.tmp.$$"
+  DRV_TMP="${JOB_DIR}/.stage_c_driver.py.tmp.$$"
+  rm -f "${TAR_TMP}" "${DRV_TMP}"
+  git -C "${REPO_ROOT}" archive --format=tar.gz HEAD > "${TAR_TMP}"
+  git -C "${REPO_ROOT}" show HEAD:train/stage_c_driver.py > "${DRV_TMP}"
+  mv -f "${TAR_TMP}" "${JOB_DIR}/capri_repo_C.tar.gz"
+  mv -f "${DRV_TMP}" "${JOB_DIR}/stage_c_driver.py"
+  STAGED_TAR_SHA="$(sha256sum "${JOB_DIR}/capri_repo_C.tar.gz" | awk '{print $1}')"
+  STAGED_DRV_SHA="$(sha256sum "${JOB_DIR}/stage_c_driver.py" | awk '{print $1}')"
+  echo "[AUTO_STAGE_OK] git_commit=${STAGED_GIT_COMMIT} repo_tar_sha256=${STAGED_TAR_SHA} driver_sha256=${STAGED_DRV_SHA}"
 fi
 
 # 0. Pre-flight Stage B SHA-256 verification BEFORE touching Colab (0 CU spent on mismatch!)
@@ -928,6 +959,151 @@ if tier_log.is_file():
 
 print("MISSING_STATUS 1")
 PY
+}
+
+get_gcs_file_sha256() {
+  local uri="$1"
+  python3 - "${uri}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
+import hashlib, subprocess, sys
+uri, rpc_timeout = sys.argv[1], max(5.0, float(sys.argv[2]))
+try:
+    res = subprocess.run(["gcloud", "storage", "cat", uri], capture_output=True, timeout=rpc_timeout)
+except subprocess.TimeoutExpired:
+    sys.exit(0)
+if res.returncode == 0 and res.stdout:
+    print(hashlib.sha256(res.stdout).hexdigest())
+PY
+}
+
+read_stage_c_gcs_status() {
+  local tier_status_uri="$1"
+  local canonical_status_uri="$2"
+  local tier_log="$3"
+  local pre_canonical_sha="$4"
+  python3 - "${tier_status_uri}" "${canonical_status_uri}" "${tier_log}" "${pre_canonical_sha}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+tier_uri, canonical_uri, tier_log_s, pre_sha, rpc_timeout_s = sys.argv[1:6]
+tier_log = Path(tier_log_s)
+rpc_timeout = max(5.0, float(rpc_timeout_s))
+
+def fetch_status(uri: str, ignore_sha: str = "") -> tuple[str, int] | None:
+    if not uri:
+        return None
+    try:
+        res = subprocess.run(
+            ["gcloud", "storage", "cat", uri],
+            capture_output=True,
+            timeout=rpc_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    if ignore_sha and hashlib.sha256(res.stdout).hexdigest() == ignore_sha:
+        return None
+    try:
+        obj = json.loads(res.stdout.decode("utf-8", errors="replace"))
+        if not isinstance(obj, dict):
+            return None
+        st = str(obj.get("status") or "").strip()
+        if not st:
+            return None
+        rc = int(obj.get("exit_code", 1))
+        return st, rc
+    except Exception:
+        return None
+
+# Prefer tier-specific status (strictly current attempt), then canonical status (ignoring pre-launch stale copy).
+for label, uri, ign in (
+    ("gcs_tier", tier_uri, ""),
+    ("gcs_canonical", canonical_uri, pre_sha),
+):
+    got = fetch_status(uri, ignore_sha=ign)
+    if got is not None:
+        print(f"{got[0]} {got[1]} {label}")
+        sys.exit(0)
+
+if tier_log.is_file():
+    last_st, last_rc = None, None
+    for line in tier_log.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if "STAGE_C_STATUS=" in line and "STAGE_C_EXIT_CODE=" in line:
+            st, rc = None, None
+            for tok in line.strip().split():
+                if tok.startswith("STAGE_C_STATUS="):
+                    st = tok.split("=", 1)[1].strip()
+                elif tok.startswith("STAGE_C_EXIT_CODE="):
+                    try:
+                        rc = int(tok.split("=", 1)[1].strip())
+                    except ValueError:
+                        rc = None
+            if st is not None and rc is not None:
+                last_st, last_rc = st, rc
+    if last_st is not None and last_rc is not None:
+        print(f"{last_st} {last_rc} tier_log")
+        sys.exit(0)
+
+print("MISSING_STATUS 1 none")
+PY
+}
+
+get_gcs_log_meta() {
+  local log_uri="$1"
+  python3 - "${log_uri}" "${GCLOUD_RPC_TIMEOUT_SEC}" <<'PY'
+import datetime, re, subprocess, sys
+uri, rpc_timeout = sys.argv[1], max(5.0, float(sys.argv[2]))
+try:
+    res = subprocess.run(
+        ["gcloud", "storage", "ls", "-l", uri],
+        capture_output=True,
+        text=True,
+        timeout=rpc_timeout,
+    )
+except subprocess.TimeoutExpired:
+    print("MISSING 0 0")
+    sys.exit(0)
+if res.returncode != 0 or not res.stdout.strip():
+    print("MISSING 0 0")
+    sys.exit(0)
+pat = re.compile(r"^\s*(\d+)\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(\S+)")
+for line in res.stdout.splitlines():
+    m = pat.match(line)
+    if m and m.group(3).rstrip("/") == uri.rstrip("/"):
+        size = int(m.group(1))
+        iso = m.group(2)
+        iso_norm = iso.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(iso_norm)
+        print(f"OK {size} {int(dt.timestamp())} {iso}")
+        sys.exit(0)
+print("MISSING 0 0")
+PY
+}
+
+run_stage_c_liveness_probe() {
+  local sess="$1"
+  local probe_script="$2"
+  local attempt out rc
+  for attempt in $(seq 1 "${COLAB_PROBE_RETRIES}"); do
+    set +e
+    out="$(timeout -k 5 "${COLAB_PROBE_TIMEOUT_SEC}" "${COLAB}" exec --session "${sess}" --timeout "${COLAB_PROBE_TIMEOUT_SEC}" --file "${probe_script}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 ]]; then
+      if echo "${out}" | grep -q "STAGE_C_PROBE=ALIVE"; then
+        echo "${out}" | grep -E "STAGE_C_PROBE=|STAGE_C_TAIL:" | tail -n 8 >&2 || true
+        echo "ALIVE"
+        return 0
+      elif echo "${out}" | grep -q "STAGE_C_PROBE=EXITED"; then
+        echo "${out}" | grep -E "STAGE_C_PROBE=|STAGE_C_TAIL:" | tail -n 8 >&2 || true
+        echo "EXITED"
+        return 0
+      fi
+    fi
+    echo "[STAGE_C_PROBE] Attempt ${attempt}/${COLAB_PROBE_RETRIES} failed/inconclusive (rc=${rc}); continuing GCS monitoring." >&2
+  done
+  echo "PROBE_FAILED"
+  return 0
 }
 
 echo "=== PRE-CHECK COLAB SESSIONS & USAGE ==="
@@ -1585,8 +1761,10 @@ sys.exit(rc)
 EOF
   else
     cat > "${COLAB_ENTRY}" <<EOF
-import os, subprocess, sys
+import os, subprocess, sys, time
+from pathlib import Path
 env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
 env["CAPRI_GCS_ROOT"] = ${GCS_ROOT@Q}
 cmd = [
     sys.executable,
@@ -1612,37 +1790,242 @@ if ${RESUME_LOCAL_DIR@Q}:
     cmd.extend(["--resume-local-dir", ${RESUME_LOCAL_DIR@Q}])
 if ${NO_REDUCE_PY_BOOL}:
     cmd.append("--no-reduce-max-steps")
-rc = subprocess.call(cmd, env=env)
-print(f"STAGE_C_DRIVER_EXIT_CODE={rc}", flush=True)
-sys.exit(rc)
+driver_out_path = Path("/content/stage_c_driver.out")
+driver_pid_path = Path("/content/stage_c_driver.pid")
+with driver_out_path.open("wb") as log_fh:
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+driver_pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+time.sleep(float("${DRIVER_LAUNCH_VERIFY_SEC}"))
+rc_poll = proc.poll()
+if rc_poll is not None:
+    print(f"STAGE_C_DRIVER_EARLY_EXIT rc={rc_poll}", flush=True)
+    tail = driver_out_path.read_text(encoding="utf-8", errors="ignore")[-4000:]
+    if tail:
+        print(tail, flush=True)
+    sys.exit(rc_poll if rc_poll != 0 else 1)
+print(f"STAGE_C_DRIVER_LAUNCHED pid={proc.pid}", flush=True)
+sys.exit(0)
 EOF
   fi
 
-  echo "=== EXECUTING ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} (wall_timeout=${TIER_WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
-  timeout -k 15 "${TIER_WALL_TIMEOUT_SEC}" "${COLAB}" exec --session "${SESSION}" --timeout "${TIER_WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
-  EXEC_PID=$!
-  echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
-  set +e
-  wait "${EXEC_PID}"
-  EXEC_RC=$?
-  set -e
-  EXEC_PID=""
-  rm -f "${EXEC_PID_FILE}"
-  cat "${TIER_LOG}" >> "${OUT_LOG}"
+  if [[ "${LAUNCHER_MODE}" == "autoresearch" ]]; then
+    echo "=== EXECUTING ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} (wall_timeout=${TIER_WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
+    timeout -k 15 "${TIER_WALL_TIMEOUT_SEC}" "${COLAB}" exec --session "${SESSION}" --timeout "${TIER_WALL_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
+    EXEC_PID=$!
+    echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
+    set +e
+    wait "${EXEC_PID}"
+    EXEC_RC=$?
+    set -e
+    EXEC_PID=""
+    rm -f "${EXEC_PID_FILE}"
+    cat "${TIER_LOG}" >> "${OUT_LOG}"
 
-  # Fail-closed if CU HARD_STOP fired (NEVER continue exec or declare success!)
-  if [[ -f "${HARD_STOP_MARKER}" ]]; then
-    echo "ERROR: ${LAUNCHER_MODE} terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
-    stop_current_session "${GPU_TYPE}" || true
-    publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}" "${TIER_STATUS_GCS_URI}"
-    FINAL_RC=1
-    break
+    # Fail-closed if CU HARD_STOP fired (NEVER continue exec or declare success!)
+    if [[ -f "${HARD_STOP_MARKER}" ]]; then
+      echo "ERROR: ${LAUNCHER_MODE} terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
+      stop_current_session "${GPU_TYPE}" || true
+      publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}" "${TIER_STATUS_GCS_URI}"
+      FINAL_RC=1
+      break
+    fi
+
+    # NEVER trust colab exec's return code alone!
+    STATUS_PAIR="$(read_tier_status "${TIER_STATUS_GCS_URI}" "${TIER_LOG}")"
+    DRIVER_STATUS="${STATUS_PAIR%% *}"
+    DRIVER_RC="${STATUS_PAIR##* }"
+  else
+    # Stage C detached launch + GCS-driven monitoring (immune to Colab websocket drops!)
+    CANONICAL_STATUS_GCS_URI="${GCS_ROOT}/runs/${RUN_NAME}/stage_c_status.json"
+    GCS_LOG_URI="${GCS_ROOT}/logs/${RUN_NAME}.log"
+    PRE_CANONICAL_SHA="$(get_gcs_file_sha256 "${CANONICAL_STATUS_GCS_URI}")"
+    PRE_LOG_META="$(get_gcs_log_meta "${GCS_LOG_URI}")"
+    PROBE_SCRIPT="${JOB_DIR}/${LOG_PREFIX}_colab_probe_${GPU_TYPE,,}.py"
+    cat > "${PROBE_SCRIPT}" <<'PYEOF'
+import os
+from pathlib import Path
+
+pid_p = Path("/content/stage_c_driver.pid")
+out_p = Path("/content/stage_c_driver.out")
+alive = False
+pid_val = ""
+if pid_p.is_file():
+    pid_val = pid_p.read_text(encoding="utf-8", errors="ignore").strip()
+    if pid_val.isdigit():
+        try:
+            os.kill(int(pid_val), 0)
+            alive = True
+        except OSError:
+            alive = False
+print(f"STAGE_C_PROBE={'ALIVE' if alive else 'EXITED'} pid={pid_val or 'missing'}", flush=True)
+if out_p.is_file():
+    lines = out_p.read_text(encoding="utf-8", errors="ignore").splitlines()[-5:]
+    for ln in lines:
+        print(f"STAGE_C_TAIL: {ln[:300]}", flush=True)
+PYEOF
+
+    echo "=== LAUNCHING STAGE_C DRIVER DETACHED ON ${GPU_TYPE} (launch_timeout=${COLAB_LAUNCH_TIMEOUT_SEC}s, wall_timeout=${TIER_WALL_TIMEOUT_SEC}s, remaining_budget=${REMAINING_BUDGET} CU) ==="
+    LAUNCH_TS="$(date +%s)"
+    timeout -k 10 "${COLAB_LAUNCH_TIMEOUT_SEC}" "${COLAB}" exec --session "${SESSION}" --timeout "${COLAB_LAUNCH_TIMEOUT_SEC}" --file "${COLAB_ENTRY}" >> "${TIER_LOG}" 2>&1 &
+    EXEC_PID=$!
+    echo "${EXEC_PID}" > "${EXEC_PID_FILE}"
+    set +e
+    wait "${EXEC_PID}"
+    EXEC_RC=$?
+    set -e
+    EXEC_PID=""
+    rm -f "${EXEC_PID_FILE}"
+    cat "${TIER_LOG}" >> "${OUT_LOG}"
+
+    # Fail-closed immediately if CU HARD_STOP fired during launch!
+    if [[ -f "${HARD_STOP_MARKER}" ]]; then
+      echo "ERROR: ${LAUNCHER_MODE} terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
+      stop_current_session "${GPU_TYPE}" || true
+      publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}" "${TIER_STATUS_GCS_URI}"
+      FINAL_RC=1
+      break
+    fi
+
+    echo "=== STAGE_C DETACHED LAUNCH RETURNED rc=${EXEC_RC}; MONITORING VIA GCS (poll=${STAGE_C_MONITOR_POLL_SEC}s, startup_stall=${STAGE_C_STARTUP_STALL_SEC}s, log_stale=${STAGE_C_LOG_STALE_SEC}s) ==="
+    STALL_REASON=""
+    DRIVER_STATUS="MISSING_STATUS"
+    DRIVER_RC="1"
+    LOG_SEEN=0
+    LAST_LOG_SIG=""
+    LAST_LOG_CHANGE_TS="${LAUNCH_TS}"
+    MONITOR_ITER=0
+    LAUNCH_CONFIRMED=0
+    if grep -q "STAGE_C_DRIVER_LAUNCHED" "${TIER_LOG}" 2>/dev/null; then
+      LAUNCH_CONFIRMED=1
+    fi
+    LAUNCH_EARLY_EXIT=0
+    if grep -q "STAGE_C_DRIVER_EARLY_EXIT" "${TIER_LOG}" 2>/dev/null; then
+      LAUNCH_EARLY_EXIT=1
+    fi
+    LAUNCH_CONN_LOST=0
+    if grep -Eqi "Connection was lost|Timed out|Timeout" "${TIER_LOG}" 2>/dev/null; then
+      LAUNCH_CONN_LOST=1
+    fi
+
+    while true; do
+      if [[ -f "${HARD_STOP_MARKER}" ]]; then
+        break
+      fi
+
+      STATUS_TRIPLE="$(read_stage_c_gcs_status "${TIER_STATUS_GCS_URI}" "${CANONICAL_STATUS_GCS_URI}" "${TIER_LOG}" "${PRE_CANONICAL_SHA}")"
+      read -r DRIVER_STATUS DRIVER_RC STATUS_SRC <<< "${STATUS_TRIPLE}"
+      case "${DRIVER_STATUS}" in
+        DONE|FAILED|INCOMPLETE|FALLBACK_CHEAPER_GPU)
+          echo "[GCS_MONITOR:${GPU_TYPE}] Terminal status=${DRIVER_STATUS} rc=${DRIVER_RC} (source=${STATUS_SRC})."
+          break
+          ;;
+      esac
+
+      if [[ "${LAUNCH_EARLY_EXIT}" -eq 1 ]]; then
+        echo "ERROR: Stage C driver exited immediately during launch; failing closed." >&2
+        DRIVER_STATUS="FAILED"
+        DRIVER_RC="1"
+        break
+      fi
+
+      LOG_META="$(get_gcs_log_meta "${GCS_LOG_URI}")"
+      read -r LOG_STATE LOG_SIZE LOG_MTIME LOG_ISO <<< "${LOG_META}"
+      NOW_TS="$(date +%s)"
+      ELAPSED_LAUNCH=$(( NOW_TS - LAUNCH_TS ))
+
+      # Legacy silent-crash detection: colab exec exited 0 without launching detached driver,
+      # without connection error, and with no GCS status or new log.
+      if [[ "${MONITOR_ITER}" -eq 0 && "${EXEC_RC}" -eq 0 && "${LAUNCH_CONFIRMED}" -eq 0 && "${LAUNCH_CONN_LOST}" -eq 0 && "${DRIVER_STATUS}" == "MISSING_STATUS" && ( "${LOG_STATE}" != "OK" || "${LOG_META}" == "${PRE_LOG_META}" ) ]]; then
+        echo "[GCS_MONITOR:${GPU_TYPE}] Launch exited rc=0 without STAGE_C_DRIVER_LAUNCHED or GCS status/log -> MISSING_STATUS."
+        break
+      fi
+
+      if [[ "${LOG_STATE}" == "OK" && "${LOG_META}" != "${PRE_LOG_META}" ]]; then
+        LOG_SEEN=1
+        LOG_SIG="${LOG_SIZE}:${LOG_MTIME}"
+        if [[ "${LOG_SIG}" != "${LAST_LOG_SIG}" ]]; then
+          LAST_LOG_SIG="${LOG_SIG}"
+          LAST_LOG_CHANGE_TS="${NOW_TS}"
+        fi
+        LOG_AGE=$(( NOW_TS - LOG_MTIME ))
+        WALL_STALE=$(( NOW_TS - LAST_LOG_CHANGE_TS ))
+        echo "[GCS_MONITOR:${GPU_TYPE}] $(date -u +%H:%M:%SZ) status=${DRIVER_STATUS} log_bytes=${LOG_SIZE} log_mtime=${LOG_ISO} log_age=${LOG_AGE}s wall_stale=${WALL_STALE}s elapsed=${ELAPSED_LAUNCH}s"
+        if [[ "${LOG_AGE}" -ge "${STAGE_C_LOG_STALE_SEC}" || "${WALL_STALE}" -ge "${STAGE_C_LOG_STALE_SEC}" ]]; then
+          echo "ERROR: Stage C GCS log stale (log_age=${LOG_AGE}s, wall_stale=${WALL_STALE}s >= ${STAGE_C_LOG_STALE_SEC}s) -> driver_stalled!" >&2
+          STALL_REASON="driver_stalled"
+          break
+        fi
+      else
+        echo "[GCS_MONITOR:${GPU_TYPE}] $(date -u +%H:%M:%SZ) status=${DRIVER_STATUS} log=pending elapsed=${ELAPSED_LAUNCH}s/${STAGE_C_STARTUP_STALL_SEC}s"
+        if [[ "${ELAPSED_LAUNCH}" -ge "${STAGE_C_STARTUP_STALL_SEC}" ]]; then
+          echo "ERROR: Stage C GCS log ${GCS_LOG_URI} did not appear within ${STAGE_C_STARTUP_STALL_SEC}s -> driver_stalled!" >&2
+          STALL_REASON="driver_stalled"
+          break
+        fi
+      fi
+
+      if [[ "${ELAPSED_LAUNCH}" -ge "${TIER_WALL_TIMEOUT_SEC}" ]]; then
+        echo "ERROR: Stage C wall timeout reached (${ELAPSED_LAUNCH}s >= ${TIER_WALL_TIMEOUT_SEC}s)!" >&2
+        STALL_REASON="wall_timeout_exceeded"
+        break
+      fi
+
+      # Optional short bounded diagnostic probe (single/repeated failure NEVER fails the run!)
+      if [[ "${MONITOR_ITER}" -ge 1 ]]; then
+        PROBE_STATE="$(run_stage_c_liveness_probe "${SESSION}" "${PROBE_SCRIPT}")"
+        if [[ "${PROBE_STATE}" == "EXITED" ]]; then
+          STATUS_TRIPLE="$(read_stage_c_gcs_status "${TIER_STATUS_GCS_URI}" "${CANONICAL_STATUS_GCS_URI}" "${TIER_LOG}" "${PRE_CANONICAL_SHA}")"
+          read -r DRIVER_STATUS DRIVER_RC STATUS_SRC <<< "${STATUS_TRIPLE}"
+          case "${DRIVER_STATUS}" in
+            DONE|FAILED|INCOMPLETE|FALLBACK_CHEAPER_GPU)
+              echo "[GCS_MONITOR:${GPU_TYPE}] Terminal status=${DRIVER_STATUS} rc=${DRIVER_RC} observed after driver exit."
+              break
+              ;;
+          esac
+        fi
+      fi
+
+      MONITOR_ITER=$(( MONITOR_ITER + 1 ))
+      # Interruptible sleep so CU HARD_STOP is observed within ~1s instead of waiting full poll interval
+      SLEEP_REM="${STAGE_C_MONITOR_POLL_SEC}"
+      while [[ "${SLEEP_REM}" -gt 0 ]]; do
+        if [[ -f "${HARD_STOP_MARKER}" ]]; then
+          break
+        fi
+        STEP_S=2
+        if [[ "${SLEEP_REM}" -lt "${STEP_S}" ]]; then
+          STEP_S="${SLEEP_REM}"
+        fi
+        sleep "${STEP_S}"
+        SLEEP_REM=$(( SLEEP_REM - STEP_S ))
+      done
+    done
+
+    if [[ -f "${HARD_STOP_MARKER}" ]]; then
+      echo "ERROR: ${LAUNCHER_MODE} terminated by CU HARD_STOP on ${GPU_TYPE} ($(tr '\n' ' ' < "${HARD_STOP_MARKER}")); marking FAILED." >&2
+      stop_current_session "${GPU_TYPE}" || true
+      publish_failed_status "cu_hard_stop_watchdog" "${GPU_TYPE}" "${TIER_STATUS_GCS_URI}"
+      FINAL_RC=1
+      break
+    fi
+
+    if [[ -n "${STALL_REASON}" ]]; then
+      echo "ERROR: Stage C terminated due to ${STALL_REASON} on ${GPU_TYPE}; publishing FAILED and stopping session." >&2
+      publish_failed_status "${STALL_REASON}" "${GPU_TYPE}" "${TIER_STATUS_GCS_URI}"
+      stop_current_session "${GPU_TYPE}" || true
+      FINAL_RC=1
+      break
+    fi
   fi
 
-  # NEVER trust colab exec's return code alone!
-  STATUS_PAIR="$(read_tier_status "${TIER_STATUS_GCS_URI}" "${TIER_LOG}")"
-  DRIVER_STATUS="${STATUS_PAIR%% *}"
-  DRIVER_RC="${STATUS_PAIR##* }"
   echo "=== ${LAUNCHER_MODE^^} DRIVER ON ${GPU_TYPE} FINISHED: colab_exec_rc=${EXEC_RC} driver_status=${DRIVER_STATUS} driver_rc=${DRIVER_RC} ==="
 
   if [[ "${LAUNCHER_MODE}" != "autoresearch" && ( "${DRIVER_STATUS}" == "FALLBACK_CHEAPER_GPU" || "${DRIVER_RC}" == "43" ) && "${IS_LAST}" -eq 0 ]]; then
