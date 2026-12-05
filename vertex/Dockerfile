@@ -10,7 +10,10 @@
 # Build (local Docker):
 #   docker build -f vertex/Dockerfile -t us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:<git_sha> .
 
-ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda12.8-cudnn9-runtime
+# Verified official Docker Hub tags for torch==2.14.1 (linux/amd64):
+# - pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime (default: widest Vertex AI A100 host-driver compat)
+# - pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime (optional override via --build-arg BASE_IMAGE=...)
+ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime
 FROM ${BASE_IMAGE}
 
 LABEL project="capri"

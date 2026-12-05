@@ -60,6 +60,16 @@ def test_1_dockerfile_pins_packages_hf_revision_and_entrypoint() -> None:
     assert 'LABEL project="capri"' in txt
     # Cloud Build config exists alongside Dockerfile
     assert (REPO_ROOT / "vertex" / "cloudbuild.yaml").is_file()
+    # Base image must be a real verified Docker Hub PyTorch 2.14.1 tag (NOT non-existent cuda12.8!)
+    assert "2.14.1-cuda12.8-cudnn9-runtime" not in txt
+    assert "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime" in txt
+    # Build context hygiene: .dockerignore and .gcloudignore must exclude .venv, work/, data/, secrets
+    for ig_name in (".dockerignore", ".gcloudignore"):
+        ig_path = REPO_ROOT / ig_name
+        assert ig_path.is_file(), f"Missing {ig_path}"
+        ig_lines = {ln.strip().rstrip("/") for ln in ig_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")}
+        for must_excl in (".venv", "work", "data", ".git", "*.jsonl", ".env*"):
+            assert must_excl in ig_lines, f"{ig_name} missing exclusion {must_excl!r}"
 
 
 # ---------------------------------------------------------------------------

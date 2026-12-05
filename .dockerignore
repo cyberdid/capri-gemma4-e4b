@@ -1,0 +1,25 @@
+# Exclude virtualenvs, datasets, local scratch outputs, git metadata, and credentials from Docker context.
+.venv
+.git
+.gitignore
+.pytest_cache
+.mypy_cache
+.ruff_cache
+__pycache__
+*.pyc
+*.pyo
+work
+data
+outputs
+deploy
+*.jsonl
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.bin
+.env*
+*sa-key*
+*credentials*.json
+*.pem
+*.key

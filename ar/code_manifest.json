@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "8d38e8765466bf090e3d52d1100fc9f110f55c71",
+  "git_commit": "5b9a71912a682d56fc846d92ac162247a40ddd5b",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -37,5 +37,5 @@
     "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
     "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c"
   },
-  "generated_utc": "2026-12-05T15:30:06Z"
+  "generated_utc": "2026-12-05T18:05:39Z"
 }
