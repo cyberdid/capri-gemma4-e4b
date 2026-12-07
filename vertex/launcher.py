@@ -3,17 +3,19 @@
 
 Safety, isolation, and cost invariants:
 - Approved GCP project ONLY: ``gen-lang-client-0673870453`` (project number ``249916677093``).
-- Dedicated keyless worker identity ONLY: ``capri-vertex-worker@gen-lang-client-0673870453.iam.gserviceaccount.com``
-  attached via ``jobSpec.serviceAccount`` (explicitly required on ``ar-round`` and ``sft``; default on ``smoke``).
+- Optional ``serviceAccount`` (omitted by default so Vertex uses the project's default service account;
+  when provided, validated and attached via ``jobSpec.serviceAccount``).
 - Variant A storage ONLY: dedicated Capri bucket (``capri-vertex-0673870453``), keyless ADC only.
 - STRICTLY Spot scheduling (``scheduling.strategy == "SPOT"``) with server-side ``scheduling.timeout``.
 - Every job carries displayName prefix ``capri-``, label ``project=capri``, and client ``capri_request_id``.
 - Append-only ``SubmissionRegistry`` (``submissions.jsonl`` + Capri GCS mirror) records ``INTENT`` BEFORE
-  create, reconciles lost-response creates by label filter, and ``describe``/``cancel`` verify live API
-  metadata + registry ownership before acting.
+  create, reconciles lost-response creates by label filter, tracks ``ROUND_TERMINAL`` events, and
+  ``describe``/``cancel`` verify live API metadata + registry ownership before acting.
+- No ``$`` budget limits stop or block jobs (``--budget-usd`` is optional/advisory only, disabled by default).
 - Default conservative all-in Spot A100 rate ``$2.50/hr`` (lower rates rejected without ``--allow-lower-spot-rate``).
-- Actual spend computed from Vertex API ``startTime``/``endTime``; uncertain terminal billing retains full reservation.
-- Independent ``--watchdog`` loop checks live spend & runtime every 2 minutes and cancels violators.
+- Actual spend computed from Vertex API ``startTime``/``endTime`` and always reported in summaries.
+- Independent ``--watchdog`` loop checks live Capri jobs every 2 minutes and cancels stuck ``PENDING``
+  (> N min), max-runtime hang violators, and orphaned jobs left after terminal round state without a live launcher.
 - Disjoint Vertex AR rounds (``vx_*``) + dedicated ``autoresearch/vertex_ledger.jsonl`` + verified A100 smoke gate
   per image digest before launching any training job.
 """
@@ -27,6 +29,7 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -64,7 +67,7 @@ from vertex.entrypoint import (
 APPROVED_GCP_PROJECT = "gen-lang-client-0673870453"
 APPROVED_GCP_PROJECT_NUMBER = "249916677093"
 DEFAULT_GCP_PROJECT = APPROVED_GCP_PROJECT
-DEFAULT_WORKER_SERVICE_ACCOUNT = "capri-vertex-worker@gen-lang-client-0673870453.iam.gserviceaccount.com"
+DEFAULT_WORKER_SERVICE_ACCOUNT = ""
 DEFAULT_SPOT_REGIONS: tuple[str, ...] = ("us-central1", "europe-west4", "asia-southeast1")
 MAX_SPOT_A100_PER_REGION = 8
 DEFAULT_SPOT_A100_USD_PER_HOUR = 2.50
@@ -74,8 +77,8 @@ DEFAULT_ACCELERATOR_TYPE = "NVIDIA_TESLA_A100"
 DEFAULT_BOOT_DISK_GB = 200
 DEFAULT_GCLOUD_TIMEOUT_SEC = 45.0
 DEFAULT_AR_TRIAL_STARTUP_BUFFER_SEC = 300
+DEFAULT_PENDING_TIMEOUT_SEC = 600.0
 DEFAULT_SMOKE_DEADLINE_SEC = 1200.0
-DEFAULT_SMOKE_BUDGET_USD = 1.0
 DEFAULT_WATCHDOG_INTERVAL_SEC = 120.0
 DEFAULT_COLAB_LEDGER_GCS = "gs://oe-colab-scale-0903767759/capri-gemma4-e4b/autoresearch/ledger.jsonl"
 DEFAULT_REGISTRY_PATH = REPO_ROOT / "work" / "vertex_submissions.jsonl"
@@ -85,11 +88,10 @@ LOCKED_AR_SPLITS_MANIFEST = "ar/splits_manifest_v2.json"
 LOCKED_AR_GPU_TYPE = "A100"
 
 _FORBIDDEN_NAME_TOKENS = ("trellis2", "stranding")
-_FORBIDDEN_SA_TOKENS = ("compute@developer", "cloudservices", "trellis2", "stranding")
 _LABEL_SANITIZE_RE = re.compile(r"[^a-z0-9_-]+")
 _DISPLAY_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _WORKER_SA_RE = re.compile(
-    r"^capri-[a-z0-9-]+@gen-lang-client-0673870453\.iam\.gserviceaccount\.com$"
+    r"^[a-z0-9][a-z0-9._-]*@[a-z0-9.-]+\.gserviceaccount\.com$"
 )
 _CUSTOM_JOB_RESOURCE_RE = re.compile(
     r"^projects/(gen-lang-client-0673870453|249916677093)/locations/([a-z0-9-]+)/customJobs/([A-Za-z0-9_-]+)$"
@@ -146,19 +148,31 @@ def assert_approved_project(project: str) -> str:
 
 
 def validate_worker_service_account(sa: str) -> str:
-    """Enforce dedicated keyless Capri worker serviceAccount (never shared/default compute agent)."""
+    """Validate optional GCP serviceAccount (empty string means project default agent)."""
     cleaned = str(sa or "").strip()
-    low = cleaned.lower()
-    for bad in _FORBIDDEN_SA_TOKENS:
-        if bad in low:
-            raise ValueError(f"Refusing forbidden/default serviceAccount {cleaned!r} (contains {bad!r})")
-    if not _WORKER_SA_RE.match(cleaned):
+    if not cleaned:
+        return ""
+    _assert_no_forbidden_tokens(cleaned)
+    if not _WORKER_SA_RE.match(cleaned.lower()):
         raise ValueError(
-            f"Invalid worker serviceAccount {cleaned!r}: must match "
-            "'capri-*@gen-lang-client-0673870453.iam.gserviceaccount.com' "
-            f"(recommended: {DEFAULT_WORKER_SERVICE_ACCOUNT!r})."
+            f"Invalid worker serviceAccount {cleaned!r}: must be empty (project default) "
+            "or a valid '*.gserviceaccount.com' email."
         )
     return cleaned
+
+
+def _is_local_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def validate_spot_rate(spot_usd_per_hour: float, *, allow_lower_spot_rate: bool = False) -> float:
@@ -283,6 +297,7 @@ class SubmissionRegistry:
         self.events: list[dict[str, Any]] = []
         self.intents: dict[str, dict[str, Any]] = {}
         self.entries: dict[str, dict[str, Any]] = {}
+        self.terminal_rounds: dict[str, dict[str, Any]] = {}
         self.load()
 
     def _apply_event(self, ev: dict[str, Any]) -> None:
@@ -305,6 +320,8 @@ class SubmissionRegistry:
                 "reserved_usd": float(ev.get("reserved_usd") or 0.0),
                 "max_runtime_sec": int(ev.get("max_runtime_sec") or 0),
                 "spot_usd_per_hour": float(ev.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
+                "launcher_pid": int(ev.get("launcher_pid") or 0),
+                "launcher_host": str(ev.get("launcher_host") or ""),
                 "resolved_resource_name": None,
                 "terminal": False,
                 "created_utc": ev.get("timestamp_utc", ""),
@@ -329,6 +346,8 @@ class SubmissionRegistry:
                 "reserved_usd": float(ev.get("reserved_usd") or 0.0),
                 "max_runtime_sec": int(ev.get("max_runtime_sec") or 0),
                 "spot_usd_per_hour": float(ev.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
+                "launcher_pid": int(ev.get("launcher_pid") or 0),
+                "launcher_host": str(ev.get("launcher_host") or ""),
                 "state": "JOB_STATE_QUEUED",
                 "terminal": False,
                 "billed_usd": None,
@@ -348,11 +367,24 @@ class SubmissionRegistry:
                 ent["start_time"] = ev["start_time"]
             if ev.get("end_time"):
                 ent["end_time"] = ev["end_time"]
+        elif ev_type == "ROUND_TERMINAL":
+            rid = str(ev.get("round_id") or "")
+            if rid:
+                self.terminal_rounds[rid] = {
+                    "round_id": rid,
+                    "status": str(ev.get("status") or "DONE"),
+                    "mode": str(ev.get("mode") or ""),
+                    "launcher_pid": int(ev.get("launcher_pid") or 0),
+                    "launcher_host": str(ev.get("launcher_host") or ""),
+                    "launcher_exited": bool(ev.get("launcher_exited", True)),
+                    "timestamp_utc": ev.get("timestamp_utc", ""),
+                }
 
     def load(self) -> None:
         self.events.clear()
         self.intents.clear()
         self.entries.clear()
+        self.terminal_rounds.clear()
         if not self.local_path.is_file():
             return
         for raw in self.local_path.read_text(encoding="utf-8").splitlines():
@@ -423,7 +455,7 @@ class SubmissionRegistry:
         display_name: str,
         labels: dict[str, str],
         mode: str,
-        service_account: str,
+        service_account: str = "",
         reserved_usd: float,
         max_runtime_sec: int,
         spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
@@ -431,9 +463,11 @@ class SubmissionRegistry:
         recipe_id: str = "",
         trial_key: str = "",
         attempt_num: int = 1,
+        launcher_pid: int | None = None,
+        launcher_host: str | None = None,
     ) -> None:
         assert_approved_project(project)
-        validate_worker_service_account(service_account)
+        sa = validate_worker_service_account(service_account)
         assert_capri_job_isolation(
             VertexJobHandle(resource_name="", display_name=display_name, region=region, labels=dict(labels))
         )
@@ -450,10 +484,12 @@ class SubmissionRegistry:
                 "recipe_id": recipe_id,
                 "trial_key": trial_key,
                 "attempt_num": int(attempt_num),
-                "service_account": service_account,
+                "service_account": sa,
                 "reserved_usd": round(float(reserved_usd), 6),
                 "max_runtime_sec": int(max_runtime_sec),
                 "spot_usd_per_hour": float(spot_usd_per_hour),
+                "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
+                "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
             }
         )
 
@@ -466,7 +502,7 @@ class SubmissionRegistry:
         display_name: str,
         labels: dict[str, str],
         mode: str,
-        service_account: str = DEFAULT_WORKER_SERVICE_ACCOUNT,
+        service_account: str = "",
         request_id: str = "",
         round_id: str = "",
         recipe_id: str = "",
@@ -475,9 +511,11 @@ class SubmissionRegistry:
         reserved_usd: float = 0.0,
         max_runtime_sec: int = 0,
         spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
+        launcher_pid: int | None = None,
+        launcher_host: str | None = None,
     ) -> None:
         assert_approved_project(project)
-        validate_worker_service_account(service_account)
+        sa = validate_worker_service_account(service_account)
         handle = VertexJobHandle(
             resource_name=resource_name,
             display_name=display_name,
@@ -499,10 +537,36 @@ class SubmissionRegistry:
                 "recipe_id": recipe_id,
                 "trial_key": trial_key,
                 "attempt_num": int(attempt_num),
-                "service_account": service_account,
+                "service_account": sa,
                 "reserved_usd": round(float(reserved_usd), 6),
                 "max_runtime_sec": int(max_runtime_sec),
                 "spot_usd_per_hour": float(spot_usd_per_hour),
+                "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
+                "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
+            }
+        )
+
+    def record_round_terminal(
+        self,
+        *,
+        round_id: str,
+        status: str,
+        mode: str = "",
+        launcher_exited: bool = True,
+        launcher_pid: int | None = None,
+        launcher_host: str | None = None,
+    ) -> None:
+        if not round_id:
+            return
+        self._append_event(
+            {
+                "event_type": "ROUND_TERMINAL",
+                "round_id": str(round_id),
+                "status": str(status),
+                "mode": str(mode),
+                "launcher_exited": bool(launcher_exited),
+                "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
+                "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
             }
         )
 
@@ -667,7 +731,7 @@ def build_ar_trial_job_spec(
     round_id: str,
     recipe_id: str,
     recipe_gcs_uri: str,
-    service_account: str = DEFAULT_WORKER_SERVICE_ACCOUNT,
+    service_account: str = "",
     recipe_sha256: str = "",
     recipe_generation: str = "",
     attempt_num: int = 1,
@@ -682,7 +746,7 @@ def build_ar_trial_job_spec(
     boot_disk_gb: int = DEFAULT_BOOT_DISK_GB,
 ) -> dict[str, Any]:
     assert_approved_project(project)
-    validate_worker_service_account(service_account)
+    sa = validate_worker_service_account(service_account)
     validate_vertex_round_id(round_id)
     validate_capri_gcs_uri(gcs_root)
     validate_capri_gcs_uri(recipe_gcs_uri)
@@ -749,6 +813,33 @@ def build_ar_trial_job_spec(
 
     sched_timeout_sec = int(math.ceil(trial_deadline_sec)) + DEFAULT_AR_TRIAL_STARTUP_BUFFER_SEC
     max_cost = _worst_case_cost_usd(sched_timeout_sec, rate)
+    job_spec_body: dict[str, Any] = {
+        "workerPoolSpecs": [
+            {
+                "machineSpec": {
+                    "machineType": DEFAULT_MACHINE_TYPE,
+                    "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
+                    "acceleratorCount": 1,
+                },
+                "replicaCount": 1,
+                "diskSpec": {
+                    "bootDiskType": "pd-ssd",
+                    "bootDiskSizeGb": int(boot_disk_gb),
+                },
+                "containerSpec": {
+                    "imageUri": image_uri,
+                    "args": container_args,
+                    "env": env_vars,
+                },
+            }
+        ],
+        "scheduling": {
+            "timeout": f"{sched_timeout_sec}s",
+            "strategy": "SPOT",
+        },
+    }
+    if sa:
+        job_spec_body["serviceAccount"] = sa
     return {
         "project": project,
         "region": region,
@@ -758,37 +849,13 @@ def build_ar_trial_job_spec(
         "round_id": round_id,
         "recipe_id": recipe_id,
         "recipe_gcs_uri": recipe_gcs_uri,
+        "service_account": sa,
         "attempt_num": int(attempt_num),
         "trial_key": f"{round_id}:{recipe_id}:a{int(attempt_num)}",
         "labels": labels,
         "sched_timeout_sec": sched_timeout_sec,
         "estimated_max_cost_usd": round(max_cost, 4),
-        "jobSpec": {
-            "serviceAccount": service_account,
-            "workerPoolSpecs": [
-                {
-                    "machineSpec": {
-                        "machineType": DEFAULT_MACHINE_TYPE,
-                        "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
-                        "acceleratorCount": 1,
-                    },
-                    "replicaCount": 1,
-                    "diskSpec": {
-                        "bootDiskType": "pd-ssd",
-                        "bootDiskSizeGb": int(boot_disk_gb),
-                    },
-                    "containerSpec": {
-                        "imageUri": image_uri,
-                        "args": container_args,
-                        "env": env_vars,
-                    },
-                }
-            ],
-            "scheduling": {
-                "timeout": f"{sched_timeout_sec}s",
-                "strategy": "SPOT",
-            },
-        },
+        "jobSpec": job_spec_body,
     }
 
 
@@ -799,7 +866,7 @@ def build_sft_job_spec(
     image_uri: str,
     gcs_root: str,
     config_path: str,
-    service_account: str = DEFAULT_WORKER_SERVICE_ACCOUNT,
+    service_account: str = "",
     attempt_num: int = 1,
     sft_deadline_sec: float = 21600.0,
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
@@ -808,7 +875,7 @@ def build_sft_job_spec(
     boot_disk_gb: int = DEFAULT_BOOT_DISK_GB,
 ) -> dict[str, Any]:
     assert_approved_project(project)
-    validate_worker_service_account(service_account)
+    sa = validate_worker_service_account(service_account)
     validate_capri_gcs_uri(gcs_root)
     if data_gcs_root:
         validate_capri_gcs_uri(data_gcs_root)
@@ -861,43 +928,47 @@ def build_sft_job_spec(
 
     sched_timeout_sec = int(math.ceil(sft_deadline_sec))
     max_cost = _worst_case_cost_usd(sched_timeout_sec, rate)
+    job_spec_body: dict[str, Any] = {
+        "workerPoolSpecs": [
+            {
+                "machineSpec": {
+                    "machineType": DEFAULT_MACHINE_TYPE,
+                    "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
+                    "acceleratorCount": 1,
+                },
+                "replicaCount": 1,
+                "diskSpec": {
+                    "bootDiskType": "pd-ssd",
+                    "bootDiskSizeGb": int(boot_disk_gb),
+                },
+                "containerSpec": {
+                    "imageUri": image_uri,
+                    "args": container_args,
+                    "env": env_vars,
+                },
+            }
+        ],
+        "scheduling": {
+            "timeout": f"{sched_timeout_sec}s",
+            "strategy": "SPOT",
+        },
+    }
+    if sa:
+        job_spec_body["serviceAccount"] = sa
     return {
         "project": project,
         "region": region,
         "displayName": display_name,
         "request_id": request_id,
         "mode": "sft",
+        "round_id": f"sft:{run_name}",
         "run_name": run_name,
+        "service_account": sa,
         "attempt_num": int(attempt_num),
         "labels": labels,
         "sched_timeout_sec": sched_timeout_sec,
         "estimated_max_cost_usd": round(max_cost, 4),
-        "jobSpec": {
-            "serviceAccount": service_account,
-            "workerPoolSpecs": [
-                {
-                    "machineSpec": {
-                        "machineType": DEFAULT_MACHINE_TYPE,
-                        "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
-                        "acceleratorCount": 1,
-                    },
-                    "replicaCount": 1,
-                    "diskSpec": {
-                        "bootDiskType": "pd-ssd",
-                        "bootDiskSizeGb": int(boot_disk_gb),
-                    },
-                    "containerSpec": {
-                        "imageUri": image_uri,
-                        "args": container_args,
-                        "env": env_vars,
-                    },
-                }
-            ],
-            "scheduling": {
-                "timeout": f"{sched_timeout_sec}s",
-                "strategy": "SPOT",
-            },
-        },
+        "jobSpec": job_spec_body,
     }
 
 
@@ -907,14 +978,14 @@ def build_smoke_job_spec(
     region: str,
     image_uri: str,
     gcs_root: str,
-    service_account: str = DEFAULT_WORKER_SERVICE_ACCOUNT,
+    service_account: str = "",
     smoke_deadline_sec: float = DEFAULT_SMOKE_DEADLINE_SEC,
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
     boot_disk_gb: int = DEFAULT_BOOT_DISK_GB,
 ) -> dict[str, Any]:
     assert_approved_project(project)
-    validate_worker_service_account(service_account)
+    sa = validate_worker_service_account(service_account)
     validate_capri_gcs_uri(gcs_root)
     _validate_positive_float("smoke_deadline_sec", smoke_deadline_sec)
     if float(smoke_deadline_sec) > DEFAULT_SMOKE_DEADLINE_SEC:
@@ -955,41 +1026,45 @@ def build_smoke_job_spec(
     ]
     sched_timeout_sec = int(math.ceil(smoke_deadline_sec))
     max_cost = _worst_case_cost_usd(sched_timeout_sec, rate)
+    job_spec_body: dict[str, Any] = {
+        "workerPoolSpecs": [
+            {
+                "machineSpec": {
+                    "machineType": DEFAULT_MACHINE_TYPE,
+                    "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
+                    "acceleratorCount": 1,
+                },
+                "replicaCount": 1,
+                "diskSpec": {
+                    "bootDiskType": "pd-ssd",
+                    "bootDiskSizeGb": int(boot_disk_gb),
+                },
+                "containerSpec": {
+                    "imageUri": image_uri,
+                    "args": container_args,
+                    "env": env_vars,
+                },
+            }
+        ],
+        "scheduling": {
+            "timeout": f"{sched_timeout_sec}s",
+            "strategy": "SPOT",
+        },
+    }
+    if sa:
+        job_spec_body["serviceAccount"] = sa
     return {
         "project": project,
         "region": region,
         "displayName": display_name,
         "request_id": request_id,
         "mode": "smoke",
+        "round_id": "smoke",
+        "service_account": sa,
         "labels": labels,
         "sched_timeout_sec": sched_timeout_sec,
         "estimated_max_cost_usd": round(max_cost, 4),
-        "jobSpec": {
-            "serviceAccount": service_account,
-            "workerPoolSpecs": [
-                {
-                    "machineSpec": {
-                        "machineType": DEFAULT_MACHINE_TYPE,
-                        "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
-                        "acceleratorCount": 1,
-                    },
-                    "replicaCount": 1,
-                    "diskSpec": {
-                        "bootDiskType": "pd-ssd",
-                        "bootDiskSizeGb": int(boot_disk_gb),
-                    },
-                    "containerSpec": {
-                        "imageUri": image_uri,
-                        "args": container_args,
-                        "env": env_vars,
-                    },
-                }
-            ],
-            "scheduling": {
-                "timeout": f"{sched_timeout_sec}s",
-                "strategy": "SPOT",
-            },
-        },
+        "jobSpec": job_spec_body,
     }
 
 
@@ -1096,7 +1171,7 @@ def reconcile_pending_intents(
                 display_name=str(obj.get("displayName") or it["display_name"]),
                 labels={str(k): str(v) for k, v in (obj.get("labels") or it["labels"]).items()},
                 mode=str(it.get("mode") or ""),
-                service_account=str(it.get("service_account") or DEFAULT_WORKER_SERVICE_ACCOUNT),
+                service_account=str(it.get("service_account") or ""),
                 request_id=req_id,
                 round_id=str(it.get("round_id") or ""),
                 recipe_id=str(it.get("recipe_id") or ""),
@@ -1131,7 +1206,7 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         raise ValueError("Job spec missing capri_request_id")
 
     sched_timeout_sec = int(spec.get("sched_timeout_sec") or 0)
-    # 1. Persist INTENT & budget reservation BEFORE calling gcloud create!
+    # 1. Persist INTENT BEFORE calling gcloud create!
     registry.record_intent(
         request_id=request_id,
         project=project,
@@ -1142,7 +1217,7 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         service_account=sa,
         reserved_usd=float(spec.get("estimated_max_cost_usd") or 0.0),
         max_runtime_sec=sched_timeout_sec,
-        round_id=str(spec.get("round_id") or ""),
+        round_id=str(spec.get("round_id") or spec.get("run_name") or spec.get("mode") or ""),
         recipe_id=str(spec.get("recipe_id") or ""),
         trial_key=str(spec.get("trial_key") or ""),
         attempt_num=int(spec.get("attempt_num") or 1),
@@ -1214,7 +1289,7 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         mode=str(spec.get("mode") or "ar-trial"),
         service_account=sa,
         request_id=request_id,
-        round_id=str(spec.get("round_id") or ""),
+        round_id=str(spec.get("round_id") or spec.get("run_name") or spec.get("mode") or ""),
         recipe_id=str(spec.get("recipe_id") or ""),
         trial_key=str(spec.get("trial_key") or ""),
         attempt_num=int(spec.get("attempt_num") or 1),
@@ -1508,9 +1583,10 @@ def run_watchdog(
     *,
     project: str,
     registry: SubmissionRegistry,
-    budget_usd: float,
+    budget_usd: float | None = None,
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
+    pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
     watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
     max_runtime_sec_override: float = 0.0,
     once: bool = False,
@@ -1518,11 +1594,17 @@ def run_watchdog(
     cancel_fn: Callable[[VertexJobHandle], None] | None = None,
     list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
     now_utc_fn: Callable[[], float] | None = None,
+    is_launcher_alive_fn: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
-    """Independent watchdog daemon polling Capri jobs and cancelling budget/runtime violators."""
+    """Independent watchdog daemon polling Capri jobs and cancelling stuck PENDING, runtime-hung, and orphaned jobs.
+
+    Dollar budget does NOT stop or cancel jobs (``budget_usd`` is advisory/optional only).
+    """
     assert_approved_project(project)
     rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
-    _validate_positive_float("budget_usd", budget_usd)
+    if budget_usd is not None:
+        _validate_positive_float("budget_usd", budget_usd)
+    _validate_positive_float("pending_timeout_sec", pending_timeout_sec)
     _validate_positive_float("watchdog_interval_sec", watchdog_interval_sec)
 
     _describe = describe_fn or (lambda h: gcloud_describe_custom_job(h, project=project, registry=registry))
@@ -1530,7 +1612,24 @@ def run_watchdog(
     _now_utc = now_utc_fn or time.time
 
     cancelled_total: list[str] = []
+    cancel_reasons: dict[str, str] = {}
+    last_closed_spend = 0.0
     iterations = 0
+    local_host = socket.gethostname()
+
+    def _is_launcher_alive(ent: dict[str, Any], term_rec: dict[str, Any] | None) -> bool:
+        if is_launcher_alive_fn is not None:
+            return bool(is_launcher_alive_fn(ent))
+        if term_rec is None:
+            return True
+        if term_rec.get("launcher_exited", True):
+            return False
+        pid = int(ent.get("launcher_pid") or term_rec.get("launcher_pid") or 0)
+        host = str(ent.get("launcher_host") or term_rec.get("launcher_host") or "")
+        if pid > 0 and host == local_host:
+            return _is_local_pid_alive(pid)
+        return True
+
     while True:
         iterations += 1
         registry.sync_from_gcs()
@@ -1544,8 +1643,7 @@ def run_watchdog(
                 closed_spend += float(billed) if billed is not None else float(ent.get("reserved_usd") or 0.0)
 
         active_entries = registry.list_active_entries()
-        active_live_spend = 0.0
-        to_cancel: list[VertexJobHandle] = []
+        to_cancel: list[tuple[VertexJobHandle, str]] = []
 
         for ent in active_entries:
             rn = str(ent["resource_name"])
@@ -1572,38 +1670,57 @@ def run_watchdog(
                     reserved_usd=float(ent.get("reserved_usd") or 0.0),
                     spot_usd_per_hour=rate,
                 )
-                registry.update_state(rn, st, billed_usd=billed)
+                registry.update_state(
+                    rn,
+                    st,
+                    billed_usd=billed,
+                    start_time=str(live.get("startTime") or ""),
+                    end_time=str(live.get("endTime") or ""),
+                )
                 closed_spend += billed
                 continue
 
-            start_ts = _parse_iso_utc(live.get("startTime")) or _parse_iso_utc(live.get("createTime")) or _parse_iso_utc(ent.get("created_utc"))
-            elapsed_sec = max(0.0, now_ts - start_ts) if start_ts is not None else 0.0
-            active_live_spend += (elapsed_sec / 3600.0) * rate
-            limit_sec = (
-                float(max_runtime_sec_override)
-                if max_runtime_sec_override > 0.0
-                else float(ent.get("max_runtime_sec") or 0)
-            )
-            if limit_sec > 0.0 and elapsed_sec >= limit_sec:
-                to_cancel.append(h)
+            cancel_reason: str | None = None
+            # 1. Stuck in PENDING > N min
+            if st in _PENDING_STATES:
+                pend_ts = _parse_iso_utc(live.get("createTime")) or _parse_iso_utc(ent.get("created_utc"))
+                pend_elapsed = max(0.0, now_ts - pend_ts) if pend_ts is not None else 0.0
+                if pend_elapsed >= pending_timeout_sec:
+                    cancel_reason = "pending_timeout"
 
-        total_exposure = closed_spend + active_live_spend + registry.unresolved_intent_reserved_usd()
-        if total_exposure >= budget_usd:
-            for ent in registry.list_active_entries():
-                h = VertexJobHandle(
-                    resource_name=str(ent["resource_name"]),
-                    display_name=str(ent["display_name"]),
-                    region=str(ent["region"]),
-                    labels={str(k): str(v) for k, v in (ent.get("labels") or {}).items()},
+            # 2. Exceeded server-side/registry max_runtime_sec
+            if cancel_reason is None:
+                start_ts = (
+                    _parse_iso_utc(live.get("startTime"))
+                    or _parse_iso_utc(live.get("createTime"))
+                    or _parse_iso_utc(ent.get("created_utc"))
                 )
-                if h not in to_cancel:
-                    to_cancel.append(h)
+                elapsed_sec = max(0.0, now_ts - start_ts) if start_ts is not None else 0.0
+                limit_sec = (
+                    float(max_runtime_sec_override)
+                    if max_runtime_sec_override > 0.0
+                    else float(ent.get("max_runtime_sec") or 0)
+                )
+                if limit_sec > 0.0 and elapsed_sec >= limit_sec:
+                    cancel_reason = "max_runtime_exceeded"
 
-        for h in to_cancel:
+            # 3. Orphaned after round reached terminal state without live launcher
+            if cancel_reason is None:
+                rid = str(ent.get("round_id") or "")
+                term_rec = registry.terminal_rounds.get(rid) if rid else None
+                if term_rec is not None and not _is_launcher_alive(ent, term_rec):
+                    cancel_reason = "orphaned_after_round_terminal"
+
+            if cancel_reason is not None:
+                to_cancel.append((h, cancel_reason))
+
+        for h, reason in to_cancel:
             _cancel(h)
             if h.resource_name not in cancelled_total:
                 cancelled_total.append(h.resource_name)
+                cancel_reasons[h.resource_name] = reason
 
+        last_closed_spend = closed_spend
         if once or not registry.list_active_entries():
             break
         time.sleep(watchdog_interval_sec)
@@ -1613,8 +1730,11 @@ def run_watchdog(
         "iterations": iterations,
         "cancelled_count": len(cancelled_total),
         "cancelled": cancelled_total,
+        "cancel_reasons": cancel_reasons,
+        "actual_closed_spend_usd": round(last_closed_spend, 4),
         "total_exposure_usd": round(registry.total_exposure_usd(), 4),
         "budget_usd": budget_usd,
+        "budget_limit_enforced": False,
     }
 
 
@@ -1707,11 +1827,11 @@ def run_ar_round_orchestrator(
     regions: Sequence[str],
     image_uri: str,
     gcs_root: str,
-    service_account: str = DEFAULT_WORKER_SERVICE_ACCOUNT,
-    budget_usd: float = 25.0,
+    service_account: str = "",
+    budget_usd: float | None = None,
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
-    pending_timeout_sec: float = 600.0,
+    pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
     trial_deadline_sec: float = 3600.0,
     round_deadline_sec: float = 10800.0,
     poll_interval_sec: float = 30.0,
@@ -1733,7 +1853,7 @@ def run_ar_round_orchestrator(
     read_status_fn: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     assert_approved_project(project)
-    validate_worker_service_account(service_account)
+    sa = validate_worker_service_account(service_account)
     validate_vertex_round_id(round_id)
     validate_capri_gcs_uri(gcs_root)
     if data_gcs_root:
@@ -1742,7 +1862,8 @@ def run_ar_round_orchestrator(
         validate_capri_gcs_uri(private_gcs_prefix)
     _validate_unique_recipe_specs(recipe_specs)
 
-    _validate_positive_float("budget_usd", budget_usd)
+    if budget_usd is not None:
+        _validate_positive_float("budget_usd", budget_usd)
     rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
     _validate_positive_float("pending_timeout_sec", pending_timeout_sec)
     _validate_positive_float("trial_deadline_sec", trial_deadline_sec)
@@ -1803,9 +1924,6 @@ def run_ar_round_orchestrator(
     closed_actual_usd = 0.0
     t_round_start = time.monotonic()
 
-    def _reserved_exposure_usd() -> float:
-        return sum(tr.reserved_usd for tr in active.values()) + reg.unresolved_intent_reserved_usd()
-
     def _current_elapsed_usd(now_m: float) -> float:
         running_sec = 0.0
         for tr in active.values():
@@ -1851,13 +1969,6 @@ def run_ar_round_orchestrator(
                 final_status = "ROUND_DEADLINE_EXCEEDED"
                 break
 
-            if _current_elapsed_usd(now_m) >= budget_usd or (
-                not active and closed_actual_usd >= budget_usd
-            ):
-                _abort_active()
-                final_status = "BUDGET_EXCEEDED"
-                break
-
             still_waiting: list[dict[str, Any]] = []
             for item in pending_queue:
                 if len(active) >= cap_parallel:
@@ -1882,7 +1993,7 @@ def run_ar_round_orchestrator(
                     round_id=round_id,
                     recipe_id=item["recipe_id"],
                     recipe_gcs_uri=item["recipe_gcs_uri"],
-                    service_account=service_account,
+                    service_account=sa,
                     recipe_sha256=item.get("recipe_sha256", ""),
                     recipe_generation=item.get("recipe_generation", ""),
                     attempt_num=item["attempts"] + 1,
@@ -1896,10 +2007,6 @@ def run_ar_round_orchestrator(
                     noise_replica_pairs=noise_replica_pairs,
                 )
                 worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
-
-                if (closed_actual_usd + _reserved_exposure_usd() + worst_case_usd) > budget_usd:
-                    still_waiting.append(item)
-                    continue
 
                 item["attempts"] += 1
                 handle = _create(spec)
@@ -1919,8 +2026,6 @@ def run_ar_round_orchestrator(
             pending_queue = still_waiting
 
             if not active:
-                if pending_queue:
-                    final_status = "BUDGET_EXCEEDED"
                 break
 
             time.sleep(min(poll_interval_sec, max(0.01, round_deadline_sec - (time.monotonic() - t_round_start))))
@@ -2015,22 +2120,33 @@ def run_ar_round_orchestrator(
                         tr.cancel_reason = "trial_deadline"
                         continue
     except BaseException:
+        final_status = "ABORTED"
         _abort_active()
         raise
     finally:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
-
-    if final_status == "DONE" and failed:
-        final_status = "PARTIAL_FAILED"
+        if final_status == "DONE" and failed:
+            final_status = "PARTIAL_FAILED"
+        try:
+            reg.record_round_terminal(
+                round_id=round_id,
+                status=final_status,
+                mode="ar-round",
+                launcher_exited=True,
+            )
+        except Exception:
+            pass
 
     return {
         "status": final_status,
         "round_id": round_id,
         "completed": completed,
         "failed": failed,
+        "actual_spent_usd": round(closed_actual_usd, 4),
         "estimated_spent_usd": round(_current_elapsed_usd(time.monotonic()), 4),
         "budget_usd": budget_usd,
+        "budget_limit_enforced": False,
     }
 
 
@@ -2047,14 +2163,15 @@ def run_single_job_orchestrator(
     regions: Sequence[str],
     image_uri: str,
     gcs_root: str,
-    service_account: str = DEFAULT_WORKER_SERVICE_ACCOUNT,
-    budget_usd: float,
+    service_account: str = "",
+    budget_usd: float | None = None,
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
-    pending_timeout_sec: float,
-    round_deadline_sec: float,
-    poll_interval_sec: float,
-    max_preemptions: int,
+    pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
+    round_deadline_sec: float = 21600.0,
+    poll_interval_sec: float = 30.0,
+    max_preemptions: int = 3,
+    round_id: str = "",
     registry: SubmissionRegistry | None = None,
     verify_smoke_fn: Callable[..., dict[str, Any]] | None = None,
     create_fn: Callable[[dict[str, Any]], VertexJobHandle] | None = None,
@@ -2065,7 +2182,8 @@ def run_single_job_orchestrator(
     validate_worker_service_account(service_account)
     validate_capri_gcs_uri(gcs_root)
     region_list = _validate_regions(regions)
-    _validate_positive_float("budget_usd", budget_usd)
+    if budget_usd is not None:
+        _validate_positive_float("budget_usd", budget_usd)
     rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
 
     if mode != "smoke":
@@ -2085,91 +2203,125 @@ def run_single_job_orchestrator(
     t_start = time.monotonic()
     closed_actual_usd = 0.0
     reg_idx = 0
+    eff_round_id = round_id or mode
+    final_status = "FAILED"
 
-    for attempt in range(1, max_preemptions + 2):
-        if (time.monotonic() - t_start) >= round_deadline_sec:
-            return {"status": "ROUND_DEADLINE_EXCEEDED", "mode": mode, "spent_usd": round(closed_actual_usd, 4)}
-        spec = build_spec_fn(region_list[reg_idx % len(region_list)], attempt)
-        worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
-        if (closed_actual_usd + reg.unresolved_intent_reserved_usd() + worst_case_usd) > budget_usd:
-            return {
-                "status": "BUDGET_EXCEEDED",
-                "mode": mode,
-                "spent_usd": round(closed_actual_usd, 4),
-                "next_worst_case_usd": round(worst_case_usd, 4),
-                "budget_usd": budget_usd,
-            }
+    try:
+        for attempt in range(1, max_preemptions + 2):
+            if (time.monotonic() - t_start) >= round_deadline_sec:
+                final_status = "ROUND_DEADLINE_EXCEEDED"
+                return {
+                    "status": "ROUND_DEADLINE_EXCEEDED",
+                    "mode": mode,
+                    "spent_usd": round(closed_actual_usd, 4),
+                    "actual_spent_usd": round(closed_actual_usd, 4),
+                    "budget_usd": budget_usd,
+                    "budget_limit_enforced": False,
+                }
+            spec = build_spec_fn(region_list[reg_idx % len(region_list)], attempt)
+            eff_round_id = round_id or str(spec.get("round_id") or spec.get("run_name") or mode)
+            worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
 
-        handle = _create(spec)
-        sub_m = time.monotonic()
-        run_m: float | None = None
-        cancelling = False
-        try:
-            while True:
-                time.sleep(poll_interval_sec)
-                now_m = time.monotonic()
-                info = _describe(handle)
-                reg_ent = reg.require_owned_job(handle.resource_name, project=project, region=handle.region)
-                _verify_api_payload_is_capri(
-                    info,
-                    expected_resource_name=handle.resource_name,
-                    region=handle.region,
-                    expected_display_name=str(reg_ent["display_name"]),
-                    expected_service_account=str(reg_ent.get("service_account") or ""),
-                )
-                state = str(info.get("state") or "JOB_STATE_UNSPECIFIED")
-                if state == "JOB_STATE_RUNNING" and run_m is None:
-                    run_m = now_m
-
-                if state in _TERMINAL_STATES:
-                    actual_cost = compute_job_actual_cost_usd(
+            handle = _create(spec)
+            sub_m = time.monotonic()
+            run_m: float | None = None
+            cancelling = False
+            try:
+                while True:
+                    time.sleep(poll_interval_sec)
+                    now_m = time.monotonic()
+                    info = _describe(handle)
+                    reg_ent = reg.require_owned_job(handle.resource_name, project=project, region=handle.region)
+                    _verify_api_payload_is_capri(
                         info,
-                        reserved_usd=worst_case_usd,
-                        spot_usd_per_hour=rate,
-                        was_observed_running=(run_m is not None),
+                        expected_resource_name=handle.resource_name,
+                        region=handle.region,
+                        expected_display_name=str(reg_ent["display_name"]),
+                        expected_service_account=str(reg_ent.get("service_account") or ""),
                     )
-                    closed_actual_usd += actual_cost
-                    reg.update_state(
-                        handle.resource_name,
-                        state,
-                        billed_usd=actual_cost,
-                        start_time=str(info.get("startTime") or ""),
-                        end_time=str(info.get("endTime") or ""),
+                    state = str(info.get("state") or "JOB_STATE_UNSPECIFIED")
+                    if state == "JOB_STATE_RUNNING" and run_m is None:
+                        run_m = now_m
+
+                    if state in _TERMINAL_STATES:
+                        actual_cost = compute_job_actual_cost_usd(
+                            info,
+                            reserved_usd=worst_case_usd,
+                            spot_usd_per_hour=rate,
+                            was_observed_running=(run_m is not None),
+                        )
+                        closed_actual_usd += actual_cost
+                        reg.update_state(
+                            handle.resource_name,
+                            state,
+                            billed_usd=actual_cost,
+                            start_time=str(info.get("startTime") or ""),
+                            end_time=str(info.get("endTime") or ""),
+                        )
+                        if state == "JOB_STATE_SUCCEEDED":
+                            final_status = "DONE"
+                            return {
+                                "status": "DONE",
+                                "mode": mode,
+                                "attempt": attempt,
+                                "job": handle.resource_name,
+                                "spent_usd": round(closed_actual_usd, 4),
+                                "actual_spent_usd": round(closed_actual_usd, 4),
+                                "budget_usd": budget_usd,
+                                "budget_limit_enforced": False,
+                            }
+                        reg_idx += 1
+                        break
+
+                    reg.update_state(handle.resource_name, state)
+                    if cancelling:
+                        continue
+
+                    cur_spent = closed_actual_usd + (
+                        ((max(0.0, now_m - (run_m or sub_m))) / 3600.0) * rate
                     )
-                    if state == "JOB_STATE_SUCCEEDED":
+                    if (now_m - t_start) >= round_deadline_sec:
+                        _wait_all_cancelled_terminal(
+                            [handle], project=project, registry=reg, describe_fn=_describe, cancel_fn=_cancel
+                        )
+                        final_status = "ROUND_DEADLINE_EXCEEDED"
                         return {
-                            "status": "DONE",
+                            "status": "ROUND_DEADLINE_EXCEEDED",
                             "mode": mode,
-                            "attempt": attempt,
-                            "job": handle.resource_name,
-                            "spent_usd": round(closed_actual_usd, 4),
+                            "spent_usd": round(cur_spent, 4),
+                            "actual_spent_usd": round(closed_actual_usd, 4),
+                            "budget_usd": budget_usd,
+                            "budget_limit_enforced": False,
                         }
-                    reg_idx += 1
-                    break
 
-                reg.update_state(handle.resource_name, state)
-                if cancelling:
-                    continue
-
-                cur_spent = closed_actual_usd + (
-                    ((max(0.0, now_m - (run_m or sub_m))) / 3600.0) * rate
+                    if state in _PENDING_STATES and (now_m - sub_m) >= pending_timeout_sec:
+                        _cancel(handle)
+                        cancelling = True
+            except BaseException:
+                final_status = "ABORTED"
+                _wait_all_cancelled_terminal(
+                    [handle], project=project, registry=reg, describe_fn=_describe, cancel_fn=_cancel
                 )
-                if cur_spent >= budget_usd or (now_m - t_start) >= round_deadline_sec:
-                    _wait_all_cancelled_terminal(
-                        [handle], project=project, registry=reg, describe_fn=_describe, cancel_fn=_cancel
-                    )
-                    return {"status": "BUDGET_EXCEEDED", "mode": mode, "spent_usd": round(cur_spent, 4)}
+                raise
 
-                if state in _PENDING_STATES and (now_m - sub_m) >= pending_timeout_sec:
-                    _cancel(handle)
-                    cancelling = True
-        except BaseException:
-            _wait_all_cancelled_terminal(
-                [handle], project=project, registry=reg, describe_fn=_describe, cancel_fn=_cancel
+        return {
+            "status": "FAILED",
+            "mode": mode,
+            "spent_usd": round(closed_actual_usd, 4),
+            "actual_spent_usd": round(closed_actual_usd, 4),
+            "budget_usd": budget_usd,
+            "budget_limit_enforced": False,
+        }
+    finally:
+        try:
+            reg.record_round_terminal(
+                round_id=eff_round_id,
+                status=final_status,
+                mode=mode,
+                launcher_exited=True,
             )
-            raise
-
-    return {"status": "FAILED", "mode": mode, "spent_usd": round(closed_actual_usd, 4)}
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2277,24 +2429,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Capri Vertex AI Spot A100 Custom Jobs launcher.")
     p.add_argument("--mode", default="", choices=("", "ar-round", "sft", "smoke", "cleanup", "watchdog"))
     p.add_argument("--cleanup", action="store_true", help="Cancel all unfinished launcher-created Capri jobs.")
-    p.add_argument("--watchdog", action="store_true", help="Run independent budget/timeout watchdog over owned Capri jobs.")
+    p.add_argument("--watchdog", action="store_true", help="Run independent watchdog over stuck PENDING, runtime-hung, and orphaned Capri jobs.")
     p.add_argument("--project", default=DEFAULT_GCP_PROJECT)
     p.add_argument("--regions", default=",".join(DEFAULT_SPOT_REGIONS))
     p.add_argument("--image-uri", default="", help="Artifact Registry container image URI (with or resolving @sha256:...).")
     p.add_argument(
         "--service-account",
         default="",
-        help="Dedicated keyless worker serviceAccount (required for ar-round/sft; smoke defaults to capri-vertex-worker).",
+        help="Optional GCP serviceAccount email (omitted by default so Vertex uses the project's default service account).",
     )
     p.add_argument("--gcs-root", required=True, help="GCS root prefix inside dedicated Capri bucket.")
     p.add_argument("--data-gcs-root", default="", help="Optional separate GCS prefix inside Capri bucket.")
     p.add_argument("--private-gcs-prefix", default="")
     p.add_argument("--colab-ledger-gcs", default=DEFAULT_COLAB_LEDGER_GCS)
     p.add_argument("--registry-file", type=Path, default=DEFAULT_REGISTRY_PATH)
-    p.add_argument("--budget-usd", type=float, default=25.0)
+    p.add_argument(
+        "--budget-usd",
+        type=float,
+        default=None,
+        help="Optional advisory USD figure (disabled by default; spend never blocks or cancels jobs, while API startTime/endTime cost is reported).",
+    )
     p.add_argument("--spot-usd-per-hour", type=float, default=DEFAULT_SPOT_A100_USD_PER_HOUR)
     p.add_argument("--allow-lower-spot-rate", action="store_true", help="Explicit opt-in for Spot rate < $2.50/hr.")
-    p.add_argument("--pending-timeout-sec", type=float, default=600.0)
+    p.add_argument("--pending-timeout-sec", type=float, default=DEFAULT_PENDING_TIMEOUT_SEC)
     p.add_argument("--trial-deadline-sec", type=float, default=3600.0)
     p.add_argument("--round-deadline-sec", type=float, default=10800.0)
     p.add_argument("--poll-interval-sec", type=float, default=30.0)
@@ -2324,14 +2481,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.mode in ("ar-round", "sft", "smoke"):
         if not args.image_uri:
             p.error("--image-uri is required for --mode " + args.mode)
-        if args.mode in ("ar-round", "sft") and not str(args.service_account or "").strip():
-            p.error(
-                f"--service-account is required for --mode {args.mode} "
-                f"(use {DEFAULT_WORKER_SERVICE_ACCOUNT})"
-            )
-        if args.mode == "smoke" and not str(args.service_account or "").strip():
-            args.service_account = DEFAULT_WORKER_SERVICE_ACCOUNT
-        validate_worker_service_account(args.service_account)
+        args.service_account = validate_worker_service_account(args.service_account)
     return args
 
 
@@ -2360,7 +2510,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if not out["still_non_terminal"] else 1
 
     rate = validate_spot_rate(args.spot_usd_per_hour, allow_lower_spot_rate=args.allow_lower_spot_rate)
-    _validate_positive_float("budget_usd", args.budget_usd)
+    if args.budget_usd is not None:
+        _validate_positive_float("budget_usd", args.budget_usd)
 
     if args.mode == "watchdog":
         if args.dry_run:
@@ -2372,7 +2523,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "mode": "watchdog",
                         "active": reg.list_active_entries(),
                         "pending_intents": reg.list_pending_intents(),
+                        "terminal_rounds": list(reg.terminal_rounds.values()),
+                        "pending_timeout_sec": args.pending_timeout_sec,
                         "total_exposure_usd": round(reg.total_exposure_usd(), 4),
+                        "budget_usd": args.budget_usd,
+                        "budget_limit_enforced": False,
                     },
                     indent=2,
                 )
@@ -2384,6 +2539,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             budget_usd=args.budget_usd,
             spot_usd_per_hour=rate,
             allow_lower_spot_rate=args.allow_lower_spot_rate,
+            pending_timeout_sec=args.pending_timeout_sec,
             watchdog_interval_sec=args.watchdog_interval_sec,
             once=bool(args.once),
         )
@@ -2426,10 +2582,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "dry_run": True,
                         "mode": "ar-round",
                         "project": args.project,
-                        "service_account": args.service_account,
+                        "service_account": args.service_account or "(project-default)",
                         "regions": regions,
                         "spot_usd_per_hour": rate,
                         "budget_usd": args.budget_usd,
+                        "budget_limit_enforced": False,
                         "estimated_max_total_usd": round(sum(j["estimated_max_cost_usd"] for j in jobs), 4),
                         "jobs": jobs,
                     },
@@ -2467,7 +2624,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if summary["status"] == "DONE" else 1
 
     if args.mode == "smoke":
-        eff_budget = min(float(args.budget_usd), DEFAULT_SMOKE_BUDGET_USD)
         eff_deadline = min(float(args.smoke_deadline_sec), DEFAULT_SMOKE_DEADLINE_SEC)
         eff_image_uri = args.image_uri if args.dry_run else resolve_image_digest(args.image_uri)[0]
         job_spec = build_smoke_job_spec(
@@ -2487,10 +2643,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "dry_run": True,
                         "mode": "smoke",
                         "project": args.project,
-                        "service_account": args.service_account,
+                        "service_account": args.service_account or "(project-default)",
                         "regions": regions,
                         "spot_usd_per_hour": rate,
-                        "budget_usd": eff_budget,
+                        "budget_usd": args.budget_usd,
+                        "budget_limit_enforced": False,
                         "estimated_max_total_usd": job_spec["estimated_max_cost_usd"],
                         "jobs": [job_spec],
                     },
@@ -2515,13 +2672,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             image_uri=eff_image_uri,
             gcs_root=args.gcs_root,
             service_account=args.service_account,
-            budget_usd=eff_budget,
+            budget_usd=args.budget_usd,
             spot_usd_per_hour=rate,
             allow_lower_spot_rate=args.allow_lower_spot_rate,
             pending_timeout_sec=args.pending_timeout_sec,
             round_deadline_sec=eff_deadline + 300.0,
             poll_interval_sec=args.poll_interval_sec,
             max_preemptions=1,
+            round_id="smoke",
             registry=reg,
         )
         print(json.dumps(summary, indent=2))
@@ -2550,10 +2708,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "dry_run": True,
                     "mode": "sft",
                     "project": args.project,
-                    "service_account": args.service_account,
+                    "service_account": args.service_account or "(project-default)",
                     "regions": regions,
                     "spot_usd_per_hour": rate,
                     "budget_usd": args.budget_usd,
+                    "budget_limit_enforced": False,
                     "estimated_max_total_usd": job_spec["estimated_max_cost_usd"],
                     "jobs": [job_spec],
                 },
@@ -2590,6 +2749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         round_deadline_sec=args.round_deadline_sec,
         poll_interval_sec=args.poll_interval_sec,
         max_preemptions=args.max_preemptions,
+        round_id=str(job_spec.get("round_id") or "sft"),
         registry=reg,
     )
     print(json.dumps(summary, indent=2))

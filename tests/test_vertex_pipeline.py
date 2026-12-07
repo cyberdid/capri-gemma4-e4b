@@ -618,10 +618,6 @@ def test_5_launcher_dry_run_emits_9_spot_a100_specs_without_calling_gcloud(tmp_p
             "gs://capri-vertex-0673870453/capri-gemma4-e4b",
             "--image-uri",
             "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:v1",
-            "--service-account",
-            "capri-vertex-worker@gen-lang-client-0673870453.iam.gserviceaccount.com",
-            "--budget-usd",
-            "25.0",
             "--dry-run",
         ],
         env={
@@ -639,6 +635,8 @@ def test_5_launcher_dry_run_emits_9_spot_a100_specs_without_calling_gcloud(tmp_p
     payload = json.loads(res.stdout)
     assert payload["dry_run"] is True
     assert payload["project"] == "gen-lang-client-0673870453"
+    assert payload["budget_usd"] is None
+    assert payload["budget_limit_enforced"] is False
     jobs = payload["jobs"]
     assert len(jobs) == 9
 
@@ -646,6 +644,7 @@ def test_5_launcher_dry_run_emits_9_spot_a100_specs_without_calling_gcloud(tmp_p
     for j in jobs:
         assert j["displayName"].startswith("capri-")
         assert j["labels"]["project"] == "capri"
+        assert "serviceAccount" not in j["jobSpec"]
         assert j["region"] in ("us-central1", "europe-west4", "asia-southeast1")
         region_counts[j["region"]] = region_counts.get(j["region"], 0) + 1
         wps = j["jobSpec"]["workerPoolSpecs"][0]
@@ -730,7 +729,7 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
             display_name=dn,
             labels=spec["labels"],
             mode="ar-trial",
-            service_account=spec["jobSpec"]["serviceAccount"],
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
             reserved_usd=spec["estimated_max_cost_usd"],
             max_runtime_sec=spec["sched_timeout_sec"],
         )
@@ -742,7 +741,7 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
             display_name=dn,
             labels=spec["labels"],
             mode="ar-trial",
-            service_account=spec["jobSpec"]["serviceAccount"],
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
             reserved_usd=spec["estimated_max_cost_usd"],
             max_runtime_sec=spec["sched_timeout_sec"],
         )
@@ -800,34 +799,60 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
     assert r0_regions == ["us-central1", "europe-west4"]
     assert r1_regions == ["europe-west4", "asia-southeast1"]
 
-    # 6c. Hard pre-submit budget gate prevents over-budget launches; active spend cap cancels in-flight!
+    # 6c. No $ budget cap stops or blocks jobs (even with tiny advisory budget_usd or omitted budget_usd);
+    # API startTime/endTime spend is still computed and reported, and ROUND_TERMINAL is recorded.
     reg_6c = SubmissionRegistry(local_path=tmp_path / "reg_6c.jsonl")
     budget_creates: list[str] = []
 
+    def _create_6c(spec: dict[str, Any]) -> VertexJobHandle:
+        rn = f"projects/249916677093/locations/us-central1/customJobs/{len(budget_creates) + 1}"
+        budget_creates.append(spec["displayName"])
+        reg_6c.record_intent(
+            request_id=spec["request_id"], project="gen-lang-client-0673870453", region="us-central1",
+            display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+        )
+        reg_6c.record_submission(
+            resource_name=rn, request_id=spec["request_id"], project="gen-lang-client-0673870453", region="us-central1",
+            display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+        )
+        return VertexJobHandle(rn, spec["displayName"], "us-central1", spec["labels"])
+
     res_budget = run_ar_round_orchestrator(
-        round_id="vx_round2_budget",
+        round_id="vx_round2_nolimit",
         recipe_specs=[{"recipe_id": "r2_slow", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/q/01_r2_slow.yaml"}],
         project="gen-lang-client-0673870453",
         regions=["us-central1"],
         image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
         gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
         budget_usd=0.0001,
-        spot_usd_per_hour=3600.0,
+        spot_usd_per_hour=2.50,
         pending_timeout_sec=10.0,
         trial_deadline_sec=60.0,
         round_deadline_sec=60.0,
-        poll_interval_sec=0.05,
+        poll_interval_sec=0.02,
         max_preemptions=1,
         max_parallel=1,
         registry=reg_6c,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
         verify_smoke_fn=lambda **k: {"status": "OK"},
-        create_fn=lambda s: budget_creates.append(s["displayName"]),  # type: ignore[arg-type]
-        read_status_fn=lambda _rid: None,
+        create_fn=_create_6c,
+        describe_fn=lambda h: {
+            "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+            "state": "JOB_STATE_SUCCEEDED",
+            "startTime": "2026-12-07T08:00:00Z", "endTime": "2026-12-07T08:24:00Z",  # 1440s -> $1.00
+        },
+        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_slow"},
     )
-    assert res_budget["status"] == "BUDGET_EXCEEDED"
-    assert budget_creates == []
+    assert res_budget["status"] == "DONE"
+    assert res_budget["budget_limit_enforced"] is False
+    assert res_budget["actual_spent_usd"] == pytest.approx(1.0, abs=1e-4)
+    assert len(budget_creates) == 1
+    assert "vx_round2_nolimit" in reg_6c.terminal_rounds
 
 
 # ---------------------------------------------------------------------------
@@ -1071,26 +1096,52 @@ def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Pat
 
     assert launcher.DEFAULT_SPOT_A100_USD_PER_HOUR >= 2.50
 
-    # 9a. Must refuse BEFORE submitting if worst-case reservation > budget_usd!
-    creates_before_budget: list[Any] = []
-    res_too_low = launcher.run_ar_round_orchestrator(
+    # 9a. Even when worst-case cost exceeds advisory budget_usd (or budget_usd=None), submission proceeds ("no $ limit")!
+    reg_9a = launcher.SubmissionRegistry(local_path=tmp_path / "reg1.jsonl")
+    creates_no_budget_block: list[Any] = []
+
+    def _create_9a(spec: dict[str, Any]) -> launcher.VertexJobHandle:
+        rn = f"projects/249916677093/locations/us-central1/customJobs/{len(creates_no_budget_block) + 10}"
+        creates_no_budget_block.append(spec)
+        reg_9a.record_intent(
+            request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+        )
+        reg_9a.record_submission(
+            resource_name=rn, request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+        )
+        return launcher.VertexJobHandle(rn, spec["displayName"], "us-central1", spec["labels"])
+
+    res_no_block = launcher.run_ar_round_orchestrator(
         round_id="vx_round2",
         recipe_specs=[{"recipe_id": "r2_00", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml"}],
         project=launcher.DEFAULT_GCP_PROJECT,
         regions=["us-central1"],
         image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
         gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
-        budget_usd=1.0,  # worst case (3600+300)/3600 * 2.50 = $2.708 > $1.0!
+        budget_usd=None,
         spot_usd_per_hour=2.50,
         trial_deadline_sec=3600.0,
-        registry=launcher.SubmissionRegistry(local_path=tmp_path / "reg1.jsonl"),
+        poll_interval_sec=0.01,
+        registry=reg_9a,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
         verify_smoke_fn=lambda **k: {"status": "OK"},
-        create_fn=lambda spec: creates_before_budget.append(spec),  # type: ignore[arg-type]
+        create_fn=_create_9a,
+        describe_fn=lambda h: {
+            "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+            "state": "JOB_STATE_SUCCEEDED", "startTime": "2026-12-07T08:00:00Z", "endTime": "2026-12-07T09:00:00Z",
+        },
+        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_00"},
     )
-    assert res_too_low["status"] == "BUDGET_EXCEEDED"
-    assert creates_before_budget == []
+    assert res_no_block["status"] == "DONE"
+    assert res_no_block["actual_spent_usd"] == pytest.approx(2.50, abs=1e-4)
+    assert len(creates_no_budget_block) == 1
 
     # Also test live AR fixed_steps lock
     from vertex import entrypoint as _ep
@@ -1123,13 +1174,13 @@ def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Pat
         reg.record_intent(
             request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region=spec["region"],
             display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
-            service_account=spec["jobSpec"]["serviceAccount"],
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
             reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
         )
         reg.record_submission(
             resource_name=rn, request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region=spec["region"],
             display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
-            service_account=spec["jobSpec"]["serviceAccount"],
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
             reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
         )
         return h
@@ -1564,7 +1615,7 @@ def test_14_container_digest_cuda_pin_pip_check_and_smoke_mode(tmp_path: Path) -
     assert "pip check" in dockerfile_txt
     assert "2.14.1+cu126" in dockerfile_txt
 
-    # Prepared A100 smoke job dry-run: 20 min limit (1200s), $1 budget cap, Spot A100
+    # Prepared A100 smoke job dry-run: 20 min runtime limit (1200s), no $ cap, project-default SA by default, Spot A100
     res = subprocess.run(
         [
             "bash",
@@ -1581,17 +1632,19 @@ def test_14_container_digest_cuda_pin_pip_check_and_smoke_mode(tmp_path: Path) -
     assert res.returncode == 0, res.stdout + res.stderr
     spec = json.loads(res.stdout)
     assert spec["mode"] == "smoke"
-    assert spec["budget_usd"] <= 1.0
+    assert spec["budget_usd"] is None
+    assert spec["budget_limit_enforced"] is False
     j = spec["jobs"][0]
     assert j["displayName"].startswith("capri-smoke-")
     assert j["labels"]["project"] == "capri"
+    assert "serviceAccount" not in j["jobSpec"]
     assert j["jobSpec"]["scheduling"]["strategy"] == "SPOT"
     assert int(j["jobSpec"]["scheduling"]["timeout"].rstrip("s")) <= 1200
     assert j["estimated_max_cost_usd"] <= 1.0
 
 
 # ---------------------------------------------------------------------------
-# 15. VERTEX2 Fix 2: Dedicated Worker SA, append-only registry, API re-read on describe/cancel
+# 15. Optional SA (default compute agent vs explicit SA), append-only registry, API re-read on describe/cancel
 # ---------------------------------------------------------------------------
 
 
@@ -1600,32 +1653,37 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
 ) -> None:
     from vertex import launcher
 
-    sa = "capri-vertex-worker@gen-lang-client-0673870453.iam.gserviceaccount.com"
-    assert launcher.DEFAULT_WORKER_SERVICE_ACCOUNT == sa
+    assert launcher.DEFAULT_WORKER_SERVICE_ACCOUNT == ""
 
-    # ar-round and sft MUST refuse without --service-account; smoke defaults to dedicated SA
-    with pytest.raises(SystemExit):
-        launcher.parse_args([
-            "--mode", "ar-round", "--round-id", "vx_r2",
-            "--recipes-dir", str(REPO_ROOT / "ar" / "rounds" / "round1"),
-            "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
-            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
-            "--dry-run",
-        ])
+    # All modes (ar-round, sft, smoke) MUST succeed WITHOUT --service-account (using project default agent)
+    ar_args = launcher.parse_args([
+        "--mode", "ar-round", "--round-id", "vx_r2",
+        "--recipes-dir", str(REPO_ROOT / "ar" / "rounds" / "round1"),
+        "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        "--dry-run",
+    ])
+    sft_args = launcher.parse_args([
+        "--mode", "sft", "--config", "configs/sft_v2_vertex_spot.json",
+        "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        "--dry-run",
+    ])
     smoke_args = launcher.parse_args([
         "--mode", "smoke",
         "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
         "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
         "--dry-run",
     ])
-    assert smoke_args.service_account == sa
+    assert ar_args.service_account == ""
+    assert sft_args.service_account == ""
+    assert smoke_args.service_account == ""
+    assert ar_args.budget_usd is None
+    assert sft_args.budget_usd is None
+    assert smoke_args.budget_usd is None
 
-    # Reject non-capri/default compute SA
-    with pytest.raises(ValueError, match="serviceAccount|capri-"):
-        launcher.validate_worker_service_account("249916677093-compute@developer.gserviceaccount.com")
-
-    # Job spec carries serviceAccount
-    ar_spec = launcher.build_ar_trial_job_spec(
+    # Empty SA omits jobSpec.serviceAccount (uses default project compute SA); explicit SA attaches it
+    ar_spec_default = launcher.build_ar_trial_job_spec(
         project=launcher.DEFAULT_GCP_PROJECT,
         region="us-central1",
         image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
@@ -1633,11 +1691,32 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
         round_id="vx_round2",
         recipe_id="r2_00",
         recipe_gcs_uri="gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml",
-        service_account=sa,
     )
-    assert ar_spec["jobSpec"]["serviceAccount"] == sa
+    assert "serviceAccount" not in ar_spec_default["jobSpec"]
 
-    # Append-only registry & describe fail-closed on API displayName/label/SA mismatch
+    explicit_sa = "capri-custom@gen-lang-client-0673870453.iam.gserviceaccount.com"
+    ar_spec_explicit = launcher.build_ar_trial_job_spec(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        region="us-central1",
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        round_id="vx_round2",
+        recipe_id="r2_00",
+        recipe_gcs_uri="gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml",
+        service_account=explicit_sa,
+    )
+    assert ar_spec_explicit["jobSpec"]["serviceAccount"] == explicit_sa
+
+    # Default compute SA is allowed by validation, whereas forbidden game tokens are still rejected
+    assert (
+        launcher.validate_worker_service_account("249916677093-compute@developer.gserviceaccount.com")
+        == "249916677093-compute@developer.gserviceaccount.com"
+    )
+    with pytest.raises(ValueError, match="trellis2"):
+        launcher.validate_worker_service_account("trellis2-worker@gen-lang-client-0673870453.iam.gserviceaccount.com")
+
+    # Append-only registry & describe allows default compute SA when submitted with default SA (""),
+    # while still failing closed on API displayName/labels.project mismatch
     reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg.jsonl")
     rn = "projects/249916677093/locations/us-central1/customJobs/555"
     reg.record_intent(
@@ -1647,7 +1726,7 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
         display_name="capri-ar-vx_round2-r2_00-a1",
         labels={"project": "capri", "capri_request_id": "req-abc123"},
         mode="ar-trial",
-        service_account=sa,
+        service_account="",
         reserved_usd=2.7,
         max_runtime_sec=3900,
     )
@@ -1659,7 +1738,7 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
         display_name="capri-ar-vx_round2-r2_00-a1",
         labels={"project": "capri", "capri_request_id": "req-abc123"},
         mode="ar-trial",
-        service_account=sa,
+        service_account="",
         reserved_usd=2.7,
         max_runtime_sec=3900,
     )
@@ -1667,6 +1746,22 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
     assert [ln["event_type"] for ln in lines] == ["INTENT", "CREATED"]
 
     h = launcher.VertexJobHandle(rn, "capri-ar-vx_round2-r2_00-a1", "us-central1", {"project": "capri"})
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "run",
+        lambda cmd, **k: subprocess.CompletedProcess(
+            cmd, 0, json.dumps({
+                "name": rn,
+                "displayName": "capri-ar-vx_round2-r2_00-a1",
+                "labels": {"project": "capri"},
+                "state": "JOB_STATE_RUNNING",
+                "jobSpec": {"serviceAccount": "249916677093-compute@developer.gserviceaccount.com"},
+            }), ""
+        ),
+    )
+    ok_payload = launcher.gcloud_describe_custom_job(h, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
+    assert ok_payload["state"] == "JOB_STATE_RUNNING"
+
     monkeypatch.setattr(
         launcher.subprocess,
         "run",
@@ -1679,7 +1774,7 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
 
 
 # ---------------------------------------------------------------------------
-# 16. VERTEX2 Fix 3: $2.50/hr min rate, pre-create intent + reconcile, API start/endTime cost, watchdog
+# 16. No $ budget limit + API start/endTime cost reporting + watchdog (stuck PENDING, runtime, orphaned)
 # ---------------------------------------------------------------------------
 
 
@@ -1693,11 +1788,10 @@ def test_16_rate_floor_precreate_intent_api_timestamps_cost_and_watchdog(
         launcher.validate_spot_rate(1.60, allow_lower_spot_rate=False)
     assert launcher.validate_spot_rate(1.60, allow_lower_spot_rate=True) == 1.60
 
-    # Reproduce Codex's $1.80 between-poll overspend bug:
-    # budget=$1.00; attempt 1 runs 2592s ($1.80 at $2.50/hr) and finishes between polls (no RUNNING poll observed).
-    # Actual cost MUST be read from API startTime/endTime ($1.80 >= $1.00) -> attempt 2 REFUSED!
+    # API startTime/endTime spend ($1.80 for 2592s) is computed accurately and reported WITHOUT blocking attempt 2!
     reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg_16.jsonl")
     creates: list[str] = []
+    attempt_calls = {"n": 0}
 
     def _create_fast(spec: dict[str, Any]) -> launcher.VertexJobHandle:
         idx = len(creates) + 1
@@ -1706,26 +1800,29 @@ def test_16_rate_floor_precreate_intent_api_timestamps_cost_and_watchdog(
         reg.record_intent(
             request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
             display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
-            service_account=spec["jobSpec"]["serviceAccount"],
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
             reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+            round_id="vx_round2", recipe_id="r2_00",
         )
         reg.record_submission(
             request_id=spec["request_id"], resource_name=rn, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
             display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
-            service_account=spec["jobSpec"]["serviceAccount"],
+            service_account=spec["jobSpec"].get("serviceAccount", ""),
             reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+            round_id="vx_round2", recipe_id="r2_00",
         )
         return launcher.VertexJobHandle(rn, spec["displayName"], "us-central1", spec["labels"])
 
     def _describe_between_polls(h: launcher.VertexJobHandle) -> dict[str, Any]:
-        # 2592s elapsed between startTime & endTime -> $1.80 at $2.50/hr!
+        attempt_calls["n"] += 1
+        st = "JOB_STATE_FAILED" if h.resource_name.endswith("/1") else "JOB_STATE_SUCCEEDED"
         return {
             "name": h.resource_name,
             "displayName": h.display_name,
             "labels": h.labels,
-            "state": "JOB_STATE_FAILED",
+            "state": st,
             "startTime": "2026-12-07T08:00:00Z",
-            "endTime": "2026-12-07T08:43:12Z",
+            "endTime": "2026-12-07T08:43:12Z",  # 2592s -> $1.80 each at $2.50/hr
         }
 
     out = launcher.run_ar_round_orchestrator(
@@ -1740,10 +1837,9 @@ def test_16_rate_floor_precreate_intent_api_timestamps_cost_and_watchdog(
         regions=["us-central1"],
         image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
         gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
-        service_account=launcher.DEFAULT_WORKER_SERVICE_ACCOUNT,
-        budget_usd=1.0,
+        budget_usd=None,
         spot_usd_per_hour=2.50,
-        trial_deadline_sec=600.0,  # worst-case (900/3600)*2.50 = $0.625 <= $1.00 so attempt 1 allowed!
+        trial_deadline_sec=600.0,
         poll_interval_sec=0.02,
         max_preemptions=2,
         registry=reg,
@@ -1753,43 +1849,90 @@ def test_16_rate_floor_precreate_intent_api_timestamps_cost_and_watchdog(
         create_fn=_create_fast,
         describe_fn=_describe_between_polls,
         cancel_fn=lambda _h: None,
-        read_status_fn=lambda _rid: None,
+        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_00"} if len(creates) >= 2 else None,
     )
-    assert len(creates) == 1, f"Attempt 2 must NOT launch after $1.80 API spend: creates={creates}"
-    assert out["status"] == "BUDGET_EXCEEDED"
-    assert out["estimated_spent_usd"] >= 1.80
+    assert len(creates) == 2
+    assert out["status"] == "DONE"
+    assert out["budget_limit_enforced"] is False
+    assert out["actual_spent_usd"] == pytest.approx(3.60, abs=1e-4)
 
-    # Independent watchdog cancels active owned job exceeding runtime/budget
+    # Independent watchdog MUST NOT cancel active running job just because spend > $1.00,
+    # and MUST cancel:
+    # (1) stuck PENDING > pending_timeout_sec,
+    # (2) runtime > max_runtime_sec,
+    # (3) orphaned job after round reached terminal state without live launcher!
     wd_reg = launcher.SubmissionRegistry(local_path=tmp_path / "wd_reg.jsonl")
-    wd_rn = "projects/249916677093/locations/us-central1/customJobs/999"
-    wd_reg.record_intent(
-        request_id="req-wd1", project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
-        display_name="capri-ar-vx_r2-r1-a1", labels={"project": "capri", "capri_request_id": "req-wd1"},
-        mode="ar-trial", service_account=launcher.DEFAULT_WORKER_SERVICE_ACCOUNT,
-        reserved_usd=2.5, max_runtime_sec=60,
-    )
-    wd_reg.record_submission(
-        request_id="req-wd1", resource_name=wd_rn, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
-        display_name="capri-ar-vx_r2-r1-a1", labels={"project": "capri", "capri_request_id": "req-wd1"},
-        mode="ar-trial", service_account=launcher.DEFAULT_WORKER_SERVICE_ACCOUNT,
-        reserved_usd=2.5, max_runtime_sec=60,
-    )
+    rn_ok_expensive = "projects/249916677093/locations/us-central1/customJobs/901"
+    rn_pending_stuck = "projects/249916677093/locations/us-central1/customJobs/902"
+    rn_runtime_hung = "projects/249916677093/locations/us-central1/customJobs/903"
+    rn_orphaned_term = "projects/249916677093/locations/us-central1/customJobs/904"
+
+    for rn, rid, req_id, max_rt in [
+        (rn_ok_expensive, "vx_live", "req-wd-ok", 7200),
+        (rn_pending_stuck, "vx_live", "req-wd-pend", 3600),
+        (rn_runtime_hung, "vx_live", "req-wd-hung", 60),
+        (rn_orphaned_term, "vx_finished", "req-wd-orph", 3600),
+    ]:
+        wd_reg.record_intent(
+            request_id=req_id, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=f"capri-ar-{rid}-r1-a1", labels={"project": "capri", "capri_request_id": req_id},
+            mode="ar-trial", service_account="", reserved_usd=2.5, max_runtime_sec=max_rt, round_id=rid,
+        )
+        wd_reg.record_submission(
+            request_id=req_id, resource_name=rn, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=f"capri-ar-{rid}-r1-a1", labels={"project": "capri", "capri_request_id": req_id},
+            mode="ar-trial", service_account="", reserved_usd=2.5, max_runtime_sec=max_rt, round_id=rid,
+        )
+    wd_reg.record_round_terminal(round_id="vx_finished", status="DONE", mode="ar-round", launcher_exited=True)
+
+    # Watchdog CLI works without --budget-usd or --service-account
+    wd_cli = launcher.parse_args([
+        "--watchdog", "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b", "--once",
+    ])
+    assert wd_cli.mode == "watchdog"
+    assert wd_cli.budget_usd is None
+    assert wd_cli.pending_timeout_sec == 600.0
+
+    # Set reference time = 2026-12-07T10:00:00Z
+    from datetime import datetime, timezone
+    now_ref = datetime(2026, 12, 7, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    def _wd_describe(h: launcher.VertexJobHandle) -> dict[str, Any]:
+        if h.resource_name == rn_ok_expensive:
+            # Running 1h ($2.50 > advisory budget_usd=1.0) within 7200s max_runtime_sec -> MUST NOT cancel!
+            return {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+                    "state": "JOB_STATE_RUNNING", "createTime": "2026-12-07T08:55:00Z", "startTime": "2026-12-07T09:00:00Z"}
+        if h.resource_name == rn_pending_stuck:
+            # PENDING 20 min (> 600s pending_timeout_sec) -> MUST cancel!
+            return {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+                    "state": "JOB_STATE_PENDING", "createTime": "2026-12-07T09:40:00Z"}
+        if h.resource_name == rn_runtime_hung:
+            # RUNNING 10 min (> 60s max_runtime_sec) -> MUST cancel!
+            return {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+                    "state": "JOB_STATE_RUNNING", "createTime": "2026-12-07T09:49:00Z", "startTime": "2026-12-07T09:50:00Z"}
+        # Active job in terminal round vx_finished without live launcher -> MUST cancel!
+        return {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+                "state": "JOB_STATE_RUNNING", "createTime": "2026-12-07T09:58:00Z", "startTime": "2026-12-07T09:58:30Z"}
+
     wd_cancelled: list[str] = []
     wd_res = launcher.run_watchdog(
         project=launcher.DEFAULT_GCP_PROJECT,
         registry=wd_reg,
         budget_usd=1.0,
         spot_usd_per_hour=2.50,
+        pending_timeout_sec=600.0,
         once=True,
-        describe_fn=lambda h: {
-            "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
-            "state": "JOB_STATE_RUNNING", "startTime": "2026-12-07T06:00:00Z",
-        },
+        describe_fn=_wd_describe,
         cancel_fn=lambda h: wd_cancelled.append(h.resource_name),
-        now_utc_fn=lambda: 1796637600.0,  # ~2026-12-07T10:00:00Z -> >2h elapsed -> >> budget & timeout!
+        now_utc_fn=lambda: now_ref,
     )
-    assert wd_rn in wd_cancelled
-    assert wd_res["cancelled_count"] == 1
+    assert rn_ok_expensive not in wd_cancelled
+    assert set(wd_cancelled) == {rn_pending_stuck, rn_runtime_hung, rn_orphaned_term}
+    assert wd_res["cancelled_count"] == 3
+    assert wd_res["budget_limit_enforced"] is False
+    assert wd_res["cancel_reasons"][rn_pending_stuck] == "pending_timeout"
+    assert wd_res["cancel_reasons"][rn_runtime_hung] == "max_runtime_exceeded"
+    assert wd_res["cancel_reasons"][rn_orphaned_term] == "orphaned_after_round_terminal"
 
 
 # ---------------------------------------------------------------------------
