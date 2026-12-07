@@ -66,15 +66,31 @@ from train.train_sft_qlora import (
     CHECKPOINT_COMPLETE_FILENAME,
     SAMPLER_STATE_FILENAME,
     compute_effective_save_steps,
+    gcs_upload_dir_contents,
 )
 
 DEFAULT_VERTEX_GPU_TYPE = "A100"
 DEFAULT_AR_TRIAL_DEADLINE_SEC = 3600.0
 MAX_LEDGER_CAS_RETRIES = 12
 ALLOWED_CAPRI_GCS_BUCKETS: frozenset[str] = frozenset({"capri-vertex-0673870453"})
+VERTEX_LEDGER_REL = "autoresearch/vertex_ledger.jsonl"
+PINNED_DEV_V2_MANIFEST_REL = "ar/splits_manifest_v2.json"
+PINNED_DEV_V2_MANIFEST_SHA256 = "928684cfa0b3761b04dc1fb94671d921d5642a1ac0f0e3947f22888b586aab14"
 _FORBIDDEN_STORAGE_TOKENS: tuple[str, ...] = ("trellis2", "stranding")
 _CKPT_STEP_RE = re.compile(r"checkpoint-(\d+)/?$")
 _GCS_URI_RE = re.compile(r"^gs://([a-z0-9][a-z0-9._-]{1,220})/(.+)$")
+_VX_ROUND_RE = re.compile(r"^vx_[a-zA-Z0-9][a-zA-Z0-9_-]{0,44}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_vertex_round_id(round_id: str) -> str:
+    """Enforce disjoint Vertex round naming (``vx_*``) so Colab & Vertex rounds never collide."""
+    cleaned = str(round_id or "").strip()
+    if not _VX_ROUND_RE.match(cleaned):
+        raise ValueError(
+            f"Vertex round_id must start with 'vx_' (disjoint from Colab rounds), got {round_id!r}"
+        )
+    return cleaned
 
 
 def _log(msg: str) -> None:
@@ -214,6 +230,14 @@ def _find_committed_trial_row(
     return None
 
 
+def _pgid_has_live_processes(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def _run_cancellable_trial_subprocess(
     cmd: Sequence[str],
     *,
@@ -224,7 +248,7 @@ def _run_cancellable_trial_subprocess(
     abort_event: threading.Event | None = None,
     grace_sec: float = 2.0,
 ) -> tuple[int, bool]:
-    """Run trial subprocess in its own process group; kill whole group promptly on deadline OR SIGTERM abort."""
+    """Run trial subprocess in its own process group; kill whole group (incl. survivors) on abort/deadline."""
     trial_log_path.parent.mkdir(parents=True, exist_ok=True)
     with trial_log_path.open("w", encoding="utf-8") as tfh:
         proc = subprocess.Popen(
@@ -244,29 +268,43 @@ def _run_cancellable_trial_subprocess(
             except ProcessLookupError:
                 pass
             deadline_grace = time.monotonic() + max(0.2, float(grace_sec))
+            # Wait for ALL members of pgid (not just leader proc, which may exit immediately!)
             while time.monotonic() < deadline_grace:
-                if proc.poll() is not None:
+                proc.poll()
+                if not _pgid_has_live_processes(pgid):
                     break
                 time.sleep(0.05)
-            if proc.poll() is None:
+            if _pgid_has_live_processes(pgid):
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
+                reap_deadline = time.monotonic() + 2.0
+                while time.monotonic() < reap_deadline:
+                    proc.poll()
+                    if not _pgid_has_live_processes(pgid):
+                        break
+                    time.sleep(0.05)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
             tfh.write(f"\n[VERTEX_WORKER] Killed child process group ({reason})\n")
             tfh.flush()
 
         while True:
-            rc = proc.poll()
-            if rc is not None:
-                return int(rc), False
             if abort_event is not None and abort_event.is_set():
                 _kill_group("abort_signal")
                 return -15, True
+            rc = proc.poll()
+            if rc is not None:
+                # Reap any orphaned grandchildren even on normal leader exit
+                if _pgid_has_live_processes(pgid):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                return int(rc), False
             if (time.monotonic() - t_start) >= max(0.5, float(timeout_sec)):
                 _kill_group(f"deadline {timeout_sec:.1f}s")
                 return -9, True
@@ -345,6 +383,7 @@ def append_ledger_entry_cas(
 
 def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     assert_keyless_adc_env()
+    validate_vertex_round_id(args.round_id)
     validate_capri_gcs_uri(args.gcs_root)
     if args.data_gcs_root:
         validate_capri_gcs_uri(args.data_gcs_root)
@@ -358,7 +397,7 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     data_gcs_root = (args.data_gcs_root or gcs_root).rstrip("/")
     ar_gcs = f"{gcs_root}/autoresearch"
     results_gcs = f"{ar_gcs}/results"
-    ledger_gcs = f"{ar_gcs}/ledger.jsonl"
+    ledger_gcs = f"{gcs_root}/{VERTEX_LEDGER_REL}"
     private_gcs = (args.private_gcs_prefix or f"{gcs_root}/autoresearch_private").rstrip("/")
     private_attempts_gcs = f"{private_gcs}/attempts"
 
@@ -373,9 +412,19 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
             raise ValueError(
                 f"Vertex live AR profile locked to fixed_steps={DEFAULT_FIXED_STEPS}, got {args.fixed_steps}"
             )
-        if Path(str(args.splits_manifest)).name != Path(str(DEFAULT_SPLITS_MANIFEST_V2)).name:
+        expected_splits = (REPO_ROOT / PINNED_DEV_V2_MANIFEST_REL).resolve()
+        passed_splits = Path(str(args.splits_manifest))
+        if not passed_splits.is_absolute():
+            passed_splits = (REPO_ROOT / passed_splits).resolve()
+        else:
+            passed_splits = passed_splits.resolve()
+        if passed_splits != expected_splits:
             raise ValueError(
-                f"Vertex live AR profile locked to {DEFAULT_SPLITS_MANIFEST_V2}, got {args.splits_manifest!r}"
+                f"Vertex live AR profile locked to {expected_splits}, got {passed_splits}"
+            )
+        if not expected_splits.is_file() or _sha256_file(expected_splits) != PINNED_DEV_V2_MANIFEST_SHA256:
+            raise ValueError(
+                f"dev-v2 splits_manifest_v2.json missing or SHA-256 mismatch at {expected_splits}"
             )
         if expected_gpu != DEFAULT_VERTEX_GPU_TYPE:
             raise ValueError(
@@ -414,15 +463,31 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 f"cross_gpu_round_mixing: round {args.round_id!r} reserved for {locked_gpu!r}, worker detected {gpu_type!r}"
             )
 
-    local_ledger = work_dir / "ledger.jsonl"
+    local_ledger = work_dir / "vertex_ledger.jsonl"
     pre_entries = load_existing_ledger(ledger_gcs, local_ledger)
     assert_single_gpu_type_for_round(pre_entries, round_id=args.round_id, current_gpu_type=gpu_type)
 
-    # Download & validate recipe YAML from GCS
+    # Download & verify pinned remote recipe YAML (generation + SHA-256) from GCS!
+    if args.recipe_generation and not args.dry_run:
+        got_gen = get_gcs_object_generation(args.recipe_gcs_uri)
+        if str(got_gen) != str(args.recipe_generation):
+            raise ValueError(
+                f"Remote recipe generation mismatch for {args.recipe_gcs_uri}: "
+                f"expected #{args.recipe_generation}, got #{got_gen}"
+            )
+    elif not args.dry_run and not args.recipe_sha256:
+        raise ValueError("Live Vertex AR worker requires pinned --recipe-sha256")
+
     queue_file = args.recipe_gcs_uri.rstrip("/").rsplit("/", 1)[-1]
     local_recipe = work_dir / "recipe" / queue_file
     local_recipe.parent.mkdir(parents=True, exist_ok=True)
     _gcloud_cp(args.recipe_gcs_uri, str(local_recipe), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+    actual_recipe_sha = _sha256_file(local_recipe)
+    if args.recipe_sha256 and actual_recipe_sha != str(args.recipe_sha256).strip():
+        raise ValueError(
+            f"Remote recipe recipe_sha256 mismatch for {args.recipe_gcs_uri}: "
+            f"expected {args.recipe_sha256}, got {actual_recipe_sha}"
+        )
     recipe = load_and_validate_recipe(local_recipe)
     recipe_base_hash = recipe.hyperparams_hash_ignoring_seed()
 
@@ -740,30 +805,36 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         round_id=args.round_id,
         gpu_type=gpu_type,
     )
-    _publish_json_gcs(
-        {
-            "status": final_status,
-            "decision": decision,
-            "round_id": args.round_id,
-            "recipe_id": recipe.recipe_id,
-            "trial_key": trial_key,
-            "attempt_id": attempt_id,
-            "trial_index": written_row["trial_index"],
-            "gpu_type": gpu_type,
-            "platform": "vertex",
-            "vertex_region": args.vertex_region,
-            "vertex_job_id": args.vertex_job_id,
-            "score": score_val,
-            "result_gcs_uri": result_gcs_uri,
-            "timestamp_utc": written_row["timestamp_utc"],
-        },
-        trial_status_gcs,
-        work_dir=work_dir,
-        name="trial_status.json",
-    )
+    if str(written_row.get("attempt_id") or "") == attempt_id:
+        _publish_json_gcs(
+            {
+                "status": written_row["status"],
+                "decision": written_row["decision"],
+                "round_id": written_row["round_id"],
+                "recipe_id": written_row["recipe_id"],
+                "trial_key": written_row.get("trial_key", trial_key),
+                "attempt_id": written_row["attempt_id"],
+                "trial_index": written_row["trial_index"],
+                "gpu_type": written_row["gpu_type"],
+                "platform": written_row.get("platform", "vertex"),
+                "vertex_region": written_row.get("vertex_region", args.vertex_region),
+                "vertex_job_id": written_row.get("vertex_job_id", args.vertex_job_id),
+                "score": written_row.get("score"),
+                "result_gcs_uri": written_row.get("result_gcs_uri"),
+                "timestamp_utc": written_row["timestamp_utc"],
+            },
+            trial_status_gcs,
+            work_dir=work_dir,
+            name="trial_status.json",
+        )
+    else:
+        _log(
+            f"Committed ledger row belongs to winning attempt {written_row.get('attempt_id')!r}; "
+            "skipping status.json overwrite from non-winning attempt."
+        )
     _log(
-        f"COMPLETED recipe={recipe.recipe_id} status={final_status} gpu_type={gpu_type} "
-        f"platform=vertex score={score_val} wall={elapsed_wall:.1f}s"
+        f"COMPLETED recipe={recipe.recipe_id} status={written_row['status']} gpu_type={gpu_type} "
+        f"platform=vertex score={written_row.get('score')} wall={elapsed_wall:.1f}s"
     )
     return 0
 
@@ -773,12 +844,36 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _validate_complete_marker_dict(marker: Any, *, ckpt_label: str) -> dict[str, str]:
+    if not isinstance(marker, dict):
+        raise ValueError(f"Invalid completion marker in {ckpt_label}")
+    files_sha = marker.get("files_sha256")
+    if not isinstance(files_sha, dict) or not files_sha:
+        raise ValueError(
+            f"Checkpoint {ckpt_label} completion marker missing non-empty files_sha256 hash manifest"
+        )
+    required = list(stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES) + [SAMPLER_STATE_FILENAME]
+    missing_hashes = [fn for fn in required if fn not in files_sha]
+    if missing_hashes:
+        raise ValueError(
+            f"Checkpoint {ckpt_label} completion marker missing hashes for required files: {', '.join(missing_hashes)}"
+        )
+    validated: dict[str, str] = {}
+    for rel, exp_hash in files_sha.items():
+        rel_s = str(rel).strip().lstrip("/")
+        sha_s = str(exp_hash or "").strip().lower()
+        if not rel_s or not _SHA256_HEX_RE.match(sha_s):
+            raise ValueError(f"Checkpoint {ckpt_label} has invalid hash entry {rel!r}={exp_hash!r}")
+        validated[rel_s] = sha_s
+    return validated
+
+
 def _download_and_verify_complete_checkpoint(
     *,
     ckpt_gcs_uri: str,
     target_dir: Path,
 ) -> Path:
-    """Download one GCS checkpoint prefix into ``target_dir`` ONLY if completion marker is valid."""
+    """Download one GCS checkpoint prefix into ``target_dir`` ONLY if complete hash manifest validates."""
     marker_res = _run_gcloud(
         ["storage", "cat", f"{ckpt_gcs_uri.rstrip('/')}/{CHECKPOINT_COMPLETE_FILENAME}"],
         timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
@@ -787,9 +882,7 @@ def _download_and_verify_complete_checkpoint(
     )
     if marker_res.returncode != 0 or not marker_res.stdout.strip():
         raise FileNotFoundError(f"GCS checkpoint {ckpt_gcs_uri} lacks {CHECKPOINT_COMPLETE_FILENAME}")
-    marker = json.loads(marker_res.stdout)
-    if not isinstance(marker, dict):
-        raise ValueError(f"Invalid completion marker in {ckpt_gcs_uri}")
+    files_sha = _validate_complete_marker_dict(json.loads(marker_res.stdout), ckpt_label=ckpt_gcs_uri)
 
     if target_dir.exists():
         shutil.rmtree(target_dir)
@@ -808,15 +901,22 @@ def _download_and_verify_complete_checkpoint(
             f"GCS checkpoint {ckpt_gcs_uri} is missing {SAMPLER_STATE_FILENAME}; "
             "refusing unsafe Spot resume without verified deterministic epoch sampler state!"
         )
-    files_sha = marker.get("files_sha256")
-    if isinstance(files_sha, dict):
-        for rel, exp_hash in files_sha.items():
-            fp = target_dir / rel
-            if not fp.is_file():
-                raise FileNotFoundError(f"Checkpoint {ckpt_gcs_uri} missing marked file {rel}")
-            got = _sha256_file(fp)
-            if got != exp_hash:
-                raise ValueError(f"SHA-256 mismatch on {fp}: expected {exp_hash}, got {got}")
+    actual_relpaths = {
+        p.relative_to(target_dir).as_posix()
+        for p in target_dir.rglob("*")
+        if p.is_file() and p.name != CHECKPOINT_COMPLETE_FILENAME
+    }
+    if actual_relpaths != set(files_sha.keys()):
+        raise ValueError(
+            f"Checkpoint {ckpt_gcs_uri} file set mismatch vs hash manifest: "
+            f"extra={sorted(actual_relpaths - set(files_sha.keys()))}, "
+            f"missing={sorted(set(files_sha.keys()) - actual_relpaths)}"
+        )
+    for rel, exp_hash in files_sha.items():
+        fp = target_dir / rel
+        got = _sha256_file(fp)
+        if got != exp_hash:
+            raise ValueError(f"SHA-256 mismatch on {fp}: expected {exp_hash}, got {got}")
     return target_dir
 
 
@@ -825,7 +925,7 @@ def restore_latest_complete_sft_checkpoint(
     run_gcs_uri: str,
     out_dir: Path,
 ) -> tuple[Path | None, Path | None]:
-    """Discover newest COMPLETE GCS checkpoint and restore BOTH it and referenced best_model_checkpoint into ``out_dir``."""
+    """Discover newest COMPLETE GCS checkpoint (verified hash manifest) + referenced best_model_checkpoint."""
     checkpoints_gcs_uri = f"{run_gcs_uri.rstrip('/')}/checkpoints"
     res = _run_gcloud(
         ["storage", "ls", f"{checkpoints_gcs_uri}/"],
@@ -854,11 +954,11 @@ def restore_latest_complete_sft_checkpoint(
         )
         if marker_res.returncode == 0 and marker_res.stdout.strip():
             try:
-                marker_obj = json.loads(marker_res.stdout)
-                if isinstance(marker_obj, dict):
-                    selected_uri = uri
-                    break
-            except Exception:
+                _validate_complete_marker_dict(json.loads(marker_res.stdout), ckpt_label=uri)
+                selected_uri = uri
+                break
+            except Exception as exc:
+                _log(f"Skipping checkpoint prefix with invalid completion/hash manifest ({exc}): {uri}")
                 continue
         _log(f"Skipping incomplete Spot checkpoint prefix (missing {CHECKPOINT_COMPLETE_FILENAME}): {uri}")
 
@@ -897,122 +997,24 @@ def restore_latest_complete_sft_checkpoint(
     return resume_local_dir, restored_best_dir
 
 
-def run_vertex_sft(args: argparse.Namespace) -> int:
-    assert_keyless_adc_env()
-    validate_capri_gcs_uri(args.gcs_root)
-    if args.data_gcs_root:
-        validate_capri_gcs_uri(args.data_gcs_root)
-
-    work_dir = Path(args.work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = Path(args.config)
-    if not cfg_path.is_file():
-        cfg_path = REPO_ROOT / args.config
-    if not cfg_path.is_file():
-        raise FileNotFoundError(f"SFT config not found: {args.config}")
-
-    cfg = validate_vertex_sft_config(json.loads(cfg_path.read_text(encoding="utf-8")))
-    run_name = str(cfg["run_name"]).strip()
-    data_subdir = str(cfg.get("data_subdir") or "data/stage_B/final").strip("/")
-    export_subdir = str(cfg.get("export_subdir") or f"exports/{run_name}").strip("/")
-    manifest_rel = str(cfg.get("stage_b_manifest") or "manifests/stage_B_manifest.json")
-    manifest_path = Path(args.stage_b_manifest) if args.stage_b_manifest else (REPO_ROOT / manifest_rel)
-
-    if not args.skip_code_manifest:
-        verify_code_manifest(REPO_ROOT, manifest_path=REPO_ROOT / "ar" / "code_manifest.json")
-
-    gcs_root = args.gcs_root.rstrip("/")
-    data_gcs_root = (args.data_gcs_root or gcs_root).rstrip("/")
-    run_gcs_uri = f"{gcs_root}/runs/{run_name}"
-    export_gcs_uri = f"{gcs_root}/{export_subdir}"
-    status_gcs_uri = f"{run_gcs_uri}/stage_c_status.json"
-
-    expected_gpu = normalize_gpu_type(args.expected_gpu_type)
-    if not args.dry_run:
-        if expected_gpu != DEFAULT_VERTEX_GPU_TYPE:
-            raise ValueError(f"Vertex Spot SFT expected GPU={DEFAULT_VERTEX_GPU_TYPE!r}, got {expected_gpu!r}")
-        preflight = stage_c_driver.run_cuda_preflight(require_4bit_override=True)
-        gpu_name = str(preflight.get("gpu_name") or "")
-        gpu_type = normalize_gpu_type(gpu_name)
-        if expected_gpu and gpu_type != expected_gpu:
-            raise RuntimeError(f"Vertex SFT expected GPU={expected_gpu!r}, detected {gpu_name!r}")
-
-    data_dir = work_dir / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    train_local = data_dir / "train.jsonl"
-    val_local = data_dir / "val.jsonl"
-    for fname, dst in (("train.jsonl", train_local), ("val.jsonl", val_local)):
-        _gcloud_cp(f"{data_gcs_root}/{data_subdir}/{fname}", str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
-    stage_c_driver.verify_stage_b_dataset_hashes(manifest_path, train_local, val_local)
-
-    out_dir = work_dir / "outputs" / run_name
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Spot resume discovery: restore newest COMPLETE checkpoint + referenced best checkpoint directly into out_dir!
-    resume_local_dir, _restored_best = restore_latest_complete_sft_checkpoint(
-        run_gcs_uri=run_gcs_uri,
-        out_dir=out_dir,
-    )
-    train_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "train" / "train_sft_qlora.py"),
-        "--config",
-        str(cfg_path),
-        "--train-file",
-        str(train_local),
-        "--val-file",
-        str(val_local),
-        "--output-dir",
-        str(out_dir),
-        "--gcs-uri",
-        run_gcs_uri,
-        "--save-steps",
-        str(cfg["save_steps"]),
-        "--no-reduce-max-steps",
-        "--require-deterministic-resume",
-    ]
-    if resume_local_dir is not None:
-        train_cmd.extend(["--resume-from-checkpoint", str(resume_local_dir)])
-    if args.dry_run:
-        train_cmd.append("--dry-run")
-
-    rc = subprocess.run(train_cmd, cwd=str(REPO_ROOT), check=False).returncode
-    if rc != 0:
-        raise RuntimeError(f"train_sft_qlora.py exited with rc={rc}")
-    if args.dry_run:
-        return 0
-
-    manifest_out = out_dir / "training_manifest.json"
-    if not manifest_out.is_file():
-        raise RuntimeError(f"Missing training_manifest.json after SFT: {manifest_out}")
-    tr_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
-    ok_epochs, ep_reason = stage_c_driver.check_full_epochs_completed(
-        tr_manifest, required_epochs=float(cfg.get("epochs", 2.0))
-    )
-    if not ok_epochs:
-        _publish_json_gcs(
-            {
-                "status": "INCOMPLETE",
-                "exit_code": 2,
-                "reason": ep_reason,
-                "run_name": run_name,
-                "platform": "vertex",
-                "gpu_type": expected_gpu,
-                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            },
-            status_gcs_uri,
-            work_dir=work_dir,
-            name="stage_c_status.json",
-        )
-        return 2
-
-    adapter_dir = Path(tr_manifest["best_model_checkpoint"])
-    export_dir = work_dir / f"export_{run_name}"
+def _export_and_publish_sft_done(
+    *,
+    run_name: str,
+    cfg: dict[str, Any],
+    base_model_arg: str,
+    adapter_dir: Path,
+    tr_manifest: dict[str, Any],
+    export_dir: Path,
+    export_gcs_uri: str,
+    status_gcs_uri: str,
+    expected_gpu: str,
+    work_dir: Path,
+) -> int:
     export_cmd = [
         sys.executable,
         str(REPO_ROOT / "train" / "export_gguf.py"),
         "--base-model",
-        str(tr_manifest["base_model"]),
+        str(base_model_arg),
         "--model-revision",
         PINNED_HF_MODEL_REVISION,
         "--adapter-path",
@@ -1051,6 +1053,258 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
         name="stage_c_status.json",
     )
     return 0
+
+
+def run_vertex_sft(args: argparse.Namespace) -> int:
+    assert_keyless_adc_env()
+    validate_capri_gcs_uri(args.gcs_root)
+    if args.data_gcs_root:
+        validate_capri_gcs_uri(args.data_gcs_root)
+
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = Path(args.config)
+    if not cfg_path.is_file():
+        cfg_path = REPO_ROOT / args.config
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"SFT config not found: {args.config}")
+
+    cfg = validate_vertex_sft_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+    run_name = str(cfg["run_name"]).strip()
+    data_subdir = str(cfg.get("data_subdir") or "data/stage_B/final").strip("/")
+    export_subdir = str(cfg.get("export_subdir") or f"exports/{run_name}").strip("/")
+    manifest_rel = str(cfg.get("stage_b_manifest") or "manifests/stage_B_manifest.json")
+    manifest_path = Path(args.stage_b_manifest) if args.stage_b_manifest else (REPO_ROOT / manifest_rel)
+
+    if not args.skip_code_manifest:
+        verify_code_manifest(REPO_ROOT, manifest_path=REPO_ROOT / "ar" / "code_manifest.json")
+
+    gcs_root = args.gcs_root.rstrip("/")
+    data_gcs_root = (args.data_gcs_root or gcs_root).rstrip("/")
+    run_gcs_uri = f"{gcs_root}/runs/{run_name}"
+    export_gcs_uri = f"{gcs_root}/{export_subdir}"
+    status_gcs_uri = f"{run_gcs_uri}/stage_c_status.json"
+
+    expected_gpu = normalize_gpu_type(args.expected_gpu_type)
+    base_model_arg = str(args.base_model or cfg.get("base_model") or PINNED_HF_MODEL_ID)
+    if not args.dry_run:
+        if expected_gpu != DEFAULT_VERTEX_GPU_TYPE:
+            raise ValueError(f"Vertex Spot SFT expected GPU={DEFAULT_VERTEX_GPU_TYPE!r}, got {expected_gpu!r}")
+        preflight = stage_c_driver.run_cuda_preflight(require_4bit_override=True)
+        gpu_name = str(preflight.get("gpu_name") or "")
+        gpu_type = normalize_gpu_type(gpu_name)
+        if expected_gpu and gpu_type != expected_gpu:
+            raise RuntimeError(f"Vertex SFT expected GPU={expected_gpu!r}, detected {gpu_name!r}")
+
+        # Verify pinned HF snapshot & all 3 tokenizer/chat_template SHA-256 hashes identically to AR!
+        if not Path(base_model_arg).is_dir():
+            from huggingface_hub import snapshot_download
+
+            base_model_arg = str(
+                snapshot_download(
+                    repo_id=base_model_arg,
+                    revision=PINNED_HF_MODEL_REVISION,
+                    ignore_patterns=["*.msgpack", "*.h5", "*.ot"],
+                )
+            )
+        verify_full_pinned_snapshot_local(Path(base_model_arg))
+        _log(f"Pinned HF snapshot & tokenizer hashes verified for SFT: {base_model_arg}")
+
+    # Short-circuit if already DONE on GCS
+    st_res = _run_gcloud(
+        ["storage", "cat", status_gcs_uri],
+        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+        retries=1,
+        allow_not_found=True,
+    )
+    if st_res.returncode == 0 and st_res.stdout.strip():
+        try:
+            st_obj = json.loads(st_res.stdout)
+            if isinstance(st_obj, dict) and st_obj.get("status") == "DONE" and int(st_obj.get("exit_code", 1)) == 0:
+                _log(f"Stage C SFT {run_name!r} already DONE in GCS; skipping redundant work.")
+                return 0
+        except Exception:
+            pass
+
+    data_dir = work_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    train_local = data_dir / "train.jsonl"
+    val_local = data_dir / "val.jsonl"
+    for fname, dst in (("train.jsonl", train_local), ("val.jsonl", val_local)):
+        _gcloud_cp(f"{data_gcs_root}/{data_subdir}/{fname}", str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+    stage_c_driver.verify_stage_b_dataset_hashes(manifest_path, train_local, val_local)
+
+    out_dir = work_dir / "outputs" / run_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_adapter_dir = out_dir / "final_adapter"
+    export_dir = work_dir / f"export_{run_name}"
+
+    # Export-only recovery (1): Check if final adapter + completed training_manifest.json already exist in GCS!
+    gcs_adapter_manifest_res = _run_gcloud(
+        ["storage", "cat", f"{run_gcs_uri}/adapter/training_manifest.json"],
+        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+        retries=1,
+        allow_not_found=True,
+    )
+    if not args.dry_run and gcs_adapter_manifest_res.returncode == 0 and gcs_adapter_manifest_res.stdout.strip():
+        try:
+            gcs_tr_manifest = json.loads(gcs_adapter_manifest_res.stdout)
+        except Exception:
+            gcs_tr_manifest = None
+        if isinstance(gcs_tr_manifest, dict):
+            ok_full, _ep_msg = stage_c_driver.check_full_epochs_completed(
+                gcs_tr_manifest, required_epochs=float(cfg.get("epochs", 2.0))
+            )
+            if ok_full:
+                if final_adapter_dir.exists():
+                    shutil.rmtree(final_adapter_dir)
+                final_adapter_dir.mkdir(parents=True, exist_ok=True)
+                cp_ad = _run_gcloud(
+                    ["storage", "cp", "-r", f"{run_gcs_uri}/adapter/*", str(final_adapter_dir)],
+                    timeout=300.0,
+                    retries=2,
+                )
+                if cp_ad.returncode != 0:
+                    raise RuntimeError(f"Failed pulling completed GCS adapter: {cp_ad.stderr}")
+                stage_c_driver.verify_best_checkpoint_for_export(gcs_tr_manifest, require_path_exists=False)
+                _log("Export-only recovery: training already completed in GCS adapter/; running export_gguf only.")
+                return _export_and_publish_sft_done(
+                    run_name=run_name,
+                    cfg=cfg,
+                    base_model_arg=base_model_arg,
+                    adapter_dir=final_adapter_dir,
+                    tr_manifest=gcs_tr_manifest,
+                    export_dir=export_dir,
+                    export_gcs_uri=export_gcs_uri,
+                    status_gcs_uri=status_gcs_uri,
+                    expected_gpu=expected_gpu,
+                    work_dir=work_dir,
+                )
+
+    # Spot resume discovery: restore newest COMPLETE checkpoint + referenced best checkpoint directly into out_dir!
+    resume_local_dir, restored_best = restore_latest_complete_sft_checkpoint(
+        run_gcs_uri=run_gcs_uri,
+        out_dir=out_dir,
+    )
+
+    # Export-only recovery (2): If preemption happened AFTER the final step checkpoint was saved,
+    # Trainer refuses resume (global_step >= max_steps). Recover adapter from best checkpoint & export!
+    if not args.dry_run and resume_local_dir is not None:
+        tr_state = json.loads((resume_local_dir / "trainer_state.json").read_text(encoding="utf-8"))
+        ck_step = int(tr_state.get("global_step") or 0)
+        ck_max = int(tr_state.get("max_steps") or 0)
+        ck_ep = float(tr_state.get("epoch") or 0.0)
+        req_ep = float(cfg.get("epochs", 2.0))
+        if ck_max > 0 and ck_step >= ck_max and (ck_ep + 1e-3 >= req_ep):
+            best_src = restored_best or resume_local_dir
+            if final_adapter_dir.exists():
+                shutil.rmtree(final_adapter_dir)
+            shutil.copytree(best_src, final_adapter_dir)
+            rec_manifest = {
+                "stage": "sft_qlora",
+                "run_name": run_name,
+                "base_model": base_model_arg,
+                "model_revision": PINNED_HF_MODEL_REVISION,
+                "completed_epochs": round(ck_ep, 6),
+                "completed_full_epochs": True,
+                "global_steps": ck_step,
+                "planned_total_steps": ck_max,
+                "best_model_checkpoint": str(best_src),
+                "best_eval_loss": tr_state.get("best_metric"),
+                "best_checkpoint_verified": True,
+                "lm_only_lora_verified": True,
+                "recovered_from_final_checkpoint": True,
+            }
+            (final_adapter_dir / "training_manifest.json").write_text(
+                json.dumps(rec_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            stage_c_driver.verify_best_checkpoint_for_export(rec_manifest, require_path_exists=True)
+            gcs_upload_dir_contents(final_adapter_dir, f"{run_gcs_uri}/adapter")
+            _log(
+                f"Export-only recovery from final checkpoint {resume_local_dir.name} "
+                f"(global_step={ck_step} >= max_steps={ck_max}); skipping trainer."
+            )
+            return _export_and_publish_sft_done(
+                run_name=run_name,
+                cfg=cfg,
+                base_model_arg=base_model_arg,
+                adapter_dir=final_adapter_dir,
+                tr_manifest=rec_manifest,
+                export_dir=export_dir,
+                export_gcs_uri=export_gcs_uri,
+                status_gcs_uri=status_gcs_uri,
+                expected_gpu=expected_gpu,
+                work_dir=work_dir,
+            )
+
+    train_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "train" / "train_sft_qlora.py"),
+        "--config",
+        str(cfg_path),
+        "--base-model",
+        base_model_arg,
+        "--train-file",
+        str(train_local),
+        "--val-file",
+        str(val_local),
+        "--output-dir",
+        str(out_dir),
+        "--gcs-uri",
+        run_gcs_uri,
+        "--save-steps",
+        str(cfg["save_steps"]),
+        "--no-reduce-max-steps",
+        "--require-deterministic-resume",
+    ]
+    if resume_local_dir is not None:
+        train_cmd.extend(["--resume-from-checkpoint", str(resume_local_dir)])
+    if args.dry_run:
+        train_cmd.append("--dry-run")
+
+    rc = subprocess.run(train_cmd, cwd=str(REPO_ROOT), check=False).returncode
+    if rc != 0:
+        raise RuntimeError(f"train_sft_qlora.py exited with rc={rc}")
+    if args.dry_run:
+        return 0
+
+    manifest_out = final_adapter_dir / "training_manifest.json"
+    if not manifest_out.is_file():
+        raise RuntimeError(f"Missing final_adapter/training_manifest.json after SFT: {manifest_out}")
+    tr_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+    ok_epochs, ep_reason = stage_c_driver.check_full_epochs_completed(
+        tr_manifest, required_epochs=float(cfg.get("epochs", 2.0))
+    )
+    if not ok_epochs:
+        _publish_json_gcs(
+            {
+                "status": "INCOMPLETE",
+                "exit_code": 2,
+                "reason": ep_reason,
+                "run_name": run_name,
+                "platform": "vertex",
+                "gpu_type": expected_gpu,
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            status_gcs_uri,
+            work_dir=work_dir,
+            name="stage_c_status.json",
+        )
+        return 2
+
+    stage_c_driver.verify_best_checkpoint_for_export(tr_manifest, require_path_exists=True)
+    return _export_and_publish_sft_done(
+        run_name=run_name,
+        cfg=cfg,
+        base_model_arg=base_model_arg,
+        adapter_dir=final_adapter_dir,
+        tr_manifest=tr_manifest,
+        export_dir=export_dir,
+        export_gcs_uri=export_gcs_uri,
+        status_gcs_uri=status_gcs_uri,
+        expected_gpu=expected_gpu,
+        work_dir=work_dir,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1158,11 +1412,15 @@ def run_vertex_smoke(args: argparse.Namespace) -> int:
     if delta <= 0.0:
         raise RuntimeError("PagedAdamW8bit 2-step smoke check did not update LoRA weights")
 
+    image_uri = str(os.environ.get("CAPRI_IMAGE_URI") or "").strip()
+    image_digest = str(os.environ.get("CAPRI_IMAGE_DIGEST") or "").strip()
     result = {
         "status": "OK",
         "mode": "smoke",
         "gpu_name": gpu_name,
         "gpu_type": gpu_type,
+        "image_uri": image_uri,
+        "image_digest": image_digest,
         "torch_version": str(torch.__version__),
         "cuda_version": str(torch.version.cuda),
         "quant": "nf4",
@@ -1177,7 +1435,15 @@ def run_vertex_smoke(args: argparse.Namespace) -> int:
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     _publish_json_gcs(result, smoke_status_gcs, work_dir=work_dir, name="smoke_result.json")
-    _log(f"SMOKE PASSED: gpu={gpu_name} losses={losses} peak_vram_mib={result['peak_vram_mib']}")
+    if image_digest.startswith("sha256:") and _SHA256_HEX_RE.match(image_digest[7:]):
+        digest_hex = image_digest[7:]
+        _publish_json_gcs(
+            result,
+            f"{gcs_root}/smoke/verified/{digest_hex}.json",
+            work_dir=work_dir,
+            name="smoke_verified.json",
+        )
+    _log(f"SMOKE PASSED: gpu={gpu_name} digest={image_digest} losses={losses} peak_vram_mib={result['peak_vram_mib']}")
     return 0
 
 
@@ -1197,9 +1463,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--skip-code-manifest", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     # AR trial args
-    p.add_argument("--round-id", default="round2")
+    p.add_argument("--round-id", default="vx_round2")
     p.add_argument("--attempt-num", type=int, default=1)
     p.add_argument("--recipe-gcs-uri", default="")
+    p.add_argument("--recipe-sha256", default="")
+    p.add_argument("--recipe-generation", default="")
     p.add_argument("--splits-manifest", default=str(DEFAULT_SPLITS_MANIFEST_V2))
     p.add_argument("--fixed-steps", type=int, default=DEFAULT_FIXED_STEPS)
     p.add_argument("--trial-deadline-sec", type=float, default=DEFAULT_AR_TRIAL_DEADLINE_SEC)
