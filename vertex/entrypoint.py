@@ -29,8 +29,10 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
-from typing import Any, Sequence
+from types import SimpleNamespace
+from typing import Any, IO, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -67,8 +69,10 @@ from train import stage_c_driver
 from train.train_sft_qlora import (
     CHECKPOINT_COMPLETE_FILENAME,
     SAMPLER_STATE_FILENAME,
+    build_lora_config_dict,
     compute_effective_save_steps,
     gcs_upload_dir_contents,
+    validate_lm_only_lora_module_paths,
 )
 
 DEFAULT_VERTEX_GPU_TYPE = "A100"
@@ -97,6 +101,82 @@ def validate_vertex_round_id(round_id: str) -> str:
 
 def _log(msg: str) -> None:
     print(f"[VERTEX_WORKER {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}", flush=True)
+
+
+_ACTIVE_WORKER_LOG_FH: IO[str] | None = None
+
+
+class _TeeStream:
+    """Mirror stdout/stderr writes to both the original stream and a local worker.log file."""
+
+    def __init__(self, primary: IO[str], mirror_fh: IO[str], lock: threading.Lock) -> None:
+        self._primary = primary
+        self._mirror = mirror_fh
+        self._lock = lock
+        self.encoding = getattr(primary, "encoding", "utf-8")
+        self.errors = getattr(primary, "errors", "replace")
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        with self._lock:
+            n = self._primary.write(data)
+            self._primary.flush()
+            self._mirror.write(data)
+            self._mirror.flush()
+            return n
+
+    def flush(self) -> None:
+        with self._lock:
+            self._primary.flush()
+            self._mirror.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+
+def resolve_worker_log_gcs_uri(args: argparse.Namespace) -> str:
+    """Resolve allowlisted GCS destination ``<gcs_root>/vertex_logs/<job>/worker.log``."""
+    gcs_root = str(args.gcs_root).rstrip("/")
+    raw_job = str(getattr(args, "vertex_job_id", "") or os.environ.get("CLOUD_ML_JOB_ID") or "").strip()
+    if not raw_job or raw_job.lower() == "unknown":
+        raw_job = f"{args.mode}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{os.getpid()}"
+    job_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_job).strip("._-") or f"{args.mode}_{os.getpid()}"
+    uri = f"{gcs_root}/vertex_logs/{job_slug}/worker.log"
+    validate_capri_gcs_uri(uri)
+    return uri
+
+
+def _upload_worker_log_gcs(local_log_path: Path, log_gcs_uri: str) -> None:
+    validate_capri_gcs_uri(log_gcs_uri)
+    _gcloud_cp(str(local_log_path), log_gcs_uri, timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+
+
+def _run_worker_subprocess(cmd: Sequence[str]) -> subprocess.CompletedProcess[Any]:
+    """Run SFT/export child process, forwarding output into active worker.log when wrapped."""
+    if _ACTIVE_WORKER_LOG_FH is not None:
+        _ACTIVE_WORKER_LOG_FH.flush()
+        res = subprocess.run(
+            list(cmd),
+            cwd=str(REPO_ROOT),
+            stdout=_ACTIVE_WORKER_LOG_FH,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        _ACTIVE_WORKER_LOG_FH.flush()
+        return res
+    return subprocess.run(list(cmd), cwd=str(REPO_ROOT), check=False)
+
+
+def build_vertex_smoke_lora_config_dict() -> dict[str, Any]:
+    """Build smoke LoRA kwargs using the exact trainer builder from train/train_sft_qlora.py."""
+    default_trainer_cfg = SimpleNamespace(
+        lora_r=16,
+        lora_alpha=32,
+        lora_dropout=0.05,
+        target_modules="all-linear",
+    )
+    return build_lora_config_dict(default_trainer_cfg)  # type: ignore[arg-type]
 
 
 def _sha256_file(path: Path) -> str:
@@ -1034,7 +1114,7 @@ def _export_and_publish_sft_done(
     ]
     for tok in cfg.get("modelfile_stops") or ["<turn|>", "<eos>"]:
         export_cmd.extend(["--modelfile-stop", str(tok)])
-    if subprocess.run(export_cmd, cwd=str(REPO_ROOT), check=False).returncode != 0:
+    if _run_worker_subprocess(export_cmd).returncode != 0:
         raise RuntimeError("export_gguf.py failed")
     export_info = stage_c_driver.verify_export_bundle_checksums(export_dir / "bundle")
 
@@ -1282,7 +1362,7 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
     if args.dry_run:
         train_cmd.append("--dry-run")
 
-    rc = subprocess.run(train_cmd, cwd=str(REPO_ROOT), check=False).returncode
+    rc = _run_worker_subprocess(train_cmd).returncode
     if rc != 0:
         raise RuntimeError(f"train_sft_qlora.py exited with rc={rc}")
     if args.dry_run:
@@ -1419,14 +1499,22 @@ def run_vertex_smoke(args: argparse.Namespace) -> int:
         **hf_kwargs,
     )
     model.config.use_cache = False
-    lora_cfg = LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0, target_modules=["q_proj", "v_proj"], bias="none")
+    lora_cfg = LoraConfig(**build_vertex_smoke_lora_config_dict())
     model = get_peft_model(model, lora_cfg)
+    attached_lora_paths = sorted(
+        {
+            name.rsplit(".lora_A", 1)[0]
+            for name, _ in model.named_modules()
+            if name.endswith(".lora_A")
+        }
+    )
+    validate_lm_only_lora_module_paths(attached_lora_paths)
     model.train()
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     if not trainable:
         raise RuntimeError("No trainable LoRA parameters attached in smoke test")
-    before_vec = trainable[0].detach().float().clone()
+    before_vecs = [p.detach().float().cpu().clone() for p in trainable]
 
     opt = bnb.optim.PagedAdamW8bit(trainable, lr=1e-4)
     sample = tokenizer("Capri Vertex A100 NF4 PagedAdamW8bit smoke verification.", return_tensors="pt")
@@ -1443,7 +1531,10 @@ def run_vertex_smoke(args: argparse.Namespace) -> int:
         opt.step()
         losses.append(float(loss.detach().item()))
     torch.cuda.synchronize()
-    delta = float((trainable[0].detach().float() - before_vec).abs().max().item())
+    delta = max(
+        float((p.detach().float().cpu() - before_p).abs().max().item())
+        for p, before_p in zip(trainable, before_vecs)
+    )
     _validate_smoke_metrics(losses, delta)
 
     image_uri = str(os.environ.get("CAPRI_IMAGE_URI") or "").strip()
@@ -1514,17 +1605,51 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _ACTIVE_WORKER_LOG_FH
     args = parse_args(argv)
-    assert_keyless_adc_env()
-    if args.mode == "ar-trial":
-        if not args.recipe_gcs_uri:
-            raise ValueError("--recipe-gcs-uri is required for --mode ar-trial")
-        return run_vertex_ar_trial(args)
-    if args.mode == "smoke":
-        return run_vertex_smoke(args)
-    if not args.config:
-        raise ValueError("--config is required for --mode sft")
-    return run_vertex_sft(args)
+    log_gcs_uri = resolve_worker_log_gcs_uri(args)
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    local_log_path = work_dir / "worker.log"
+
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+    log_lock = threading.Lock()
+    log_fh = local_log_path.open("a", encoding="utf-8")
+    _ACTIVE_WORKER_LOG_FH = log_fh
+    sys.stdout = _TeeStream(orig_stdout, log_fh, log_lock)  # type: ignore[assignment]
+    sys.stderr = _TeeStream(orig_stderr, log_fh, log_lock)  # type: ignore[assignment]
+    try:
+        _log(f"Worker started: mode={args.mode} job={args.vertex_job_id} worker_log_gcs={log_gcs_uri}")
+        assert_keyless_adc_env()
+        if args.mode == "ar-trial":
+            if not args.recipe_gcs_uri:
+                raise ValueError("--recipe-gcs-uri is required for --mode ar-trial")
+            return run_vertex_ar_trial(args)
+        if args.mode == "smoke":
+            return run_vertex_smoke(args)
+        if not args.config:
+            raise ValueError("--config is required for --mode sft")
+        return run_vertex_sft(args)
+    except BaseException:
+        sys.stderr.write(traceback.format_exc())
+        sys.stderr.flush()
+        raise
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            _ACTIVE_WORKER_LOG_FH = None
+            log_fh.close()
+        if not args.dry_run:
+            try:
+                _upload_worker_log_gcs(local_log_path, log_gcs_uri)
+            except Exception as upload_exc:
+                orig_stderr.write(f"[WARN] Failed uploading worker.log to {log_gcs_uri}: {upload_exc}\n")
+                orig_stderr.flush()
 
 
 if __name__ == "__main__":

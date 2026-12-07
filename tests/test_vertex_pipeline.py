@@ -3688,3 +3688,162 @@ def test_38_pip_check_allowlists_only_exact_spin_base_image_conflict() -> None:
     assert "--pip-check-rc" in dockerfile_txt
     assert "spin 0.18" in dockerfile_txt
     assert "<<" not in dockerfile_txt
+
+
+# ---------------------------------------------------------------------------
+# 39. VERTEX8 Fix 1: Smoke uses trainer's build_lora_config_dict & excludes Gemma4ClippableLinear vision/audio
+# ---------------------------------------------------------------------------
+
+
+def test_39_smoke_uses_trainer_lora_config_and_excludes_clippable_vision_modules() -> None:
+    from types import SimpleNamespace
+    import torch
+    import torch.nn as nn
+    from peft import LoraConfig, get_peft_model
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    from train import train_sft_qlora as sft
+    from vertex import entrypoint
+
+    # 39a. Smoke LoRA config MUST equal trainer's build_lora_config_dict (same function, exact regex)
+    smoke_lora_dict = entrypoint.build_vertex_smoke_lora_config_dict()
+    trainer_default_cfg = SimpleNamespace(
+        lora_r=16,
+        lora_alpha=32,
+        lora_dropout=0.05,
+        target_modules="all-linear",
+    )
+    trainer_lora_dict = sft.build_lora_config_dict(trainer_default_cfg)  # type: ignore[arg-type]
+    assert smoke_lora_dict == trainer_lora_dict
+    assert smoke_lora_dict["target_modules"] == "all-linear"
+    assert smoke_lora_dict["exclude_modules"] == sft.DEFAULT_MULTIMODAL_EXCLUDE_REGEX
+
+    # 39b. Mock multimodal Gemma 4 PreTrainedModel with vision/audio Gemma4ClippableLinear + LM linear & PLE modules
+    class Gemma4ClippableLinear(nn.Module):
+        def __init__(self, in_f: int, out_f: int) -> None:
+            super().__init__()
+            self.linear = nn.Linear(in_f, out_f)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    class _MockGemma4Multimodal(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self) -> None:
+            super().__init__(PretrainedConfig(model_type="gemma4", tie_word_embeddings=False, use_cache=False))
+            self.model = nn.Module()
+            # Vision & audio towers using Gemma4ClippableLinear (exact failure trigger on live A100)
+            self.model.vision_tower = nn.Module()
+            self.model.vision_tower.q_proj = Gemma4ClippableLinear(16, 16)
+            self.model.vision_tower.v_proj = Gemma4ClippableLinear(16, 16)
+            self.model.audio_tower = nn.Module()
+            self.model.audio_tower.q_proj = Gemma4ClippableLinear(16, 16)
+            self.model.audio_tower.v_proj = Gemma4ClippableLinear(16, 16)
+            # Language model standard Linear modules (including PLE)
+            self.model.language_model = nn.Module()
+            self.model.language_model.q_proj = nn.Linear(16, 16)
+            self.model.language_model.k_proj = nn.Linear(16, 16)
+            self.model.language_model.v_proj = nn.Linear(16, 16)
+            self.model.language_model.o_proj = nn.Linear(16, 16)
+            self.model.language_model.gate_proj = nn.Linear(16, 32)
+            self.model.language_model.up_proj = nn.Linear(16, 32)
+            self.model.language_model.down_proj = nn.Linear(32, 16)
+            self.model.language_model.per_layer_input_gate = nn.Linear(16, 16)
+            self.model.language_model.per_layer_projection = nn.Linear(16, 16)
+            self.lm_head = nn.Linear(16, 32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model.language_model.q_proj(x))
+
+        def prepare_inputs_for_generation(self, input_ids: torch.Tensor, **_kwargs: Any) -> dict[str, Any]:
+            return {"input_ids": input_ids}
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+    # Sanity: old broken config (target_modules=["q_proj", "v_proj"] without exclude_modules) reproduces live crash!
+    broken_model = _MockGemma4Multimodal()
+    with pytest.raises(ValueError, match="Gemma4ClippableLinear"):
+        get_peft_model(broken_model, LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"], bias="none"))
+
+    # Fixed smoke config attaches LoRA ONLY to LM linear modules and cleanly excludes vision/audio Gemma4ClippableLinear
+    ok_model = _MockGemma4Multimodal()
+    peft_model = get_peft_model(ok_model, LoraConfig(**smoke_lora_dict))
+    attached_paths = sorted(
+        {
+            name.rsplit(".lora_A", 1)[0]
+            for name, _ in peft_model.named_modules()
+            if name.endswith(".lora_A")
+        }
+    )
+    assert len(attached_paths) == 9
+    assert all("language_model" in p for p in attached_paths)
+    assert not any("vision_tower" in p or "audio_tower" in p or "lm_head" in p for p in attached_paths)
+    sft.validate_lm_only_lora_module_paths(attached_paths)
+
+
+# ---------------------------------------------------------------------------
+# 40. VERTEX8 Fix 2: Entrypoint tees stdout/stderr + traceback to vertex_logs/<job>/worker.log
+# ---------------------------------------------------------------------------
+
+
+def test_40_entrypoint_main_uploads_worker_log_for_smoke_ar_and_sft_including_tracebacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import entrypoint
+
+    gcs_root = "gs://capri-vertex-0673870453/capri-gemma4-e4b"
+
+    # Test across all 3 modes (smoke crash with traceback, ar-trial success, sft crash with traceback)
+    for mode, extra_args, job_id, should_fail in [
+        ("smoke", [], "capri-smoke-a100-test40", True),
+        (
+            "ar-trial",
+            ["--recipe-gcs-uri", f"{gcs_root}/autoresearch/queue/01.yaml"],
+            "capri-ar-vx_round2-r1-a1",
+            False,
+        ),
+        ("sft", ["--config", "configs/sft_v2_vertex_a100.json"], "capri-sft-v3-a1", True),
+    ]:
+        uploaded: list[tuple[str, str]] = []
+
+        def _fake_upload(local_p: Path, dst_uri: str) -> None:
+            uploaded.append((dst_uri, local_p.read_text(encoding="utf-8")))
+
+        monkeypatch.setattr(entrypoint, "_upload_worker_log_gcs", _fake_upload)
+
+        def _make_handler(m: str, fail: bool):
+            def _handler(_args: Any) -> int:
+                print(f"STDOUT_MARKER_{m}")
+                print(f"STDERR_MARKER_{m}", file=sys.stderr)
+                if fail:
+                    raise ValueError(f"BOOM_MARKER_{m}")
+                return 0
+            return _handler
+
+        monkeypatch.setattr(entrypoint, "run_vertex_smoke", _make_handler("smoke", should_fail))
+        monkeypatch.setattr(entrypoint, "run_vertex_ar_trial", _make_handler("ar-trial", should_fail))
+        monkeypatch.setattr(entrypoint, "run_vertex_sft", _make_handler("sft", should_fail))
+
+        argv = [
+            "--mode", mode,
+            "--gcs-root", gcs_root,
+            "--vertex-job-id", job_id,
+            "--work-dir", str(tmp_path / f"w_{mode}"),
+            *extra_args,
+        ]
+        if should_fail:
+            with pytest.raises(ValueError, match=f"BOOM_MARKER_{mode}"):
+                entrypoint.main(argv)
+        else:
+            assert entrypoint.main(argv) == 0
+
+        assert len(uploaded) == 1
+        dst_uri, log_text = uploaded[0]
+        assert dst_uri == f"{gcs_root}/vertex_logs/{job_id}/worker.log"
+        assert f"STDOUT_MARKER_{mode}" in log_text
+        assert f"STDERR_MARKER_{mode}" in log_text
+        if should_fail:
+            assert "Traceback (most recent call last):" in log_text
+            assert f"ValueError: BOOM_MARKER_{mode}" in log_text
