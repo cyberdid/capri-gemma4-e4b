@@ -43,6 +43,41 @@ def _write_exec(path: Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+def _mock_valid_trial_status(
+    recipe_id: str,
+    *,
+    status: str = "OK",
+    round_id: str = "vx_round2",
+    fixed_steps: int = 16,
+    recipe_sha256: str = "0" * 64,
+    image_digest: str = "sha256:" + "a" * 64,
+    **extra: Any,
+) -> dict[str, Any]:
+    from vertex import launcher as _launcher
+
+    val_sha, dev_sha = _launcher._load_locked_eval_hashes()
+    payload: dict[str, Any] = {
+        "status": status,
+        "round_id": round_id,
+        "recipe_id": recipe_id,
+        "recipe_file_sha256": recipe_sha256,
+        "image_digest": image_digest,
+        "fixed_steps": fixed_steps,
+        "steps": fixed_steps,
+        "scheduler_horizon_matched": True,
+        "val_sha256": val_sha,
+        "dev_subset_sha256": dev_sha,
+        "score_formula_version": "v3",
+        "score": 0.78,
+        "eval_loss": 0.42,
+        "behavior_score": 0.88,
+        "gpu_type": "A100",
+        "platform": "vertex",
+    }
+    payload.update(extra)
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # 1. Dockerfile pins official PyTorch/CUDA, exact PINNED_COLAB_PACKAGES, HF rev
 # ---------------------------------------------------------------------------
@@ -724,7 +759,7 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
             job_states[res_name] = ["JOB_STATE_RUNNING", "JOB_STATE_FAILED"]
         else:
             job_states[res_name] = ["JOB_STATE_RUNNING", "JOB_STATE_SUCCEEDED"]
-            gcs_results[rid] = {"status": "OK", "recipe_id": rid, "gpu_type": "A100", "platform": "vertex"}
+            gcs_results[rid] = _mock_valid_trial_status(rid, round_id="vx_round2")
         reg_6b.record_intent(
             request_id=spec["request_id"],
             project="gen-lang-client-0673870453",
@@ -851,7 +886,7 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
             "state": "JOB_STATE_SUCCEEDED",
             "startTime": "2026-12-07T08:00:00Z", "endTime": "2026-12-07T08:24:00Z",  # 1440s -> $1.00
         },
-        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_slow"},
+        read_status_fn=lambda _rid: _mock_valid_trial_status("r2_slow", round_id="vx_round2_nolimit"),
     )
     assert res_budget["status"] == "DONE"
     assert res_budget["budget_limit_enforced"] is False
@@ -1178,7 +1213,7 @@ def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Pat
             "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
             "state": "JOB_STATE_SUCCEEDED", "startTime": "2026-12-07T08:00:00Z", "endTime": "2026-12-07T09:00:00Z",
         },
-        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_00"},
+        read_status_fn=lambda _rid: _mock_valid_trial_status("r2_00", round_id="vx_round2"),
     )
     assert res_no_block["status"] == "DONE"
     assert res_no_block["actual_spent_usd"] == pytest.approx(2.50, abs=1e-4)
@@ -1258,7 +1293,7 @@ def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Pat
         create_fn=_create,
         describe_fn=_describe,
         cancel_fn=_cancel,
-        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_00"},
+        read_status_fn=lambda _rid: _mock_valid_trial_status("r2_00", round_id="vx_round2"),
     )
     assert summary["status"] == "DONE"
     idx_cancelled = next(i for i, e in enumerate(events) if e == ("DESCRIBE", "projects/249916677093/locations/us-central1/customJobs/1:JOB_STATE_CANCELLED"))
@@ -1337,23 +1372,42 @@ def test_10_idempotent_trial_key_yaml_recipe_ids_and_sigterm_pg_kill(
     assert row["trial_key"] == "vx_round2:r2_00:a1"
     assert len(remote_ledger) == 1, f"Duplicate ledger append on lost ACK: {remote_ledger}"
 
-    # Pre-run crash reconciliation: if ledger already committed vx_round2/r1_00_baseline_v1_e2 OK,
-    # worker reconciles status.json and exits 0 WITHOUT launching ar.run_trial subprocess!
-    y1_txt = (REPO_ROOT / "ar" / "rounds" / "round1" / "01_r1_00_baseline_v1_e2.yaml").read_text(encoding="utf-8")
+    # Pre-run crash reconciliation: if ledger already committed vx_round2/r1_00_baseline_v1_e2 OK
+    # with matching provenance/horizon/eval hashes/image digest, worker reconciles status.json
+    # and exits 0 WITHOUT launching ar.run_trial subprocess!
+    from ar.recipe_schema import load_and_validate_recipe
+    y1_path = REPO_ROOT / "ar" / "rounds" / "round1" / "01_r1_00_baseline_v1_e2.yaml"
+    y1_txt = y1_path.read_text(encoding="utf-8")
+    y1_sha = hashlib.sha256(y1_txt.encode("utf-8")).hexdigest()
+    y1_recipe = load_and_validate_recipe(y1_path)
+    val_sha_10, dev_sha_10 = launcher._load_locked_eval_hashes()
+    img_dig_10 = "sha256:" + "a" * 64
     published_rec: list[dict[str, Any]] = []
     with monkeypatch.context() as mp:
+        mp.setenv("CAPRI_IMAGE_DIGEST", img_dig_10)
         mp.setattr(
             entrypoint,
             "load_existing_ledger",
             lambda *a, **k: [{
                 "round_id": "vx_round2",
                 "recipe_id": "r1_00_baseline_v1_e2",
+                "recipe_file_sha256": y1_sha,
+                "recipe_hash": y1_recipe.recipe_hash,
+                "image_digest": img_dig_10,
+                "fixed_steps": 16,
+                "steps": 16,
+                "scheduler_horizon_matched": True,
+                "val_sha256": val_sha_10,
+                "dev_subset_sha256": dev_sha_10,
+                "score_formula_version": "v3",
                 "trial_key": "vx_round2:r1_00_baseline_v1_e2:a1",
                 "trial_index": 3,
                 "attempt_id": "prev_attempt",
                 "gpu_type": "A100",
                 "status": "OK",
                 "score": 0.76,
+                "eval_loss": 0.44,
+                "behavior_score": 0.85,
                 "result_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/results/prev/trial_result.json",
             }],
         )
@@ -1938,7 +1992,7 @@ def test_16_rate_floor_precreate_intent_api_timestamps_cost_and_watchdog(
         create_fn=_create_fast,
         describe_fn=_describe_between_polls,
         cancel_fn=lambda _h: None,
-        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_00"} if len(creates) >= 2 else None,
+        read_status_fn=lambda _rid: _mock_valid_trial_status("r2_00", round_id="vx_round2") if len(creates) >= 2 else None,
     )
     assert len(creates) == 2
     assert out["status"] == "DONE"
@@ -2711,7 +2765,7 @@ def test_24_ar_round_requires_9_comparable_ok_dq_and_flags_incomplete(tmp_path: 
             verify_smoke_fn=lambda **k: {"status": "OK"},
             create_fn=_create,
             describe_fn=lambda h: {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels, "state": "JOB_STATE_SUCCEEDED"},
-            read_status_fn=lambda rid: {"status": statuses[rid], "recipe_id": rid},
+            read_status_fn=lambda rid: _mock_valid_trial_status(rid, status=statuses[rid], round_id="vx_round2"),
             **kwargs,
         )
 

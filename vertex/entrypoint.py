@@ -464,6 +464,66 @@ def append_ledger_entry_cas(
 # ---------------------------------------------------------------------------
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _load_expected_eval_hashes(splits_manifest_path: Path) -> tuple[str, str]:
+    """Return ``(val_sha256, dev_subset_sha256)`` from the pinned splits manifest (or empty strings if absent)."""
+    if not splits_manifest_path.is_file():
+        return "", ""
+    try:
+        mf = json.loads(splits_manifest_path.read_text(encoding="utf-8"))
+        val_sha = str(((mf.get("source") or {}).get("val.jsonl") or {}).get("sha256") or "")
+        dev_key = "dev_subset_v2" if "dev_subset_v2" in mf else "dev_subset"
+        dev_sha = str((mf.get(dev_key) or {}).get("sha256") or "")
+        return val_sha, dev_sha
+    except Exception:
+        return "", ""
+
+
+def _ledger_row_matches_current_inputs(
+    row: dict[str, Any],
+    *,
+    expected_recipe_file_sha256: str,
+    expected_recipe_hash: str,
+    expected_image_digest: str,
+    expected_fixed_steps: int,
+    expected_val_sha256: str,
+    expected_dev_sha256: str,
+    expected_score_formula: str = "v3",
+) -> bool:
+    """Require exact provenance binding and finite evaluated metrics before reusing a ledger row."""
+    st = str(row.get("status") or "")
+    if st not in ("OK", "DISQUALIFIED"):
+        return False
+    if not (
+        _is_finite_number(row.get("score"))
+        and _is_finite_number(row.get("eval_loss"))
+        and _is_finite_number(row.get("behavior_score"))
+    ):
+        return False
+    if int(row.get("fixed_steps") or 0) != int(expected_fixed_steps):
+        return False
+    if int(row.get("steps") or 0) != int(expected_fixed_steps):
+        return False
+    if row.get("scheduler_horizon_matched") is not True:
+        return False
+    if str(row.get("score_formula_version") or "") != expected_score_formula:
+        return False
+    if not expected_recipe_file_sha256 or str(row.get("recipe_file_sha256") or "") != expected_recipe_file_sha256:
+        return False
+    if not expected_recipe_hash or str(row.get("recipe_hash") or "") != expected_recipe_hash:
+        return False
+    if not expected_image_digest or str(row.get("image_digest") or "") != expected_image_digest:
+        return False
+    if not expected_val_sha256 or str(row.get("val_sha256") or "") != expected_val_sha256:
+        return False
+    if not expected_dev_sha256 or str(row.get("dev_subset_sha256") or "") != expected_dev_sha256:
+        return False
+    return True
+
+
 def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     assert_keyless_adc_env()
     validate_vertex_round_id(args.round_id)
@@ -582,17 +642,27 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
 
     trial_key = f"{args.round_id}:{recipe.recipe_id}:a{int(args.attempt_num)}"
     trial_status_gcs = f"{ar_gcs}/vertex_trials/{args.round_id}/{recipe.recipe_id}/status.json"
+    current_image_digest = str(os.environ.get("CAPRI_IMAGE_DIGEST") or "").strip()
+    splits_path_resolved = Path(str(args.splits_manifest))
+    if not splits_path_resolved.is_absolute():
+        splits_path_resolved = REPO_ROOT / splits_path_resolved
+    expected_val_sha, expected_dev_sha = _load_expected_eval_hashes(splits_path_resolved)
 
-    # Reconcile crash/retry if ledger already committed this trial_key or completed recipe in round!
+    # Reconcile crash/retry ONLY if ledger row matches current recipe sha256, image digest, horizon, eval hashes, and score v3!
     committed = _find_committed_trial_row(
         pre_entries,
         round_id=args.round_id,
         recipe_id=recipe.recipe_id,
         trial_key=trial_key,
     )
-    if committed is not None and (
-        str(committed.get("trial_key") or "") == trial_key
-        or str(committed.get("status") or "") in ("OK", "DISQUALIFIED")
+    if committed is not None and _ledger_row_matches_current_inputs(
+        committed,
+        expected_recipe_file_sha256=actual_recipe_sha,
+        expected_recipe_hash=str(getattr(recipe, "recipe_hash", "") or ""),
+        expected_image_digest=current_image_digest,
+        expected_fixed_steps=int(args.fixed_steps),
+        expected_val_sha256=expected_val_sha,
+        expected_dev_sha256=expected_dev_sha,
     ):
         _log(
             f"Reconciling already-committed ledger row for round={args.round_id} recipe={recipe.recipe_id} "
@@ -604,6 +674,15 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "decision": committed.get("decision", "provisional"),
                 "round_id": args.round_id,
                 "recipe_id": recipe.recipe_id,
+                "recipe_file_sha256": committed.get("recipe_file_sha256"),
+                "recipe_hash": committed.get("recipe_hash"),
+                "image_digest": committed.get("image_digest"),
+                "fixed_steps": committed.get("fixed_steps"),
+                "steps": committed.get("steps"),
+                "scheduler_horizon_matched": committed.get("scheduler_horizon_matched"),
+                "val_sha256": committed.get("val_sha256"),
+                "dev_subset_sha256": committed.get("dev_subset_sha256"),
+                "score_formula_version": committed.get("score_formula_version"),
                 "attempt_id": committed.get("attempt_id"),
                 "trial_key": committed.get("trial_key", trial_key),
                 "trial_index": committed.get("trial_index"),
@@ -612,6 +691,10 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "vertex_region": committed.get("vertex_region", args.vertex_region),
                 "vertex_job_id": committed.get("vertex_job_id", args.vertex_job_id),
                 "score": committed.get("score"),
+                "eval_loss": committed.get("eval_loss"),
+                "behavior_score": committed.get("behavior_score"),
+                "consumed_examples_total": committed.get("consumed_examples_total"),
+                "consumed_by_source": committed.get("consumed_by_source"),
                 "result_gcs_uri": committed.get("result_gcs_uri"),
                 "reconciled": True,
                 "timestamp_utc": committed.get("timestamp_utc") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -621,6 +704,11 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
             name="trial_status.json",
         )
         return 0
+    if committed is not None:
+        _log(
+            f"Ignoring prior ledger row for round={args.round_id} recipe={recipe.recipe_id} "
+            f"(trial_key={committed.get('trial_key')!r}): provenance/horizon/eval/score mismatch with current run."
+        )
 
     attempt_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     attempt_id = f"{args.round_id}_{recipe.recipe_id}_{attempt_ts}_{os.getpid()}"
@@ -885,6 +973,7 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
             decision = "provisional"
             reason = "provisional_awaiting_round_summary"
 
+    splits_verified = res.get("splits_verified") or {}
     ledger_entry: dict[str, Any] = {
         "round_id": args.round_id,
         "trial_key": trial_key,
@@ -892,10 +981,12 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         "attempt_id": attempt_id,
         "queue_file": queue_file,
         "recipe_id": recipe.recipe_id,
+        "recipe_file_sha256": actual_recipe_sha,
         "recipe_hash": recipe.recipe_hash,
         "recipe_base_hash": recipe_base_hash,
         "replica_of": recipe.replica_of,
         "train_seed": recipe.optimization.seed,
+        "image_digest": current_image_digest,
         "gpu_type": gpu_type,
         "gpu_name": gpu_name,
         "platform": "vertex",
@@ -904,6 +995,8 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         "git_commit": res.get("git_commit"),
         "hf_model_revision": tr_info.get("hf_model_revision"),
         "code_manifest_sha256": (res.get("code_manifest") or {}).get("code_manifest_sha256"),
+        "val_sha256": splits_verified.get("source_val_sha256") or expected_val_sha,
+        "dev_subset_sha256": splits_verified.get("dev_subset_sha256") or expected_dev_sha,
         "score_formula_version": res.get("formula_version"),
         "status": final_status,
         "decision": decision,
@@ -923,6 +1016,10 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         "steps": tr_info.get("steps"),
         "fixed_steps": tr_info.get("fixed_steps"),
         "scheduler_horizon_matched": tr_info.get("scheduler_horizon_matched"),
+        "loaded_by_source": tr_info.get("loaded_by_source"),
+        "consumed_examples_total": tr_info.get("consumed_examples_total"),
+        "consumed_by_source": tr_info.get("consumed_by_source"),
+        "consumed_shares_by_source": tr_info.get("consumed_shares_by_source"),
         "sec_per_step": tr_info.get("sec_per_step"),
         "peak_vram_mib": tr_info.get("peak_vram_mib"),
         "vram_telemetry": tr_info.get("vram_telemetry"),
@@ -946,6 +1043,15 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "decision": written_row["decision"],
                 "round_id": written_row["round_id"],
                 "recipe_id": written_row["recipe_id"],
+                "recipe_file_sha256": written_row.get("recipe_file_sha256"),
+                "recipe_hash": written_row.get("recipe_hash"),
+                "image_digest": written_row.get("image_digest"),
+                "fixed_steps": written_row.get("fixed_steps"),
+                "steps": written_row.get("steps"),
+                "scheduler_horizon_matched": written_row.get("scheduler_horizon_matched"),
+                "val_sha256": written_row.get("val_sha256"),
+                "dev_subset_sha256": written_row.get("dev_subset_sha256"),
+                "score_formula_version": written_row.get("score_formula_version"),
                 "trial_key": written_row.get("trial_key", trial_key),
                 "attempt_id": written_row["attempt_id"],
                 "trial_index": written_row["trial_index"],
@@ -954,6 +1060,10 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "vertex_region": written_row.get("vertex_region", args.vertex_region),
                 "vertex_job_id": written_row.get("vertex_job_id", args.vertex_job_id),
                 "score": written_row.get("score"),
+                "eval_loss": written_row.get("eval_loss"),
+                "behavior_score": written_row.get("behavior_score"),
+                "consumed_examples_total": written_row.get("consumed_examples_total"),
+                "consumed_by_source": written_row.get("consumed_by_source"),
                 "result_gcs_uri": written_row.get("result_gcs_uri"),
                 "timestamp_utc": written_row["timestamp_utc"],
             },

@@ -349,6 +349,7 @@ class SubmissionRegistry:
         self.intents: dict[str, dict[str, Any]] = {}
         self.entries: dict[str, dict[str, Any]] = {}
         self.terminal_rounds: dict[str, dict[str, Any]] = {}
+        self.terminal_rounds_by_instance: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_states_by_rn: dict[str, list[dict[str, Any]]] = {}
         self.load()
 
@@ -450,21 +451,27 @@ class SubmissionRegistry:
         elif ev_type == "ROUND_TERMINAL":
             rid = str(ev.get("round_id") or "")
             if rid:
-                self.terminal_rounds[rid] = {
+                inst_id = str(ev.get("launcher_instance_id") or "").strip()
+                rec = {
                     "round_id": rid,
                     "status": str(ev.get("status") or "DONE"),
                     "mode": str(ev.get("mode") or ""),
                     "launcher_pid": int(ev.get("launcher_pid") or 0),
                     "launcher_host": str(ev.get("launcher_host") or ""),
+                    "launcher_instance_id": inst_id,
                     "launcher_exited": bool(ev.get("launcher_exited", True)),
                     "timestamp_utc": ev.get("timestamp_utc", ""),
                 }
+                self.terminal_rounds[rid] = rec
+                if inst_id:
+                    self.terminal_rounds_by_instance[(rid, inst_id)] = rec
 
     def _replay_events_list(self, ordered_events: Sequence[dict[str, Any]]) -> None:
         self.events = []
         self.intents.clear()
         self.entries.clear()
         self.terminal_rounds.clear()
+        self.terminal_rounds_by_instance.clear()
         self._pending_states_by_rn.clear()
         seen: set[str] = set()
         for ev in ordered_events:
@@ -718,6 +725,7 @@ class SubmissionRegistry:
         launcher_exited: bool = True,
         launcher_pid: int | None = None,
         launcher_host: str | None = None,
+        launcher_instance_id: str = "",
     ) -> None:
         if not round_id:
             return
@@ -730,6 +738,7 @@ class SubmissionRegistry:
                 "launcher_exited": bool(launcher_exited),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
+                "launcher_instance_id": str(launcher_instance_id or ""),
             },
             require_gcs_sync=bool(self.gcs_uri),
         )
@@ -997,9 +1006,13 @@ def build_ar_trial_job_spec(
     if noise_replica_pairs:
         container_args.extend(["--noise-replica-pairs", noise_replica_pairs])
 
+    m_dig = _IMAGE_DIGEST_RE.search(str(image_uri or "").strip())
+    dig_val = f"sha256:{m_dig.group(1)}" if m_dig else ""
     env_vars: list[dict[str, Any]] = [
         {"name": "CAPRI_GCS_ROOT", "value": gcs_root.rstrip("/")},
         {"name": "CAPRI_VERTEX_REGION", "value": region},
+        {"name": "CAPRI_IMAGE_URI", "value": str(image_uri).strip()},
+        {"name": "CAPRI_IMAGE_DIGEST", "value": dig_val},
     ]
 
     sched_timeout_sec = int(math.ceil(trial_deadline_sec)) + DEFAULT_AR_TRIAL_STARTUP_BUFFER_SEC
@@ -1112,9 +1125,13 @@ def build_sft_job_spec(
     if data_gcs_root:
         container_args.extend(["--data-gcs-root", data_gcs_root.rstrip("/")])
 
+    m_dig = _IMAGE_DIGEST_RE.search(str(image_uri or "").strip())
+    dig_val = f"sha256:{m_dig.group(1)}" if m_dig else ""
     env_vars: list[dict[str, Any]] = [
         {"name": "CAPRI_GCS_ROOT", "value": gcs_root.rstrip("/")},
         {"name": "CAPRI_VERTEX_REGION", "value": region},
+        {"name": "CAPRI_IMAGE_URI", "value": str(image_uri).strip()},
+        {"name": "CAPRI_IMAGE_DIGEST", "value": dig_val},
     ]
 
     sched_timeout_sec = int(math.ceil(sft_deadline_sec))
@@ -2098,26 +2115,45 @@ def run_watchdog(
     ) -> str | None:
         if is_launcher_alive_fn is not None:
             return None if bool(is_launcher_alive_fn(ent)) else "orphaned_after_round_terminal"
-        if term_rec is not None and term_rec.get("launcher_exited", True):
-            return "orphaned_after_round_terminal"
+        ent_inst = str(ent.get("launcher_instance_id") or "").strip()
         hb_uri = str(ent.get("heartbeat_gcs_uri") or "").strip()
+
+        # Check live heartbeat first so a stale ROUND_TERMINAL from a prior launcher instance
+        # NEVER cancels a healthy restarted launcher instance!
+        hb: dict[str, Any] | None = None
+        hb_is_live = False
         if hb_uri:
             hb_ttl = float(ent.get("heartbeat_ttl_sec") or heartbeat_ttl_sec)
-            hb = _read_hb(hb_uri)
-            if isinstance(hb, dict):
+            raw_hb = _read_hb(hb_uri)
+            if isinstance(raw_hb, dict):
+                hb = raw_hb
                 hb_status = str(hb.get("status") or "").upper()
-                ent_inst = str(ent.get("launcher_instance_id") or "").strip()
                 hb_inst = str(hb.get("launcher_instance_id") or "").strip()
+                hb_ts = _parse_iso_utc(hb.get("timestamp_utc"))
                 if hb_status in ("EXITED", "DEAD", "TERMINAL"):
                     if not ent_inst or (hb_inst and hb_inst == ent_inst):
                         return "dead_launcher_heartbeat"
-                hb_ts = _parse_iso_utc(hb.get("timestamp_utc"))
-                if hb_ts is not None and (now_ts - hb_ts) > hb_ttl:
+                elif hb_ts is not None and (now_ts - hb_ts) > hb_ttl:
                     return "dead_launcher_heartbeat"
-                return None
-            created_ts = _parse_iso_utc(ent.get("created_utc"))
-            if created_ts is not None and (now_ts - created_ts) > hb_ttl:
-                return "dead_launcher_heartbeat"
+                elif hb_status == "ALIVE" and (not ent_inst or not hb_inst or hb_inst == ent_inst):
+                    hb_is_live = True
+            else:
+                created_ts = _parse_iso_utc(ent.get("created_utc"))
+                if created_ts is not None and (now_ts - created_ts) > hb_ttl:
+                    return "dead_launcher_heartbeat"
+
+        # Scope ROUND_TERMINAL strictly to the owning launcher_instance_id when known.
+        if term_rec is not None and term_rec.get("launcher_exited", True):
+            term_inst = str(term_rec.get("launcher_instance_id") or "").strip()
+            if ent_inst:
+                if term_inst == ent_inst:
+                    return "orphaned_after_round_terminal"
+            else:
+                # Legacy job without instance_id: ignore prior ROUND_TERMINAL if a fresh ALIVE heartbeat exists
+                if not hb_is_live and not term_inst:
+                    return "orphaned_after_round_terminal"
+
+        if hb_uri:
             return None
         pid = int(ent.get("launcher_pid") or (term_rec.get("launcher_pid") if term_rec else 0) or 0)
         host = str(ent.get("launcher_host") or (term_rec.get("launcher_host") if term_rec else "") or "")
@@ -2218,10 +2254,14 @@ def run_watchdog(
                         if limit_sec > 0.0 and elapsed_sec >= limit_sec:
                             cancel_reason = "max_runtime_exceeded"
 
-                    # 3. Orphaned / dead launcher (via terminal round OR independent heartbeat / PID check!)
+                    # 3. Orphaned / dead launcher (scoped to launcher_instance_id + live heartbeat check!)
                     if cancel_reason is None:
                         rid = str(ent.get("round_id") or "")
-                        term_rec = registry.terminal_rounds.get(rid) if rid else None
+                        ent_inst = str(ent.get("launcher_instance_id") or "").strip()
+                        if rid and ent_inst:
+                            term_rec = registry.terminal_rounds_by_instance.get((rid, ent_inst))
+                        else:
+                            term_rec = registry.terminal_rounds.get(rid) if rid else None
                         cancel_reason = _dead_launcher_reason(ent, term_rec, now_ts)
 
                     if cancel_reason is not None:
@@ -2374,6 +2414,69 @@ def _validate_unique_recipe_specs(recipe_specs: Sequence[dict[str, str]]) -> Non
         seen_uris.add(uri)
 
 
+def _is_finite_float(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _load_locked_eval_hashes() -> tuple[str, str]:
+    mf_path = REPO_ROOT / LOCKED_AR_SPLITS_MANIFEST
+    if not mf_path.is_file():
+        return "", ""
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    val_sha = str(((mf.get("source") or {}).get("val.jsonl") or {}).get("sha256") or "")
+    dev_key = "dev_subset_v2" if "dev_subset_v2" in mf else "dev_subset"
+    dev_sha = str((mf.get(dev_key) or {}).get("sha256") or "")
+    return val_sha, dev_sha
+
+
+def _validate_completed_trial_status(
+    gcs_st: Any,
+    *,
+    expected_round_id: str,
+    expected_recipe_id: str,
+    expected_recipe_sha256: str,
+    expected_image_digest: str,
+    expected_fixed_steps: int,
+    expected_val_sha256: str,
+    expected_dev_sha256: str,
+    expected_score_formula: str = "v3",
+) -> tuple[bool, str]:
+    """Verify a trial's status payload is finite, fully evaluated, and bound to exact round/recipe/image/eval inputs."""
+    if not isinstance(gcs_st, dict):
+        return False, "missing_status_payload"
+    st_val = str(gcs_st.get("status") or "")
+    if st_val not in ("OK", "DISQUALIFIED"):
+        return False, f"non_comparable_status:{st_val}"
+    if str(gcs_st.get("recipe_id") or "") != expected_recipe_id:
+        return False, f"recipe_id_mismatch:{gcs_st.get('recipe_id')!r}"
+    if gcs_st.get("round_id") and str(gcs_st.get("round_id")) != expected_round_id:
+        return False, f"round_id_mismatch:{gcs_st.get('round_id')!r}"
+    if not (
+        _is_finite_float(gcs_st.get("score"))
+        and _is_finite_float(gcs_st.get("eval_loss"))
+        and _is_finite_float(gcs_st.get("behavior_score"))
+    ):
+        return False, "missing_or_nonfinite_eval_metrics"
+    if int(gcs_st.get("fixed_steps") or 0) != int(expected_fixed_steps):
+        return False, f"fixed_steps_mismatch:{gcs_st.get('fixed_steps')!r}!={expected_fixed_steps}"
+    if int(gcs_st.get("steps") or 0) != int(expected_fixed_steps):
+        return False, f"steps_mismatch:{gcs_st.get('steps')!r}!={expected_fixed_steps}"
+    if gcs_st.get("scheduler_horizon_matched") is not True:
+        return False, "scheduler_horizon_not_matched"
+    if str(gcs_st.get("score_formula_version") or "") != expected_score_formula:
+        return False, f"score_formula_mismatch:{gcs_st.get('score_formula_version')!r}"
+    recipe_file_sha = str(gcs_st.get("recipe_file_sha256") or "").strip()
+    if not recipe_file_sha or (expected_recipe_sha256 and recipe_file_sha != expected_recipe_sha256):
+        return False, "recipe_file_sha256_mismatch"
+    if not expected_image_digest or str(gcs_st.get("image_digest") or "") != expected_image_digest:
+        return False, "image_digest_mismatch"
+    if not expected_val_sha256 or str(gcs_st.get("val_sha256") or "") != expected_val_sha256:
+        return False, "val_sha256_mismatch"
+    if not expected_dev_sha256 or str(gcs_st.get("dev_subset_sha256") or "") != expected_dev_sha256:
+        return False, "dev_subset_sha256_mismatch"
+    return True, "ok"
+
+
 def run_ar_round_orchestrator(
     *,
     round_id: str,
@@ -2482,6 +2585,10 @@ def run_ar_round_orchestrator(
     completed: dict[str, dict[str, Any]] = {}
     incomplete: dict[str, dict[str, Any]] = {}
     failed: dict[str, dict[str, Any]] = {}
+    planned_recipe_ids = [r["recipe_id"] for r in recipe_specs]
+    m_img_dig = _IMAGE_DIGEST_RE.search(str(image_uri or "").strip())
+    expected_image_digest = f"sha256:{m_img_dig.group(1)}" if m_img_dig else ""
+    expected_val_sha, expected_dev_sha = _load_locked_eval_hashes()
     closed_actual_usd = 0.0
     t_round_start = time.monotonic()
 
@@ -2679,7 +2786,25 @@ def run_ar_round_orchestrator(
                     gcs_st = _read_status(rid)
                     st_val = str(gcs_st.get("status") or "") if isinstance(gcs_st, dict) else ""
                     if state == "JOB_STATE_SUCCEEDED" and st_val in ("OK", "DISQUALIFIED"):
-                        completed[rid] = gcs_st
+                        valid_ok, valid_reason = _validate_completed_trial_status(
+                            gcs_st,
+                            expected_round_id=round_id,
+                            expected_recipe_id=rid,
+                            expected_recipe_sha256=tr.recipe_sha256,
+                            expected_image_digest=expected_image_digest,
+                            expected_fixed_steps=int(fixed_steps),
+                            expected_val_sha256=expected_val_sha,
+                            expected_dev_sha256=expected_dev_sha,
+                        )
+                        if valid_ok:
+                            completed[rid] = gcs_st
+                        else:
+                            incomplete[rid] = {
+                                "status": "INCOMPLETE",
+                                "recipe_id": rid,
+                                "reason": f"invalid_completed_status:{valid_reason}",
+                                "raw_status": gcs_st,
+                            }
                     elif st_val == "INCOMPLETE":
                         if tr.attempt_num <= max_preemptions:
                             pending_queue.append(
@@ -2739,7 +2864,7 @@ def run_ar_round_orchestrator(
                 final_status = "INCOMPLETE"
             elif failed:
                 final_status = "PARTIAL_FAILED"
-            elif len(completed) < min_comparable_results:
+            elif len(completed) < min_comparable_results or set(completed.keys()) != set(planned_recipe_ids):
                 final_status = "INCOMPLETE"
         try:
             reg.record_round_terminal(
@@ -2747,6 +2872,7 @@ def run_ar_round_orchestrator(
                 status=final_status,
                 mode="ar-round",
                 launcher_exited=True,
+                launcher_instance_id=launcher_instance_id,
             )
         except Exception:
             pass
@@ -2968,6 +3094,7 @@ def run_single_job_orchestrator(
                 status=final_status,
                 mode=mode,
                 launcher_exited=True,
+                launcher_instance_id=launcher_instance_id,
             )
         except Exception:
             pass

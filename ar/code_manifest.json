@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "0c09294df89a1af1da87825c4a842a8b26c27352",
+  "git_commit": "6207146d59b5a9484901427b3c36e055439b09b3",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -15,14 +15,14 @@
     "ar/splits_manifest.json": "b29872c8d4a06582392b57fda755a4008ffc1f08bf5f9ac27c0f18392186d8df",
     "ar/splits_manifest_v2.json": "928684cfa0b3761b04dc1fb94671d921d5642a1ac0f0e3947f22888b586aab14",
     "ar/score.py": "d31d103c0ce5f7cfc313dda5e71d83a22266b543bae871bfa03a3012fabc6ddd",
-    "ar/run_trial.py": "3007b4d8f785c37be86ddc450af97b1cb6c49fdf102ed0ba45ca1aab0e398c80",
+    "ar/run_trial.py": "7491cf9cb611e2c1f78608768bac9d675298c0f54fa9e08bfd7faa7970d0fe54",
     "ar/colab_queue_driver.py": "ef82930a80e1ba20a0deb683288624a278c2df51fcd5d067abbb5be4ae5368e0",
     "ar/run_autoresearch.sh": "b0dc9e6140d1df713ba2b637affdf5bd54248366202d5da7a5b4246c94860cc7",
     "ar/build_code_manifest.py": "d802202b20d98c24671563c8e895c8d862da2d45b7d494c87bbf84f490473e6d",
     "scripts/run_stage_C.sh": "682099553c5001afec98b6e785edb9f136e9869f453b8e04fbd2e1bc5840a209",
     "scripts/run_vertex.sh": "6aff4a9293b8fc701b10dddb080e257fba5286da23edf1048a6c74d5e29d2316",
-    "vertex/entrypoint.py": "e1085a303303c3a482594a98e3c1aef3b5ec4969154afce70ef4676ed719d94b",
-    "vertex/launcher.py": "b552226351286747478e3c5964fde0feb4e95dbad0cb1cb141c214e9dc6b0aed",
+    "vertex/entrypoint.py": "76966ef29373c0ca429d70e61b0fa702833e417466e94040e584ff7980a2ec30",
+    "vertex/launcher.py": "84af25b7214ddfada60a4aa6f11878a14d3d8fcde8f7b374c6c7afaac87e5048",
     "train/train_sft_qlora.py": "9622021d2b09af01d1516ab1cdfc2f87af607d94b5f45522e00a6477f36c078e",
     "train/stage_c_driver.py": "67a96b5a8a2c651df6ec73d7eb642defbd1453d0ef60f659bf3e082f32dc6909",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
@@ -37,7 +37,7 @@
     "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
     "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c",
     "manifests/stage_B_v2_manifest.json": "ca16ce8372b85ef9bf7fbfb37f8e9f662b58a294fbf1c49eef10ada9301ac268",
-    "manifests/open_pools_r2_manifest.json": "e92c4df679aaaecdac01dd5b5d489ecde20bc11aeb3bca7c50d143cca39ee1fa"
+    "manifests/open_pools_r2_manifest.json": "720c985cc2edda89fcff43efcbe784f73bc68bec40b6f763b9bca340c035c6c7"
   },
-  "generated_utc": "2026-12-07T11:38:54Z"
+  "generated_utc": "2026-12-07T13:27:13Z"
 }

@@ -29,6 +29,7 @@ Runs one isolated trial for a validated ``ar/recipe.yaml``:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import gc
 import json
 import math
@@ -316,6 +317,53 @@ def _write_trial_artifacts(
 # ---------------------------------------------------------------------------
 
 
+def _classify_row_source(row: dict[str, Any]) -> str:
+    """Classify one SFT training row into its canonical source bucket for consumption accounting."""
+    pool = str(row.get("pool") or "").strip()
+    if pool:
+        return pool
+    src = str(row.get("source") or "").lower()
+    if "aya" in src:
+        return "aya_uk"
+    if "oasst2" in src:
+        return "oasst2_en"
+    if "helpsteer2" in src:
+        return "helpsteer2"
+    if "self_replay" in src:
+        return "self_replay"
+    if str(row.get("origin") or "").lower() == "open":
+        return str(row.get("category") or "open_other")
+    return "capri"
+
+
+def _summarize_source_counts(counts: Counter[str] | dict[str, int]) -> tuple[dict[str, int], dict[str, float]]:
+    clean = {str(k): int(v) for k, v in sorted(counts.items()) if int(v) > 0}
+    total = sum(clean.values())
+    shares = {k: round(v / float(total), 6) for k, v in clean.items()} if total > 0 else {}
+    return clean, shares
+
+
+def _make_source_tracking_collator(base_collator: Any) -> Any:
+    """Wrap any HF collator to preserve `_capri_src_idx` as a tensor for main-process step accounting."""
+    import torch
+
+    def _collate(features: list[dict[str, Any]]) -> dict[str, Any]:
+        src_indices: list[int] = []
+        cleaned: list[dict[str, Any]] = []
+        for f in features:
+            if "_capri_src_idx" in f:
+                src_indices.append(int(f["_capri_src_idx"]))
+                cleaned.append({k: v for k, v in f.items() if k != "_capri_src_idx"})
+            else:
+                cleaned.append(f)
+        batch = base_collator(cleaned)
+        if src_indices:
+            batch["_capri_src_idx"] = torch.tensor(src_indices, dtype=torch.long)
+        return batch
+
+    return _collate
+
+
 def _load_full_mix_train_rows(
     *,
     train_jsonl: Path,
@@ -450,18 +498,26 @@ def run_dry_run_trial(
     trainable_params = sum(p.numel() for p in peft_model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in peft_model.parameters())
 
-    def _synth_dataset(rows: Sequence[dict[str, Any]], limit: int) -> Dataset:
+    loaded_by_source, _ = _summarize_source_counts(Counter(_classify_row_source(r) for r in weighted_train_rows))
+    dry_train_slice = weighted_train_rows[:64]
+    dry_row_sources = [_classify_row_source(r) for r in dry_train_slice]
+    consumed_counter: Counter[str] = Counter()
+
+    def _synth_dataset(rows: Sequence[dict[str, Any]], limit: int, *, include_src_idx: bool = False) -> Dataset:
         recs = []
-        for row in rows[:limit]:
+        for idx, row in enumerate(rows[:limit]):
             digest = int(row["id"].encode("utf-8").hex()[:8], 16)
             rng = random.Random(digest ^ FIXED_TRAIN_SEED)
             seq = [rng.randint(2, vocab_size - 1) for _ in range(24)]
             labels = [-100] * 12 + seq[12:]
-            recs.append({"input_ids": seq, "attention_mask": [1] * 24, "labels": labels})
+            rec_item: dict[str, Any] = {"input_ids": seq, "attention_mask": [1] * 24, "labels": labels}
+            if include_src_idx:
+                rec_item["_capri_src_idx"] = idx
+            recs.append(rec_item)
         return Dataset.from_list(recs)
 
-    tiny_train_ds = _synth_dataset(weighted_train_rows, limit=64)
-    tiny_val_ds = _synth_dataset(val_rows, limit=32)
+    tiny_train_ds = _synth_dataset(weighted_train_rows, limit=64, include_src_idx=True)
+    tiny_val_ds = _synth_dataset(val_rows, limit=32, include_src_idx=False)
 
     step_lr_log_holder: dict[str, list[dict[str, Any]]] = {"log": []}
     sched_spec_holder: dict[str, FixedHorizonScheduleSpec | None] = {"spec": None}
@@ -487,6 +543,15 @@ def run_dry_run_trial(
                 self._created_lr_scheduler = True
             return self.lr_scheduler
 
+        def training_step(self, model: Any, inputs: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            src_idx_t = inputs.pop("_capri_src_idx", None)
+            if src_idx_t is not None:
+                for idx_val in src_idx_t.detach().cpu().tolist():
+                    consumed_counter[dry_row_sources[int(idx_val)]] += 1
+            return super().training_step(model, inputs, *args, **kwargs)
+
+    from transformers import default_data_collator
+
     tr_args = TrainingArguments(
         output_dir=str(out_dir / "_dry_run_ckpt"),
         max_steps=fixed_steps,
@@ -509,6 +574,7 @@ def run_dry_run_trial(
         args=tr_args,
         train_dataset=tiny_train_ds,
         eval_dataset=tiny_val_ds,
+        data_collator=_make_source_tracking_collator(default_data_collator),
         callbacks=[deadline_cb],
     )
 
@@ -517,6 +583,8 @@ def run_dry_run_trial(
     train_dur = time.monotonic() - t_train_0
     actual_steps = int(getattr(trainer.state, "global_step", 0) or 0)
     step_lr_log = step_lr_log_holder["log"]
+    consumed_by_source, consumed_shares_by_source = _summarize_source_counts(consumed_counter)
+    consumed_examples_total = sum(consumed_by_source.values())
 
     incomplete_reason: str | None = None
     if deadline_cb.deadline_exceeded or (time.monotonic() - t_total_start) >= trial_deadline_sec:
@@ -638,6 +706,10 @@ def run_dry_run_trial(
             "total_params": total_params,
             "train_mix_pre_filter": train_mix_pre_filter,
             "train_mix_post_filter": train_mix_pre_filter,
+            "loaded_by_source": loaded_by_source,
+            "consumed_examples_total": consumed_examples_total,
+            "consumed_by_source": consumed_by_source,
+            "consumed_shares_by_source": consumed_shares_by_source,
             "train_max_seq_len": recipe.data.max_seq_len,
             "eval_max_seq_len_fixed": FIXED_EVAL_MAX_SEQ_LEN,
         },
@@ -844,11 +916,21 @@ def run_gpu_trial(
             continue
         if all(lbl == sft.IGNORE_INDEX for lbl in labels):
             continue
-        train_tok_records.append({"input_ids": ids, "attention_mask": attn_mask, "labels": labels})
+        train_tok_records.append(
+            {
+                "input_ids": ids,
+                "attention_mask": attn_mask,
+                "labels": labels,
+                "_capri_src_idx": len(surviving_train_rows),
+            }
+        )
         surviving_train_rows.append(row)
 
     if not train_tok_records:
         raise RuntimeError(f"Zero usable training rows after max_seq_len={recipe.data.max_seq_len}")
+    row_sources = [_classify_row_source(r) for r in surviving_train_rows]
+    loaded_by_source, _ = _summarize_source_counts(Counter(row_sources))
+    consumed_counter: Counter[str] = Counter()
     train_mix_post_filter = summarize_mix_stats(
         surviving_train_rows,
         baseline_counts=train_mix_pre_filter.get("baseline_subtype_counts"),
@@ -949,7 +1031,7 @@ def run_gpu_trial(
         },
     )
     sft_args = SFTConfig(**sft_args_kwargs)
-    collator = sft._make_assistant_only_collator(tokenizer)
+    collator = _make_source_tracking_collator(sft._make_assistant_only_collator(tokenizer))
 
     class _FixedAutoresearchSFTTrainer(SFTTrainer):
         def create_scheduler(self, num_training_steps: int, optimizer: Any = None) -> Any:
@@ -965,6 +1047,13 @@ def run_gpu_trial(
                 step_lr_log_holder["log"] = lr_log
                 self._created_lr_scheduler = True
             return self.lr_scheduler
+
+        def training_step(self, model: Any, inputs: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            src_idx_t = inputs.pop("_capri_src_idx", None)
+            if src_idx_t is not None:
+                for idx_val in src_idx_t.detach().cpu().tolist():
+                    consumed_counter[row_sources[int(idx_val)]] += 1
+            return super().training_step(model, inputs, *args, **kwargs)
 
         def _get_train_sampler(self, train_dataset: Any = None) -> Any:
             if use_custom_length_sampler:
@@ -1200,6 +1289,10 @@ def run_gpu_trial(
             "train_examples_dropped_over_len": skipped_over_length,
             "train_mix_pre_filter": train_mix_pre_filter,
             "train_mix_post_filter": train_mix_post_filter,
+            "loaded_by_source": loaded_by_source,
+            "consumed_examples_total": sum(consumed_counter.values()),
+            "consumed_by_source": _summarize_source_counts(consumed_counter)[0],
+            "consumed_shares_by_source": _summarize_source_counts(consumed_counter)[1],
             "train_max_seq_len": recipe.data.max_seq_len,
             "eval_max_seq_len_fixed": FIXED_EVAL_MAX_SEQ_LEN,
         },
