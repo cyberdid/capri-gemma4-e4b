@@ -22,11 +22,10 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -50,7 +49,6 @@ from ar.colab_queue_driver import (
     DEFAULT_GCLOUD_TIMEOUT_SEC,
     GCSRPCError,
     _gcloud_cp,
-    _is_gcs_precondition_failed,
     _run_gcloud,
     _run_trial_subprocess_with_deadline,
     _upload_immutable_artifact,
@@ -64,12 +62,19 @@ from ar.colab_queue_driver import (
 from ar.recipe_schema import load_and_validate_recipe
 from ar.splits import DEFAULT_SPLITS_MANIFEST_V2
 from train import stage_c_driver
-from train.train_sft_qlora import SAMPLER_STATE_FILENAME
+from train.train_sft_qlora import (
+    CHECKPOINT_COMPLETE_FILENAME,
+    SAMPLER_STATE_FILENAME,
+    compute_effective_save_steps,
+)
 
 DEFAULT_VERTEX_GPU_TYPE = "A100"
 DEFAULT_AR_TRIAL_DEADLINE_SEC = 3600.0
 MAX_LEDGER_CAS_RETRIES = 12
+ALLOWED_CAPRI_GCS_BUCKETS: frozenset[str] = frozenset({"capri-vertex-0673870453"})
+_FORBIDDEN_STORAGE_TOKENS: tuple[str, ...] = ("trellis2", "stranding")
 _CKPT_STEP_RE = re.compile(r"checkpoint-(\d+)/?$")
+_GCS_URI_RE = re.compile(r"^gs://([a-z0-9][a-z0-9._-]{1,220})/(.+)$")
 
 
 def _log(msg: str) -> None:
@@ -89,6 +94,44 @@ def _sha256_file(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def validate_capri_gcs_uri(uri: str, *, allow_bucket_root: bool = False) -> tuple[str, str]:
+    """Enforce Variant A worker storage allowlist: ONLY dedicated Capri bucket + clean prefix."""
+    cleaned = str(uri or "").strip()
+    if any(ch.isspace() for ch in cleaned) or ".." in cleaned.split("/"):
+        raise ValueError(f"Invalid GCS URI {uri!r}")
+    if cleaned.startswith("gs://") and allow_bucket_root and "/" not in cleaned[5:].rstrip("/"):
+        bucket = cleaned[5:].rstrip("/")
+        obj_path = ""
+    else:
+        m = _GCS_URI_RE.match(cleaned)
+        if not m:
+            raise ValueError(f"GCS URI must be gs://<bucket>/<path>, got {uri!r}")
+        bucket, obj_path = m.group(1), m.group(2)
+    low = cleaned.lower()
+    for bad in _FORBIDDEN_STORAGE_TOKENS:
+        if bad in low:
+            raise ValueError(f"Refusing forbidden GCS URI containing {bad!r}: {uri!r}")
+    if bucket not in ALLOWED_CAPRI_GCS_BUCKETS:
+        raise ValueError(
+            f"Refusing non-allowlisted GCS bucket {bucket!r} in {uri!r}; "
+            f"Variant A allows ONLY {sorted(ALLOWED_CAPRI_GCS_BUCKETS)}"
+        )
+    if obj_path and not obj_path.lstrip("/").startswith("capri-"):
+        raise ValueError(
+            f"Refusing arbitrary prefix outside capri-* inside {bucket!r}: {uri!r}"
+        )
+    return bucket, obj_path
+
+
+def assert_keyless_adc_env() -> None:
+    """Variant A invariant: worker runs with keyless ADC only (no SA key JSON/secret env)."""
+    for env_key in ("CAPRI_SA_KEY_JSON", "CAPRI_SA_KEY_SECRET_REF", "GOOGLE_APPLICATION_CREDENTIALS"):
+        if str(os.environ.get(env_key) or "").strip():
+            raise RuntimeError(
+                f"Variant A requires keyless ADC only; unexpected credential env var {env_key} is set."
+            )
+
+
 def validate_vertex_sft_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Fail-closed gate ensuring an SFT JSON config is safe for Vertex Spot A100 preemption."""
     if not isinstance(cfg, dict):
@@ -99,11 +142,27 @@ def validate_vertex_sft_config(cfg: dict[str, Any]) -> dict[str, Any]:
             "Vertex Spot SFT requires allow_resume=true with deterministic epoch sampler resume; "
             f"refusing config with allow_resume={cfg.get('allow_resume')!r} (e.g. sft_v2.json is Colab-only)."
         )
+    if "require_deterministic_resume" in cfg and cfg.get("require_deterministic_resume") is not True:
+        raise ValueError("Vertex Spot SFT forbids require_deterministic_resume=false")
 
     save_steps = cfg.get("save_steps")
     if not isinstance(save_steps, int) or isinstance(save_steps, bool) or save_steps < 1 or save_steps > 25:
         raise ValueError(
             f"Vertex Spot SFT requires save_steps in [1, 25] for frequent GCS checkpoint sync, got {save_steps!r}"
+        )
+    eval_steps_raw = cfg.get("eval_steps")
+    eval_steps_int = int(eval_steps_raw) if isinstance(eval_steps_raw, int) and not isinstance(eval_steps_raw, bool) else None
+    has_eval = bool(cfg.get("val_file", "val.jsonl"))
+    eff_save_steps = compute_effective_save_steps(
+        save_steps,
+        eval_steps_int,
+        load_best_model_at_end=bool(cfg.get("load_best_model_at_end", True)),
+        has_eval_dataset=has_eval,
+    )
+    if eff_save_steps < 1 or eff_save_steps > 25:
+        raise ValueError(
+            f"Vertex Spot SFT effective save_steps={eff_save_steps} exceeds 25 "
+            f"(save_steps={save_steps}, eval_steps={eval_steps_raw!r} with load_best_model_at_end={cfg.get('load_best_model_at_end', True)})."
         )
 
     if cfg.get("pin_qlora_profile") is not True:
@@ -127,48 +186,95 @@ def validate_vertex_sft_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-# ---------------------------------------------------------------------------
-# Optional cross-project SA key activation (ephemeral, never logged)
-# ---------------------------------------------------------------------------
-
-
-def _activate_optional_sa_key(sa_key_file: Path | None) -> Path | None:
-    """Activate optional cross-project SA key file or CAPRI_SA_KEY_JSON env var cleanly."""
-    temp_key: Path | None = None
-    key_to_use = sa_key_file
-    raw_json = os.environ.get("CAPRI_SA_KEY_JSON", "").strip()
-    if key_to_use is None and raw_json:
-        fd, tmp_name = tempfile.mkstemp(prefix="capri_sa_", suffix=".json")
-        os.chmod(tmp_name, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(raw_json)
-        temp_key = Path(tmp_name)
-        key_to_use = temp_key
-    if key_to_use is not None:
-        if not key_to_use.is_file():
-            raise FileNotFoundError(f"SA key file missing: {key_to_use}")
-        os.chmod(key_to_use, 0o600)
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(key_to_use)
-        res = _run_gcloud(
-            ["auth", "activate-service-account", "--key-file", str(key_to_use)],
-            timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
-            retries=2,
-        )
-        if res.returncode != 0:
-            raise RuntimeError("gcloud auth activate-service-account failed")
-        _log("Activated cross-project GCP service account credentials.")
-    return temp_key
-
-
 def _publish_json_gcs(payload: dict[str, Any], gcs_uri: str, *, work_dir: Path, name: str) -> None:
+    validate_capri_gcs_uri(gcs_uri)
     local_p = work_dir / name
     local_p.parent.mkdir(parents=True, exist_ok=True)
     local_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     _gcloud_cp(str(local_p), gcs_uri, timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
 
 
+def _find_committed_trial_row(
+    entries: Sequence[dict[str, Any]],
+    *,
+    round_id: str,
+    recipe_id: str,
+    trial_key: str | None = None,
+) -> dict[str, Any] | None:
+    for row in entries:
+        if trial_key and str(row.get("trial_key") or "") == trial_key:
+            return dict(row)
+    for row in entries:
+        if (
+            str(row.get("round_id") or "") == round_id
+            and str(row.get("recipe_id") or "") == recipe_id
+            and str(row.get("status") or "") in ("OK", "DISQUALIFIED", "INCOMPLETE")
+        ):
+            return dict(row)
+    return None
+
+
+def _run_cancellable_trial_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    trial_log_path: Path,
+    timeout_sec: float,
+    abort_event: threading.Event | None = None,
+    grace_sec: float = 2.0,
+) -> tuple[int, bool]:
+    """Run trial subprocess in its own process group; kill whole group promptly on deadline OR SIGTERM abort."""
+    trial_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with trial_log_path.open("w", encoding="utf-8") as tfh:
+        proc = subprocess.Popen(
+            list(cmd),
+            cwd=str(cwd),
+            env=env,
+            stdout=tfh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        t_start = time.monotonic()
+
+        def _kill_group(reason: str) -> None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline_grace = time.monotonic() + max(0.2, float(grace_sec))
+            while time.monotonic() < deadline_grace:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if proc.poll() is None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            tfh.write(f"\n[VERTEX_WORKER] Killed child process group ({reason})\n")
+            tfh.flush()
+
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return int(rc), False
+            if abort_event is not None and abort_event.is_set():
+                _kill_group("abort_signal")
+                return -15, True
+            if (time.monotonic() - t_start) >= max(0.5, float(timeout_sec)):
+                _kill_group(f"deadline {timeout_sec:.1f}s")
+                return -9, True
+            time.sleep(0.1)
+
+
 # ---------------------------------------------------------------------------
-# CAS Ledger Append (safe for parallel Spot A100 workers!)
+# CAS Ledger Append (safe for parallel Spot A100 workers, idempotent on trial_key)
 # ---------------------------------------------------------------------------
 
 
@@ -181,11 +287,28 @@ def append_ledger_entry_cas(
     gpu_type: str,
     max_retries: int = MAX_LEDGER_CAS_RETRIES,
 ) -> dict[str, Any]:
-    """Append ``entry`` to GCS ``ledger.jsonl`` with optimistic CAS retries across parallel workers."""
+    """Append ``entry`` to GCS ``ledger.jsonl`` idempotently via ``trial_key`` + CAS retries."""
+    validate_capri_gcs_uri(ledger_gcs)
+    trial_key = str(entry.get("trial_key") or "").strip()
+    recipe_id = str(entry.get("recipe_id") or "").strip()
     for attempt in range(1, max_retries + 1):
         gen = get_gcs_object_generation(ledger_gcs)
         existing = load_existing_ledger(ledger_gcs, local_ledger)
         assert_single_gpu_type_for_round(existing, round_id=round_id, current_gpu_type=gpu_type)
+
+        # Idempotent reconciliation: if previous attempt/lost-ACK already committed trial_key, return it!
+        already = _find_committed_trial_row(
+            existing, round_id=round_id, recipe_id=recipe_id, trial_key=trial_key or None
+        )
+        if already is not None and (
+            (trial_key and str(already.get("trial_key") or "") == trial_key)
+            or (str(already.get("status") or "") == "OK")
+        ):
+            _log(
+                f"Idempotent ledger match for trial_key={trial_key or recipe_id} "
+                f"(trial_index={already.get('trial_index')}); skipping duplicate append."
+            )
+            return already
 
         row = dict(entry)
         row["trial_index"] = len(existing) + 1
@@ -203,10 +326,10 @@ def append_ledger_entry_cas(
             )
             return row
         except GCSRPCError as exc:
-            if _is_gcs_precondition_failed(str(exc)) and attempt < max_retries:
+            if attempt < max_retries:
                 backoff = min(3.0, 0.2 * attempt)
                 _log(
-                    f"Ledger CAS 412 conflict on attempt {attempt}/{max_retries} (gen={gen}); "
+                    f"Ledger CAS/RPC retry {attempt}/{max_retries} (gen={gen}): {exc}; "
                     f"re-reading ledger after {backoff:.2f}s..."
                 )
                 time.sleep(backoff)
@@ -221,6 +344,14 @@ def append_ledger_entry_cas(
 
 
 def run_vertex_ar_trial(args: argparse.Namespace) -> int:
+    assert_keyless_adc_env()
+    validate_capri_gcs_uri(args.gcs_root)
+    if args.data_gcs_root:
+        validate_capri_gcs_uri(args.data_gcs_root)
+    if args.private_gcs_prefix:
+        validate_capri_gcs_uri(args.private_gcs_prefix)
+    validate_capri_gcs_uri(args.recipe_gcs_uri)
+
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     gcs_root = args.gcs_root.rstrip("/")
@@ -235,13 +366,31 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         cm = verify_code_manifest(REPO_ROOT, manifest_path=REPO_ROOT / "ar" / "code_manifest.json")
         _log(f"Code manifest verified: commit={cm['git_commit'][:12]} files={cm['verified_files_count']}")
 
-    # GPU verification (fail-closed on non-A100 in real GPU mode)
+    # GPU & locked AR profile verification (fail-closed in live GPU mode)
     expected_gpu = normalize_gpu_type(args.expected_gpu_type)
+    if not args.dry_run:
+        if int(args.fixed_steps) != int(DEFAULT_FIXED_STEPS):
+            raise ValueError(
+                f"Vertex live AR profile locked to fixed_steps={DEFAULT_FIXED_STEPS}, got {args.fixed_steps}"
+            )
+        if Path(str(args.splits_manifest)).name != Path(str(DEFAULT_SPLITS_MANIFEST_V2)).name:
+            raise ValueError(
+                f"Vertex live AR profile locked to {DEFAULT_SPLITS_MANIFEST_V2}, got {args.splits_manifest!r}"
+            )
+        if expected_gpu != DEFAULT_VERTEX_GPU_TYPE:
+            raise ValueError(
+                f"Vertex live AR profile locked to GPU={DEFAULT_VERTEX_GPU_TYPE!r}, got {expected_gpu!r}"
+            )
+        if str(args.hf_revision) != PINNED_HF_MODEL_REVISION:
+            raise ValueError(
+                f"Vertex live AR profile locked to hf_revision={PINNED_HF_MODEL_REVISION!r}, got {args.hf_revision!r}"
+            )
+
     if args.dry_run:
         gpu_name = f"NVIDIA {expected_gpu} (DRY_RUN)"
         gpu_type = expected_gpu
     else:
-        preflight = stage_c_driver.run_cuda_preflight(require_4bit=True)
+        preflight = stage_c_driver.run_cuda_preflight(require_4bit_override=True)
         gpu_name = str(preflight.get("gpu_name") or "")
         gpu_type = normalize_gpu_type(gpu_name)
         if expected_gpu and gpu_type != expected_gpu:
@@ -250,7 +399,21 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
             )
         _log(f"CUDA preflight PASSED: gpu={gpu_name} tier={gpu_type} vram_gib={preflight.get('vram_gib')}")
 
-    # Check single GPU type per round BEFORE spending GPU time!
+    # Check round GPU lock (if present) and single GPU type per round BEFORE spending GPU time!
+    round_lock_res = _run_gcloud(
+        ["storage", "cat", f"{ar_gcs}/round_locks/{args.round_id}.json"],
+        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+        retries=1,
+        allow_not_found=True,
+    )
+    if round_lock_res.returncode == 0 and round_lock_res.stdout.strip():
+        lock_obj = json.loads(round_lock_res.stdout)
+        locked_gpu = normalize_gpu_type(str(lock_obj.get("gpu_type") or ""))
+        if locked_gpu and locked_gpu != gpu_type:
+            raise RuntimeError(
+                f"cross_gpu_round_mixing: round {args.round_id!r} reserved for {locked_gpu!r}, worker detected {gpu_type!r}"
+            )
+
     local_ledger = work_dir / "ledger.jsonl"
     pre_entries = load_existing_ledger(ledger_gcs, local_ledger)
     assert_single_gpu_type_for_round(pre_entries, round_id=args.round_id, current_gpu_type=gpu_type)
@@ -263,7 +426,48 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     recipe = load_and_validate_recipe(local_recipe)
     recipe_base_hash = recipe.hyperparams_hash_ignoring_seed()
 
+    trial_key = f"{args.round_id}:{recipe.recipe_id}:a{int(args.attempt_num)}"
     trial_status_gcs = f"{ar_gcs}/vertex_trials/{args.round_id}/{recipe.recipe_id}/status.json"
+
+    # Reconcile crash/retry if ledger already committed this trial_key or completed recipe in round!
+    committed = _find_committed_trial_row(
+        pre_entries,
+        round_id=args.round_id,
+        recipe_id=recipe.recipe_id,
+        trial_key=trial_key,
+    )
+    if committed is not None and (
+        str(committed.get("trial_key") or "") == trial_key
+        or str(committed.get("status") or "") in ("OK", "DISQUALIFIED", "INCOMPLETE")
+    ):
+        _log(
+            f"Reconciling already-committed ledger row for round={args.round_id} recipe={recipe.recipe_id} "
+            f"trial_key={committed.get('trial_key')!r} without re-running GPU trial."
+        )
+        _publish_json_gcs(
+            {
+                "status": committed.get("status", "OK"),
+                "decision": committed.get("decision", "provisional"),
+                "round_id": args.round_id,
+                "recipe_id": recipe.recipe_id,
+                "attempt_id": committed.get("attempt_id"),
+                "trial_key": committed.get("trial_key", trial_key),
+                "trial_index": committed.get("trial_index"),
+                "gpu_type": committed.get("gpu_type", gpu_type),
+                "platform": "vertex",
+                "vertex_region": args.vertex_region,
+                "vertex_job_id": args.vertex_job_id,
+                "score": committed.get("score"),
+                "result_gcs_uri": committed.get("result_gcs_uri"),
+                "reconciled": True,
+                "timestamp_utc": committed.get("timestamp_utc") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            trial_status_gcs,
+            work_dir=work_dir,
+            name="trial_status.json",
+        )
+        return 0
+
     attempt_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     attempt_id = f"{args.round_id}_{recipe.recipe_id}_{attempt_ts}_{os.getpid()}"
 
@@ -294,12 +498,14 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         verify_full_pinned_snapshot_local(Path(base_model_arg))
         _log(f"Pinned HF snapshot verified: {base_model_arg}")
 
-    # Install SIGTERM handler for Spot preemption (do NOT write OK status on preemption!)
+    # Install SIGTERM handler that prompts immediate process-group termination!
     preempted_flag = {"hit": False}
+    abort_event = threading.Event()
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         preempted_flag["hit"] = True
-        _log("SIGTERM received (likely Spot preemption); aborting trial cleanly for full restart.")
+        abort_event.set()
+        _log("SIGTERM received (likely Spot preemption); terminating child process group promptly.")
 
     prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
@@ -309,8 +515,6 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     trial_private_dir.mkdir(parents=True, exist_ok=True)
     trial_log_path = trial_private_dir / "trial.log"
 
-    # Build isolated ar.run_trial subprocess command preserving EXACT L4/A100 QLoRA metrics profile:
-    # 4-bit NF4 + BF16 + SDPA + paged_adamw_8bit + bs=2, ga=8 (batch_eff=16) + fixed_steps + dev v2
     compute_deadline_sec = max(10.0, float(args.trial_deadline_sec) - 90.0)
     cmd = [
         sys.executable,
@@ -357,12 +561,13 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
 
     t0 = time.monotonic()
     try:
-        proc_rc, killed = _run_trial_subprocess_with_deadline(
+        proc_rc, killed = _run_cancellable_trial_subprocess(
             cmd,
             cwd=REPO_ROOT,
             env=env,
             trial_log_path=trial_log_path,
             timeout_sec=float(args.trial_deadline_sec),
+            abort_event=abort_event,
         )
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
@@ -483,6 +688,8 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
 
     ledger_entry: dict[str, Any] = {
         "round_id": args.round_id,
+        "trial_key": trial_key,
+        "attempt_num": int(args.attempt_num),
         "attempt_id": attempt_id,
         "queue_file": queue_file,
         "recipe_id": recipe.recipe_id,
@@ -539,6 +746,7 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
             "decision": decision,
             "round_id": args.round_id,
             "recipe_id": recipe.recipe_id,
+            "trial_key": trial_key,
             "attempt_id": attempt_id,
             "trial_index": written_row["trial_index"],
             "gpu_type": gpu_type,
@@ -565,30 +773,136 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _discover_latest_gcs_checkpoint(checkpoints_gcs_uri: str) -> str | None:
-    """Return latest ``checkpoint-<N>`` GCS prefix under ``checkpoints_gcs_uri``, or None."""
+def _download_and_verify_complete_checkpoint(
+    *,
+    ckpt_gcs_uri: str,
+    target_dir: Path,
+) -> Path:
+    """Download one GCS checkpoint prefix into ``target_dir`` ONLY if completion marker is valid."""
+    marker_res = _run_gcloud(
+        ["storage", "cat", f"{ckpt_gcs_uri.rstrip('/')}/{CHECKPOINT_COMPLETE_FILENAME}"],
+        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+        retries=2,
+        allow_not_found=True,
+    )
+    if marker_res.returncode != 0 or not marker_res.stdout.strip():
+        raise FileNotFoundError(f"GCS checkpoint {ckpt_gcs_uri} lacks {CHECKPOINT_COMPLETE_FILENAME}")
+    marker = json.loads(marker_res.stdout)
+    if not isinstance(marker, dict):
+        raise ValueError(f"Invalid completion marker in {ckpt_gcs_uri}")
+
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cp_res = _run_gcloud(
+        ["storage", "cp", "-r", f"{ckpt_gcs_uri.rstrip('/')}/*", str(target_dir)],
+        timeout=300.0,
+        retries=2,
+    )
+    if cp_res.returncode != 0:
+        raise RuntimeError(f"Failed downloading GCS checkpoint {ckpt_gcs_uri}: {cp_res.stderr}")
+
+    stage_c_driver.verify_local_resume_checkpoint(target_dir)
+    if not (target_dir / SAMPLER_STATE_FILENAME).is_file():
+        raise RuntimeError(
+            f"GCS checkpoint {ckpt_gcs_uri} is missing {SAMPLER_STATE_FILENAME}; "
+            "refusing unsafe Spot resume without verified deterministic epoch sampler state!"
+        )
+    files_sha = marker.get("files_sha256")
+    if isinstance(files_sha, dict):
+        for rel, exp_hash in files_sha.items():
+            fp = target_dir / rel
+            if not fp.is_file():
+                raise FileNotFoundError(f"Checkpoint {ckpt_gcs_uri} missing marked file {rel}")
+            got = _sha256_file(fp)
+            if got != exp_hash:
+                raise ValueError(f"SHA-256 mismatch on {fp}: expected {exp_hash}, got {got}")
+    return target_dir
+
+
+def restore_latest_complete_sft_checkpoint(
+    *,
+    run_gcs_uri: str,
+    out_dir: Path,
+) -> tuple[Path | None, Path | None]:
+    """Discover newest COMPLETE GCS checkpoint and restore BOTH it and referenced best_model_checkpoint into ``out_dir``."""
+    checkpoints_gcs_uri = f"{run_gcs_uri.rstrip('/')}/checkpoints"
     res = _run_gcloud(
-        ["storage", "ls", f"{checkpoints_gcs_uri.rstrip('/')}/"],
+        ["storage", "ls", f"{checkpoints_gcs_uri}/"],
         timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
         retries=2,
         allow_not_found=True,
     )
     if res.returncode != 0 or not res.stdout.strip():
-        return None
-    best_step = -1
-    best_uri: str | None = None
+        return None, None
+
+    candidates: list[tuple[int, str]] = []
     for raw in res.stdout.splitlines():
         uri = raw.strip().rstrip("/")
         m = _CKPT_STEP_RE.search(uri)
         if m:
-            step = int(m.group(1))
-            if step > best_step:
-                best_step = step
-                best_uri = uri
-    return best_uri
+            candidates.append((int(m.group(1)), uri))
+    candidates.sort(key=lambda t: t[0], reverse=True)
+
+    selected_uri: str | None = None
+    for _step, uri in candidates:
+        marker_res = _run_gcloud(
+            ["storage", "cat", f"{uri}/{CHECKPOINT_COMPLETE_FILENAME}"],
+            timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+            retries=1,
+            allow_not_found=True,
+        )
+        if marker_res.returncode == 0 and marker_res.stdout.strip():
+            try:
+                marker_obj = json.loads(marker_res.stdout)
+                if isinstance(marker_obj, dict):
+                    selected_uri = uri
+                    break
+            except Exception:
+                continue
+        _log(f"Skipping incomplete Spot checkpoint prefix (missing {CHECKPOINT_COMPLETE_FILENAME}): {uri}")
+
+    if selected_uri is None:
+        return None, None
+
+    ckpt_name = selected_uri.rsplit("/", 1)[-1]
+    resume_local_dir = _download_and_verify_complete_checkpoint(
+        ckpt_gcs_uri=selected_uri,
+        target_dir=out_dir / ckpt_name,
+    )
+    _log(f"Verified complete Spot resume checkpoint: {selected_uri} -> {resume_local_dir}")
+
+    restored_best_dir: Path | None = None
+    tr_state = json.loads((resume_local_dir / "trainer_state.json").read_text(encoding="utf-8"))
+    best_raw = str(tr_state.get("best_model_checkpoint") or "").strip().rstrip("/")
+    if best_raw:
+        best_path = Path(best_raw)
+        best_name = best_path.name
+        if not _CKPT_STEP_RE.match(best_name + "/"):
+            raise ValueError(f"Invalid best_model_checkpoint in trainer_state.json: {best_raw!r}")
+        expected_best_dir = out_dir / best_name
+        if best_path != expected_best_dir:
+            raise ValueError(
+                f"Spot resume best_model_checkpoint path mismatch: trainer_state expects {best_path}, "
+                f"resolved out_dir target is {expected_best_dir}"
+            )
+        if best_name == ckpt_name:
+            restored_best_dir = resume_local_dir
+        else:
+            restored_best_dir = _download_and_verify_complete_checkpoint(
+                ckpt_gcs_uri=f"{checkpoints_gcs_uri}/{best_name}",
+                target_dir=expected_best_dir,
+            )
+            _log(f"Restored referenced best_model_checkpoint: {checkpoints_gcs_uri}/{best_name} -> {restored_best_dir}")
+    return resume_local_dir, restored_best_dir
 
 
 def run_vertex_sft(args: argparse.Namespace) -> int:
+    assert_keyless_adc_env()
+    validate_capri_gcs_uri(args.gcs_root)
+    if args.data_gcs_root:
+        validate_capri_gcs_uri(args.data_gcs_root)
+
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = Path(args.config)
@@ -615,7 +929,9 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
 
     expected_gpu = normalize_gpu_type(args.expected_gpu_type)
     if not args.dry_run:
-        preflight = stage_c_driver.run_cuda_preflight(require_4bit=True)
+        if expected_gpu != DEFAULT_VERTEX_GPU_TYPE:
+            raise ValueError(f"Vertex Spot SFT expected GPU={DEFAULT_VERTEX_GPU_TYPE!r}, got {expected_gpu!r}")
+        preflight = stage_c_driver.run_cuda_preflight(require_4bit_override=True)
         gpu_name = str(preflight.get("gpu_name") or "")
         gpu_type = normalize_gpu_type(gpu_name)
         if expected_gpu and gpu_type != expected_gpu:
@@ -629,30 +945,14 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
         _gcloud_cp(f"{data_gcs_root}/{data_subdir}/{fname}", str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
     stage_c_driver.verify_stage_b_dataset_hashes(manifest_path, train_local, val_local)
 
-    # Spot resume discovery: require ALL 7 checkpoint files + capri_sampler_state.json!
-    resume_local_dir: Path | None = None
-    latest_ckpt_uri = _discover_latest_gcs_checkpoint(f"{run_gcs_uri}/checkpoints")
-    if latest_ckpt_uri:
-        ckpt_name = latest_ckpt_uri.rsplit("/", 1)[-1]
-        resume_local_dir = work_dir / "resume" / ckpt_name
-        if resume_local_dir.exists():
-            shutil.rmtree(resume_local_dir)
-        resume_local_dir.mkdir(parents=True, exist_ok=True)
-        _run_gcloud(
-            ["storage", "cp", "-r", f"{latest_ckpt_uri}/*", str(resume_local_dir)],
-            timeout=300.0,
-            retries=2,
-        )
-        stage_c_driver.verify_local_resume_checkpoint(resume_local_dir)
-        if not (resume_local_dir / SAMPLER_STATE_FILENAME).is_file():
-            raise RuntimeError(
-                f"GCS checkpoint {latest_ckpt_uri} is missing {SAMPLER_STATE_FILENAME}; "
-                "refusing unsafe Spot resume without verified deterministic epoch sampler state!"
-            )
-        _log(f"Verified deterministic Spot resume checkpoint: {latest_ckpt_uri} -> {resume_local_dir}")
-
     out_dir = work_dir / "outputs" / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Spot resume discovery: restore newest COMPLETE checkpoint + referenced best checkpoint directly into out_dir!
+    resume_local_dir, _restored_best = restore_latest_complete_sft_checkpoint(
+        run_gcs_uri=run_gcs_uri,
+        out_dir=out_dir,
+    )
     train_cmd = [
         sys.executable,
         str(REPO_ROOT / "train" / "train_sft_qlora.py"),
@@ -753,14 +1053,141 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Mode (c): A100 NF4 + PagedAdamW8bit 2-step smoke check (container/host verify)
+# ---------------------------------------------------------------------------
+
+
+def run_vertex_smoke(args: argparse.Namespace) -> int:
+    assert_keyless_adc_env()
+    validate_capri_gcs_uri(args.gcs_root)
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    gcs_root = args.gcs_root.rstrip("/")
+    smoke_status_gcs = f"{gcs_root}/smoke/{args.vertex_job_id}/smoke_result.json"
+
+    if not args.skip_code_manifest:
+        verify_code_manifest(REPO_ROOT, manifest_path=REPO_ROOT / "ar" / "code_manifest.json")
+
+    expected_gpu = normalize_gpu_type(args.expected_gpu_type)
+    if expected_gpu != DEFAULT_VERTEX_GPU_TYPE:
+        raise ValueError(f"Smoke test locked to {DEFAULT_VERTEX_GPU_TYPE}, got {expected_gpu!r}")
+
+    if args.dry_run:
+        summary = {
+            "status": "OK",
+            "mode": "smoke",
+            "dry_run": True,
+            "gpu_type": expected_gpu,
+            "quant": "nf4",
+            "optimizer": "paged_adamw_8bit",
+            "steps": 2,
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    preflight = stage_c_driver.run_cuda_preflight(require_4bit_override=True)
+    gpu_name = str(preflight.get("gpu_name") or "")
+    gpu_type = normalize_gpu_type(gpu_name)
+    if gpu_type != DEFAULT_VERTEX_GPU_TYPE:
+        raise RuntimeError(f"Smoke test expected A100, got {gpu_name!r} ({gpu_type!r})")
+
+    import bitsandbytes as bnb
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForMultimodalLM, AutoProcessor, BitsAndBytesConfig
+
+    base_model_arg = args.base_model
+    if not Path(base_model_arg).is_dir():
+        from huggingface_hub import snapshot_download
+
+        base_model_arg = str(
+            snapshot_download(
+                repo_id=base_model_arg,
+                revision=args.hf_revision,
+                ignore_patterns=["*.msgpack", "*.h5", "*.ot"],
+            )
+        )
+    verify_full_pinned_snapshot_local(Path(base_model_arg))
+
+    hf_kwargs = {} if Path(base_model_arg).is_dir() else {"revision": args.hf_revision}
+    processor = AutoProcessor.from_pretrained(base_model_arg, **hf_kwargs)
+    tokenizer = getattr(processor, "tokenizer", processor)
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_quant_storage=torch.bfloat16,
+    )
+    model = AutoModelForMultimodalLM.from_pretrained(
+        base_model_arg,
+        device_map="auto",
+        dtype=torch.bfloat16,
+        quantization_config=bnb_cfg,
+        attn_implementation="sdpa",
+        **hf_kwargs,
+    )
+    model.config.use_cache = False
+    lora_cfg = LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0, target_modules=["q_proj", "v_proj"], bias="none")
+    model = get_peft_model(model, lora_cfg)
+    model.train()
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    if not trainable:
+        raise RuntimeError("No trainable LoRA parameters attached in smoke test")
+    before_vec = trainable[0].detach().float().clone()
+
+    opt = bnb.optim.PagedAdamW8bit(trainable, lr=1e-4)
+    sample = tokenizer("Capri Vertex A100 NF4 PagedAdamW8bit smoke verification.", return_tensors="pt")
+    input_ids = sample["input_ids"].to("cuda")
+    attention_mask = sample["attention_mask"].to("cuda")
+
+    torch.cuda.reset_peak_memory_stats()
+    losses: list[float] = []
+    for _step in range(2):
+        opt.zero_grad(set_to_none=True)
+        out = model(input_ids=input_ids, attention_mask=attention_mask, labels=input_ids)
+        loss = out.loss
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.detach().item()))
+    torch.cuda.synchronize()
+    delta = float((trainable[0].detach().float() - before_vec).abs().max().item())
+    if delta <= 0.0:
+        raise RuntimeError("PagedAdamW8bit 2-step smoke check did not update LoRA weights")
+
+    result = {
+        "status": "OK",
+        "mode": "smoke",
+        "gpu_name": gpu_name,
+        "gpu_type": gpu_type,
+        "torch_version": str(torch.__version__),
+        "cuda_version": str(torch.version.cuda),
+        "quant": "nf4",
+        "optimizer": "paged_adamw_8bit",
+        "steps": 2,
+        "losses": losses,
+        "weights_updated": True,
+        "max_weight_delta": delta,
+        "peak_vram_mib": round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1),
+        "vertex_region": args.vertex_region,
+        "vertex_job_id": args.vertex_job_id,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _publish_json_gcs(result, smoke_status_gcs, work_dir=work_dir, name="smoke_result.json")
+    _log(f"SMOKE PASSED: gpu={gpu_name} losses={losses} peak_vram_mib={result['peak_vram_mib']}")
+    return 0
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Capri Vertex AI Custom Job worker entrypoint.")
-    p.add_argument("--mode", required=True, choices=("ar-trial", "sft"))
-    p.add_argument("--gcs-root", required=True, help="GCS root prefix for artifacts/ledger/runs.")
-    p.add_argument("--data-gcs-root", default="", help="Optional separate GCS root for Stage B train/val data.")
-    p.add_argument("--private-gcs-prefix", default="", help="Optional private GCS prefix for dev predictions/logs.")
+    p.add_argument("--mode", required=True, choices=("ar-trial", "sft", "smoke"))
+    p.add_argument("--gcs-root", required=True, help="GCS root prefix inside dedicated Capri bucket.")
+    p.add_argument("--data-gcs-root", default="", help="Optional separate GCS prefix inside Capri bucket.")
+    p.add_argument("--private-gcs-prefix", default="", help="Optional private GCS prefix inside Capri bucket.")
     p.add_argument("--work-dir", default="/tmp/capri_vertex_work")
-    p.add_argument("--sa-key-file", type=Path, default=None, help="Optional cross-project SA key JSON path.")
     p.add_argument("--expected-gpu-type", default=DEFAULT_VERTEX_GPU_TYPE)
     p.add_argument("--vertex-region", default=os.environ.get("CLOUD_ML_REGION", "unknown"))
     p.add_argument("--vertex-job-id", default=os.environ.get("CLOUD_ML_JOB_ID", "unknown"))
@@ -771,6 +1198,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true")
     # AR trial args
     p.add_argument("--round-id", default="round2")
+    p.add_argument("--attempt-num", type=int, default=1)
     p.add_argument("--recipe-gcs-uri", default="")
     p.add_argument("--splits-manifest", default=str(DEFAULT_SPLITS_MANIFEST_V2))
     p.add_argument("--fixed-steps", type=int, default=DEFAULT_FIXED_STEPS)
@@ -785,22 +1213,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    temp_key: Path | None = None
-    try:
-        temp_key = _activate_optional_sa_key(args.sa_key_file)
-        if args.mode == "ar-trial":
-            if not args.recipe_gcs_uri:
-                raise ValueError("--recipe-gcs-uri is required for --mode ar-trial")
-            return run_vertex_ar_trial(args)
-        if not args.config:
-            raise ValueError("--config is required for --mode sft")
-        return run_vertex_sft(args)
-    finally:
-        if temp_key is not None:
-            try:
-                temp_key.unlink(missing_ok=True)
-            except OSError:
-                pass
+    assert_keyless_adc_env()
+    if args.mode == "ar-trial":
+        if not args.recipe_gcs_uri:
+            raise ValueError("--recipe-gcs-uri is required for --mode ar-trial")
+        return run_vertex_ar_trial(args)
+    if args.mode == "smoke":
+        return run_vertex_smoke(args)
+    if not args.config:
+        raise ValueError("--config is required for --mode sft")
+    return run_vertex_sft(args)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ substitutions:
   _REPO: "capri"
   _IMAGE_NAME: "capri-trainer"
   _IMAGE_TAG: "latest"
-  _BASE_IMAGE: "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime"
+  _BASE_IMAGE: "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56"
 
 options:
   machineType: "E2_HIGHCPU_8"

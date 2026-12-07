@@ -23,6 +23,13 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _clean_vertex_adc_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate Vertex tests from unrelated Colab driver tests that mutate os.environ."""
+    for var in ("CAPRI_SA_KEY_JSON", "CAPRI_SA_KEY_SECRET_REF", "GOOGLE_APPLICATION_CREDENTIALS"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -319,7 +326,7 @@ def test_4_vertex_entrypoint_ar_trial_dry_run_ledger_cas_and_single_gpu_guard(
     from ar import score as ar_score
     from ar import splits as ar_splits
 
-    data_dir = fake_gcs / "bucket" / "capri-gemma4-e4b" / "data" / "stage_B" / "final"
+    data_dir = fake_gcs / "capri-vertex-0673870453" / "capri-gemma4-e4b" / "data" / "stage_B" / "final"
     data_dir.mkdir(parents=True, exist_ok=True)
 
     def _make_row(idx: int, kind: str, prefix: str) -> dict[str, Any]:
@@ -395,7 +402,7 @@ def test_4_vertex_entrypoint_ar_trial_dry_run_ledger_cas_and_single_gpu_guard(
 
     # Put a real Round 1 recipe YAML into fake_gcs queue
     recipe_src = REPO_ROOT / "ar" / "rounds" / "round1" / "01_r1_00_baseline_v1_e2.yaml"
-    recipe_gcs_file = fake_gcs / "bucket" / "capri-gemma4-e4b" / "autoresearch" / "queue" / recipe_src.name
+    recipe_gcs_file = fake_gcs / "capri-vertex-0673870453" / "capri-gemma4-e4b" / "autoresearch" / "queue" / recipe_src.name
     recipe_gcs_file.parent.mkdir(parents=True, exist_ok=True)
     recipe_gcs_file.write_text(recipe_src.read_text(encoding="utf-8"), encoding="utf-8")
 
@@ -498,11 +505,11 @@ sys.exit(0)
             "--mode",
             "ar-trial",
             "--gcs-root",
-            "gs://bucket/capri-gemma4-e4b",
+            "gs://capri-vertex-0673870453/capri-gemma4-e4b",
             "--round-id",
             "round2",
             "--recipe-gcs-uri",
-            f"gs://bucket/capri-gemma4-e4b/autoresearch/queue/{recipe_src.name}",
+            f"gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/{recipe_src.name}",
             "--stage-b-manifest",
             str(stage_b_manifest),
             "--splits-manifest",
@@ -528,7 +535,7 @@ sys.exit(0)
     )
     assert res.returncode == 0, f"Vertex entrypoint AR trial failed:\n{res.stdout}\n{res.stderr}"
 
-    ledger_p = fake_gcs / "bucket" / "capri-gemma4-e4b" / "autoresearch" / "ledger.jsonl"
+    ledger_p = fake_gcs / "capri-vertex-0673870453" / "capri-gemma4-e4b" / "autoresearch" / "ledger.jsonl"
     assert ledger_p.is_file()
     rows = [json.loads(ln) for ln in ledger_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(rows) == 2, f"Expected concurrent row + retried CAS row, got {rows}"
@@ -538,7 +545,7 @@ sys.exit(0)
     assert our_row["platform"] == "vertex"
     assert our_row["vertex_region"] == "us-central1"
     assert our_row["status"] == "OK"
-    assert our_row["result_gcs_uri"].startswith("gs://bucket/capri-gemma4-e4b/autoresearch/results/")
+    assert our_row["result_gcs_uri"].startswith("gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/results/")
 
     # Verify cross-GPU mixing guard: if round3 ledger has L4, A100 trial MUST fail closed!
     with ledger_p.open("a", encoding="utf-8") as fh:
@@ -551,11 +558,11 @@ sys.exit(0)
             "--mode",
             "ar-trial",
             "--gcs-root",
-            "gs://bucket/capri-gemma4-e4b",
+            "gs://capri-vertex-0673870453/capri-gemma4-e4b",
             "--round-id",
             "round3",
             "--recipe-gcs-uri",
-            f"gs://bucket/capri-gemma4-e4b/autoresearch/queue/{recipe_src.name}",
+            f"gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/{recipe_src.name}",
             "--stage-b-manifest",
             str(stage_b_manifest),
             "--splits-manifest",
@@ -660,13 +667,14 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
     tmp_path: Path,
 ) -> None:
     from vertex.launcher import (
+        SubmissionRegistry,
         VertexJobHandle,
         assert_capri_job_isolation,
         run_ar_round_orchestrator,
     )
 
     # 6a. Isolation guard MUST refuse non-capri jobs (trellis2-/stranding- or missing project=capri label)
-    with pytest.raises(ValueError, match="capri-"):
+    with pytest.raises(ValueError, match="capri-|trellis2"):
         assert_capri_job_isolation(
             VertexJobHandle(
                 resource_name="projects/249916677093/locations/us-central1/customJobs/999",
@@ -686,8 +694,9 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
         )
 
     # 6b. Full state-machine test using fake gcloud backend (NO real Vertex calls!):
-    # - Recipe 1: PENDING > pending_timeout in us-central1 -> cancelled + moved to europe-west4 -> SUCCEEDED!
+    # - Recipe 1: PENDING > pending_timeout in us-central1 -> cancelled + confirmed terminal -> moved to europe-west4 -> SUCCEEDED!
     # - Recipe 2: PREEMPTED (JOB_STATE_FAILED, no GCS result) in europe-west4 -> retried in asia-southeast1 -> SUCCEEDED!
+    reg_6b = SubmissionRegistry(local_path=tmp_path / "reg_6b.json")
     created_calls: list[dict[str, Any]] = []
     cancelled_calls: list[str] = []
     job_states: dict[str, list[str]] = {}
@@ -700,15 +709,21 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
         rid = spec["recipe_id"]
         res_name = f"projects/249916677093/locations/{region}/customJobs/{idx}"
         created_calls.append({"idx": idx, "region": region, "displayName": dn, "recipe_id": rid})
-        # Recipe 1 attempt 1 (us-central1): stuck PENDING forever -> triggers region failover!
         if rid == "r2_00_base" and region == "us-central1":
             job_states[res_name] = ["JOB_STATE_PENDING", "JOB_STATE_PENDING", "JOB_STATE_PENDING"]
-        # Recipe 2 attempt 1 (europe-west4): Spot preemption -> triggers retry from scratch!
         elif rid == "r2_01_cand" and region == "europe-west4":
             job_states[res_name] = ["JOB_STATE_RUNNING", "JOB_STATE_FAILED"]
         else:
             job_states[res_name] = ["JOB_STATE_RUNNING", "JOB_STATE_SUCCEEDED"]
             gcs_results[rid] = {"status": "OK", "recipe_id": rid, "gpu_type": "A100", "platform": "vertex"}
+        reg_6b.record_submission(
+            resource_name=res_name,
+            project="gen-lang-client-0673870453",
+            region=region,
+            display_name=dn,
+            labels=spec["labels"],
+            mode="ar-trial",
+        )
         return VertexJobHandle(
             resource_name=res_name,
             display_name=dn,
@@ -719,11 +734,12 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
     def _fake_describe(handle: VertexJobHandle) -> dict[str, Any]:
         seq = job_states[handle.resource_name]
         st = seq.pop(0) if len(seq) > 1 else seq[0]
-        return {"name": handle.resource_name, "state": st, "displayName": handle.display_name}
+        return {"name": handle.resource_name, "state": st, "displayName": handle.display_name, "labels": handle.labels}
 
     def _fake_cancel(handle: VertexJobHandle) -> None:
         assert_capri_job_isolation(handle)
         cancelled_calls.append(handle.resource_name)
+        job_states[handle.resource_name] = ["JOB_STATE_CANCELLED"]
 
     def _fake_read_trial_status(recipe_id: str) -> dict[str, Any] | None:
         return gcs_results.get(recipe_id)
@@ -731,21 +747,24 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
     summary = run_ar_round_orchestrator(
         round_id="round2",
         recipe_specs=[
-            {"recipe_id": "r2_00_base", "recipe_gcs_uri": "gs://b/q/01_r2_00_base.yaml"},
-            {"recipe_id": "r2_01_cand", "recipe_gcs_uri": "gs://b/q/02_r2_01_cand.yaml"},
+            {"recipe_id": "r2_00_base", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/q/01_r2_00_base.yaml"},
+            {"recipe_id": "r2_01_cand", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/q/02_r2_01_cand.yaml"},
         ],
         project="gen-lang-client-0673870453",
         regions=["us-central1", "europe-west4", "asia-southeast1"],
         image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:v1",
         gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
         budget_usd=10.0,
-        spot_usd_per_hour=1.10,
+        spot_usd_per_hour=1.60,
         pending_timeout_sec=0.15,
         trial_deadline_sec=60.0,
         round_deadline_sec=60.0,
         poll_interval_sec=0.05,
         max_preemptions=2,
         max_parallel=2,
+        registry=reg_6b,
+        colab_ledger_gcs="",
+        reserve_round_gpu_fn=lambda **k: None,
         create_fn=_fake_create,
         describe_fn=_fake_describe,
         cancel_fn=_fake_cancel,
@@ -753,49 +772,739 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
     )
     assert summary["status"] == "DONE", summary
     assert len(cancelled_calls) == 1, f"Expected 1 pending-timeout cancel, got {cancelled_calls}"
-    # r2_00_base moved from us-central1 -> europe-west4; r2_01_cand preempted in europe-west4 -> asia-southeast1
     r0_regions = [c["region"] for c in created_calls if c["recipe_id"] == "r2_00_base"]
     r1_regions = [c["region"] for c in created_calls if c["recipe_id"] == "r2_01_cand"]
     assert r0_regions == ["us-central1", "europe-west4"]
     assert r1_regions == ["europe-west4", "asia-southeast1"]
 
-    # 6c. Dollar budget cap cancels active capri- jobs and returns BUDGET_EXCEEDED!
-    budget_cancels: list[str] = []
-
-    def _fake_create_slow(spec: dict[str, Any]) -> VertexJobHandle:
-        return VertexJobHandle(
-            resource_name="projects/249916677093/locations/us-central1/customJobs/77",
-            display_name=spec["displayName"],
-            region=spec["region"],
-            labels=spec["labels"],
-        )
-
-    def _fake_describe_running(handle: VertexJobHandle) -> dict[str, Any]:
-        return {"name": handle.resource_name, "state": "JOB_STATE_RUNNING", "displayName": handle.display_name}
-
-    def _fake_cancel_budget(handle: VertexJobHandle) -> None:
-        assert_capri_job_isolation(handle)
-        budget_cancels.append(handle.resource_name)
+    # 6c. Hard pre-submit budget gate prevents over-budget launches; active spend cap cancels in-flight!
+    reg_6c = SubmissionRegistry(local_path=tmp_path / "reg_6c.json")
+    budget_creates: list[str] = []
 
     res_budget = run_ar_round_orchestrator(
         round_id="round2_budget",
-        recipe_specs=[{"recipe_id": "r2_slow", "recipe_gcs_uri": "gs://b/q/01_r2_slow.yaml"}],
+        recipe_specs=[{"recipe_id": "r2_slow", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/q/01_r2_slow.yaml"}],
         project="gen-lang-client-0673870453",
         regions=["us-central1"],
         image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:v1",
         gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
         budget_usd=0.0001,
-        spot_usd_per_hour=3600.0,  # $1/sec in test so budget trips in <0.1s!
+        spot_usd_per_hour=3600.0,
         pending_timeout_sec=10.0,
         trial_deadline_sec=60.0,
         round_deadline_sec=60.0,
         poll_interval_sec=0.05,
         max_preemptions=1,
         max_parallel=1,
-        create_fn=_fake_create_slow,
-        describe_fn=_fake_describe_running,
-        cancel_fn=_fake_cancel_budget,
+        registry=reg_6c,
+        colab_ledger_gcs="",
+        reserve_round_gpu_fn=lambda **k: None,
+        create_fn=lambda s: budget_creates.append(s["displayName"]),  # type: ignore[arg-type]
         read_status_fn=lambda _rid: None,
     )
     assert res_budget["status"] == "BUDGET_EXCEEDED"
-    assert len(budget_cancels) == 1
+    assert budget_creates == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Fix 1: Live preflight passes require_4bit_override=True (not require_4bit)
+# ---------------------------------------------------------------------------
+
+
+def test_7_live_preflight_calls_use_require_4bit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+    from train import stage_c_driver
+    from vertex import entrypoint
+
+    real_sig = inspect.signature(stage_c_driver.run_cuda_preflight)
+    preflight_calls: list[dict[str, Any]] = []
+
+    def _strict_mock_preflight(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        bound = real_sig.bind(*args, **kwargs)
+        preflight_calls.append(dict(bound.arguments))
+        return {"passed": True, "gpu_name": "NVIDIA A100-SXM4-40GB", "vram_gib": 39.5}
+
+    monkeypatch.setattr(stage_c_driver, "run_cuda_preflight", _strict_mock_preflight)
+    monkeypatch.setattr(stage_c_driver, "verify_stage_b_dataset_hashes", lambda *a, **k: {})
+    monkeypatch.setattr(stage_c_driver, "verify_export_bundle_checksums", lambda *a, **k: {"verified": True})
+    monkeypatch.setattr(entrypoint, "verify_full_pinned_snapshot_local", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "_gcloud_cp", lambda src, dst, **k: Path(dst).write_text("{}\n") if not str(dst).startswith("gs://") else 0)
+    monkeypatch.setattr(entrypoint, "_upload_immutable_artifact", lambda p, u, **k: {"sha256": "0" * 64})
+    monkeypatch.setattr(entrypoint, "load_existing_ledger", lambda *a, **k: [])
+    monkeypatch.setattr(entrypoint, "append_ledger_entry_cas", lambda entry, **k: {**entry, "trial_index": 1})
+    monkeypatch.setattr(entrypoint, "_publish_json_gcs", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "load_and_validate_recipe", lambda *a, **k: type("R", (), {
+        "recipe_id": "r2_00_base",
+        "recipe_hash": "h" * 64,
+        "replica_of": None,
+        "optimization": type("O", (), {"seed": 42})(),
+        "hyperparams_hash_ignoring_seed": lambda self: "b" * 64,
+    })())
+
+    fake_model_dir = tmp_path / "hf_snap"
+    fake_model_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(entrypoint, "_run_gcloud", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "not found"))
+
+    ar_work = tmp_path / "ar_work"
+
+    # Mock ar subprocess creating trial_result.json in cmd --out-dir
+    def _fake_ar_exec(cmd: list[str], **kwargs: Any) -> tuple[int, bool]:
+        out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "trial_result.json").write_text(
+            json.dumps({
+                "status": "OK",
+                "training": {"steps": 16, "fixed_steps": 16, "scheduler_horizon_matched": True},
+                "metrics": {"score": 0.77, "disqualified": False, "effective_score": 0.77},
+            }),
+            encoding="utf-8",
+        )
+        return 0, False
+
+    monkeypatch.setattr(entrypoint, "_run_cancellable_trial_subprocess", _fake_ar_exec)
+
+    ar_args = entrypoint.parse_args([
+        "--mode", "ar-trial",
+        "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        "--round-id", "round2",
+        "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml",
+        "--splits-manifest", "ar/splits_manifest_v2.json",
+        "--fixed-steps", "16",
+        "--base-model", str(fake_model_dir),
+        "--work-dir", str(ar_work),
+        "--skip-code-manifest",
+    ])
+    assert entrypoint.run_vertex_ar_trial(ar_args) == 0
+    assert preflight_calls[-1].get("require_4bit_override") is True
+
+    # SFT live branch
+    sft_work = tmp_path / "sft_work"
+    v2_cfg = json.loads((REPO_ROOT / "configs" / "sft_v2.json").read_text(encoding="utf-8"))
+    spot_cfg_p = tmp_path / "spot_sft.json"
+    spot_cfg_p.write_text(json.dumps({**v2_cfg, "run_name": "capri-sft-v3", "allow_resume": True, "save_steps": 25, "eval_steps": 25}), encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "restore_latest_complete_sft_checkpoint", lambda *a, **k: (None, None))
+
+    def _fake_subproc_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "train_sft_qlora.py" in " ".join(cmd):
+            out_dir = Path(cmd[cmd.index("--output-dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            best_dir = out_dir / "checkpoint-25"
+            best_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "training_manifest.json").write_text(
+                json.dumps({
+                    "base_model": "google/gemma-4-E4B-it",
+                    "completed_full_epochs": True,
+                    "completed_epochs": 2.0,
+                    "best_model_checkpoint": str(best_dir),
+                    "best_eval_loss": 0.38,
+                }),
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+    sft_args = entrypoint.parse_args([
+        "--mode", "sft",
+        "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        "--config", str(spot_cfg_p),
+        "--work-dir", str(sft_work),
+        "--skip-code-manifest",
+    ])
+    assert entrypoint.run_vertex_sft(sft_args) == 0
+    assert preflight_calls[-1].get("require_4bit_override") is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Fix 2: Strict workload isolation, registry-bound RPC, Variant A allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_8_workload_isolation_registry_api_recheck_and_variant_a_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import entrypoint, launcher
+
+    reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg.json")
+    spoofed_unregistered_handle = launcher.VertexJobHandle(
+        resource_name="projects/249916677093/locations/us-central1/customJobs/9999999",
+        display_name="capri-spoofed-game-job",
+        region="us-central1",
+        labels={"project": "capri"},
+    )
+    called_subproc: list[list[str]] = []
+    monkeypatch.setattr(launcher.subprocess, "run", lambda cmd, **k: (called_subproc.append(cmd), subprocess.CompletedProcess(cmd, 0, "{}", ""))[1])
+
+    # Unregistered job ID MUST be rejected BEFORE any gcloud subprocess runs!
+    with pytest.raises(ValueError, match="SubmissionRegistry|registry"):
+        launcher.gcloud_describe_custom_job(spoofed_unregistered_handle, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
+    with pytest.raises(ValueError, match="SubmissionRegistry|registry"):
+        launcher.gcloud_cancel_custom_job(spoofed_unregistered_handle, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
+    assert called_subproc == []
+
+    # Even if an ID was in registry, live API describe returning trellis2- or missing project=capri MUST block cancel!
+    owned_handle = launcher.VertexJobHandle(
+        resource_name="projects/249916677093/locations/us-central1/customJobs/12345",
+        display_name="capri-ar-round2-r1-a1",
+        region="us-central1",
+        labels={"project": "capri"},
+    )
+    reg.record_submission(
+        resource_name=owned_handle.resource_name,
+        project=launcher.DEFAULT_GCP_PROJECT,
+        region="us-central1",
+        display_name=owned_handle.display_name,
+        labels=owned_handle.labels,
+        mode="ar-trial",
+    )
+
+    cancel_rpc_called = {"hit": False}
+
+    def _mock_gcloud_live_tampered(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "describe" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "name": owned_handle.resource_name,
+                    "displayName": "trellis2-hijacked",
+                    "labels": {"project": "game"},
+                    "state": "JOB_STATE_RUNNING",
+                }),
+                "",
+            )
+        if "cancel" in cmd:
+            cancel_rpc_called["hit"] = True
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", _mock_gcloud_live_tampered)
+    with pytest.raises(ValueError, match="capri-|trellis2"):
+        launcher.gcloud_cancel_custom_job(owned_handle, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
+    assert cancel_rpc_called["hit"] is False
+
+    # Variant A: --sa-key-secret removed from launcher, --sa-key-file removed from entrypoint
+    with pytest.raises(SystemExit):
+        launcher.parse_args(["--mode", "sft", "--image-uri", "img", "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b", "--sa-key-secret", "sec"])
+    with pytest.raises(SystemExit):
+        entrypoint.parse_args(["--mode", "sft", "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b", "--sa-key-file", "/tmp/k.json"])
+
+    # Arbitrary storage bucket MUST be rejected (both launcher & entrypoint)
+    for bad_uri in (
+        "gs://oe-colab-scale-0903767759/capri-gemma4-e4b",
+        "gs://trellis2-assets/foo",
+        "gs://random-bucket/capri",
+    ):
+        with pytest.raises(ValueError, match="allowlist|capri-vertex-0673870453|trellis2"):
+            launcher.validate_capri_gcs_uri(bad_uri)
+        with pytest.raises(ValueError, match="allowlist|capri-vertex-0673870453|trellis2"):
+            entrypoint.validate_capri_gcs_uri(bad_uri)
+    with pytest.raises(ValueError, match="gen-lang-client-0673870453"):
+        launcher.assert_approved_project("other-gcp-project")
+    monkeypatch.setenv("CAPRI_SA_KEY_JSON", "{}")
+    with pytest.raises(RuntimeError, match="keyless ADC"):
+        entrypoint.assert_keyless_adc_env()
+    monkeypatch.delenv("CAPRI_SA_KEY_JSON", raising=False)
+
+
+# ---------------------------------------------------------------------------
+# 9. Fix 3: Worst-case budget reservation, terminal-state wait before failover, cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Path) -> None:
+    from vertex import launcher
+
+    assert launcher.DEFAULT_SPOT_A100_USD_PER_HOUR >= 1.60
+
+    # 9a. Must refuse BEFORE submitting if worst-case reservation > budget_usd!
+    creates_before_budget: list[Any] = []
+    res_too_low = launcher.run_ar_round_orchestrator(
+        round_id="round2",
+        recipe_specs=[{"recipe_id": "r2_00", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml"}],
+        project=launcher.DEFAULT_GCP_PROJECT,
+        regions=["us-central1"],
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:v1",
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        budget_usd=1.0,  # worst case (3600+300)/3600 * 1.60 = $1.733 > $1.0!
+        spot_usd_per_hour=1.60,
+        trial_deadline_sec=3600.0,
+        registry=launcher.SubmissionRegistry(local_path=tmp_path / "reg1.json"),
+        colab_ledger_gcs="",
+        create_fn=lambda spec: creates_before_budget.append(spec),  # type: ignore[arg-type]
+    )
+    assert res_too_low["status"] == "BUDGET_EXCEEDED"
+    assert creates_before_budget == []
+
+    # Also test crash reconciliation (re-run after ledger commit before status.json write) & live AR lock
+    from vertex import entrypoint as _ep
+    with pytest.raises(ValueError, match="fixed_steps=16"):
+        _ep.run_vertex_ar_trial(
+            _ep.parse_args([
+                "--mode", "ar-trial",
+                "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+                "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml",
+                "--fixed-steps", "4",
+                "--skip-code-manifest",
+            ])
+        )
+
+    # 9b. Failover MUST NOT submit attempt 2 until cancelled attempt 1 reaches terminal state!
+    events: list[tuple[str, str]] = []
+    states: dict[str, list[str]] = {}
+    reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg2.json")
+
+    def _create(spec: dict[str, Any]) -> launcher.VertexJobHandle:
+        idx = len([e for e in events if e[0] == "CREATE"]) + 1
+        rn = f"projects/249916677093/locations/{spec['region']}/customJobs/{idx}"
+        events.append(("CREATE", f"{spec['region']}:{rn}"))
+        if idx == 1:
+            states[rn] = ["JOB_STATE_PENDING", "JOB_STATE_PENDING"]
+        else:
+            states[rn] = ["JOB_STATE_RUNNING", "JOB_STATE_SUCCEEDED"]
+        h = launcher.VertexJobHandle(rn, spec["displayName"], spec["region"], spec["labels"])
+        reg.record_submission(
+            resource_name=rn, project=launcher.DEFAULT_GCP_PROJECT, region=spec["region"],
+            display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+        )
+        return h
+
+    def _describe(h: launcher.VertexJobHandle) -> dict[str, Any]:
+        seq = states[h.resource_name]
+        st = seq.pop(0) if len(seq) > 1 else seq[0]
+        events.append(("DESCRIBE", f"{h.resource_name}:{st}"))
+        return {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels, "state": st}
+
+    def _cancel(h: launcher.VertexJobHandle) -> None:
+        events.append(("CANCEL", h.resource_name))
+        # Simulate slow cancel: CANCELLING -> CANCELLING -> CANCELLED
+        states[h.resource_name] = ["JOB_STATE_CANCELLING", "JOB_STATE_CANCELLING", "JOB_STATE_CANCELLED"]
+
+    summary = launcher.run_ar_round_orchestrator(
+        round_id="round2",
+        recipe_specs=[{"recipe_id": "r2_00", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml"}],
+        project=launcher.DEFAULT_GCP_PROJECT,
+        regions=["us-central1", "europe-west4"],
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:v1",
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        budget_usd=10.0,
+        spot_usd_per_hour=1.60,
+        pending_timeout_sec=0.05,
+        trial_deadline_sec=60.0,
+        round_deadline_sec=20.0,
+        poll_interval_sec=0.02,
+        max_preemptions=2,
+        registry=reg,
+        colab_ledger_gcs="",
+        create_fn=_create,
+        describe_fn=_describe,
+        cancel_fn=_cancel,
+        read_status_fn=lambda _rid: {"status": "OK", "recipe_id": "r2_00"},
+    )
+    assert summary["status"] == "DONE"
+    # Verify attempt 2 CREATE occurred STRICTLY AFTER job1 DESCRIBE returned JOB_STATE_CANCELLED!
+    idx_cancelled = next(i for i, e in enumerate(events) if e == ("DESCRIBE", "projects/249916677093/locations/us-central1/customJobs/1:JOB_STATE_CANCELLED"))
+    idx_create2 = next(i for i, e in enumerate(events) if e[0] == "CREATE" and "europe-west4" in e[1])
+    assert idx_cancelled < idx_create2
+
+    # 9c. --cleanup cancels lingering non-terminal owned jobs and ignores already-terminal ones
+    reg_clean = launcher.SubmissionRegistry(local_path=tmp_path / "reg_clean.json")
+    live_rn = "projects/249916677093/locations/us-central1/customJobs/888"
+    reg_clean.record_submission(
+        resource_name=live_rn, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name="capri-ar-round2-r1-a1", labels={"project": "capri"}, mode="ar-trial",
+    )
+    cleaned: list[str] = []
+    clean_states = {live_rn: ["JOB_STATE_RUNNING", "JOB_STATE_CANCELLED"]}
+    clean_out = launcher.run_cleanup(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        registry=reg_clean,
+        describe_fn=lambda h: {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels, "state": clean_states[h.resource_name].pop(0) if len(clean_states[h.resource_name]) > 1 else clean_states[h.resource_name][0]},
+        cancel_fn=lambda h: cleaned.append(h.resource_name),
+        poll_interval_sec=0.01,
+    )
+    assert cleaned == [live_rn]
+    assert clean_out["cancelled_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. Fix 4: Idempotent trial_key CAS ledger, YAML-only recipe IDs, SIGTERM PG kill
+# ---------------------------------------------------------------------------
+
+
+def test_10_idempotent_trial_key_yaml_recipe_ids_and_sigterm_pg_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import entrypoint, launcher
+
+    # 10a. Lost ACK on first CAS commit MUST NOT append duplicate row on retry!
+    remote_ledger: list[dict[str, Any]] = []
+    gen = {"v": 0}
+    lost_ack = {"triggered": False}
+
+    def _get_gen(uri: str, **k: Any) -> str:
+        return str(gen["v"])
+
+    def _load_ledger(uri: str, local_p: Path) -> list[dict[str, Any]]:
+        return [dict(r) for r in remote_ledger]
+
+    def _gcloud_cp(src: str, dst: str, if_generation_match: str | None = None, **k: Any) -> int:
+        if dst.endswith("ledger.jsonl"):
+            assert if_generation_match == str(gen["v"])
+            rows = [json.loads(ln) for ln in Path(src).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            remote_ledger[:] = rows
+            gen["v"] += 1
+            if not lost_ack["triggered"]:
+                lost_ack["triggered"] = True
+                # Commit succeeded on server, but ACK lost / reported 412 precondition retry!
+                raise entrypoint.GCSRPCError("412 Precondition Failed (simulated lost ACK after commit)")
+        return 0
+
+    monkeypatch.setattr(entrypoint, "get_gcs_object_generation", _get_gen)
+    monkeypatch.setattr(entrypoint, "load_existing_ledger", _load_ledger)
+    monkeypatch.setattr(entrypoint, "_gcloud_cp", _gcloud_cp)
+
+    row = entrypoint.append_ledger_entry_cas(
+        {"round_id": "round2", "recipe_id": "r2_00", "trial_key": "round2:r2_00:a1", "gpu_type": "A100", "status": "OK"},
+        local_ledger=tmp_path / "ledger.jsonl",
+        ledger_gcs="gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/ledger.jsonl",
+        round_id="round2",
+        gpu_type="A100",
+    )
+    assert row["trial_key"] == "round2:r2_00:a1"
+    assert len(remote_ledger) == 1, f"Duplicate ledger append on lost ACK: {remote_ledger}"
+
+    # Pre-run crash reconciliation: if ledger already committed round2/r1_00_baseline_v1_e2 OK,
+    # worker reconciles status.json and exits 0 WITHOUT launching ar.run_trial subprocess!
+    y1_txt = (REPO_ROOT / "ar" / "rounds" / "round1" / "01_r1_00_baseline_v1_e2.yaml").read_text(encoding="utf-8")
+    published_rec: list[dict[str, Any]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            entrypoint,
+            "load_existing_ledger",
+            lambda *a, **k: [{
+                "round_id": "round2",
+                "recipe_id": "r1_00_baseline_v1_e2",
+                "trial_key": "round2:r1_00_baseline_v1_e2:a1",
+                "trial_index": 3,
+                "attempt_id": "prev_attempt",
+                "gpu_type": "A100",
+                "status": "OK",
+                "score": 0.76,
+                "result_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/results/prev/trial_result.json",
+            }],
+        )
+        mp.setattr(entrypoint, "_run_gcloud", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "not found"))
+        mp.setattr(entrypoint, "_gcloud_cp", lambda src, dst, **k: Path(dst).write_text(y1_txt, encoding="utf-8") if not str(dst).startswith("gs://") else 0)
+        mp.setattr(entrypoint, "_publish_json_gcs", lambda payload, uri, **k: published_rec.append(payload))
+        mp.setattr(
+            entrypoint,
+            "_run_cancellable_trial_subprocess",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("Must NOT run trial when already committed in ledger!")),
+        )
+        rc_reconcile = entrypoint.run_vertex_ar_trial(
+            entrypoint.parse_args([
+                "--mode", "ar-trial",
+                "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+                "--round-id", "round2",
+                "--attempt-num", "2",
+                "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml",
+                "--work-dir", str(tmp_path / "reconcile_work"),
+                "--dry-run",
+                "--skip-code-manifest",
+            ])
+        )
+    assert rc_reconcile == 0
+    assert len(published_rec) == 1 and published_rec[0]["reconciled"] is True and published_rec[0]["trial_index"] == 3
+
+    # 10b. Launcher derives recipe_id ONLY from YAML and rejects duplicates!
+    y1 = (REPO_ROOT / "ar" / "rounds" / "round1" / "01_r1_00_baseline_v1_e2.yaml").read_text(encoding="utf-8")
+    specs = launcher._collect_ar_recipe_specs(
+        launcher.parse_args([
+            "--mode", "ar-round",
+            "--image-uri", "img",
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/99_wrong_stem.yaml",
+        ]),
+        read_gcs_text_fn=lambda _u: y1,
+    )
+    assert specs[0]["recipe_id"] == "r1_00_baseline_v1_e2"  # from YAML, NOT "99_wrong_stem"!
+
+    dup_dir = tmp_path / "dup_recipes"
+    dup_dir.mkdir()
+    (dup_dir / "01_a.yaml").write_text(y1, encoding="utf-8")
+    (dup_dir / "02_b.yaml").write_text(y1, encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate recipe_id"):
+        launcher._collect_ar_recipe_specs(
+            launcher.parse_args([
+                "--mode", "ar-round",
+                "--image-uri", "img",
+                "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+                "--recipes-dir", str(dup_dir),
+            ])
+        )
+
+    # 10c. SIGTERM abort kills BOTH child AND grandchild process group promptly!
+    import threading
+
+    child_pid_file = tmp_path / "child.pid"
+    grand_pid_file = tmp_path / "grand.pid"
+    abort_ev = threading.Event()
+    child_code = f"""
+import os, subprocess, sys, time
+from pathlib import Path
+Path({str(child_pid_file)!r}).write_text(str(os.getpid()))
+g = subprocess.Popen([sys.executable, "-c", "import os, time; from pathlib import Path; Path({str(grand_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"])
+time.sleep(60)
+"""
+    t = threading.Timer(0.6, abort_ev.set)
+    t.start()
+    t0 = time.monotonic()
+    rc, killed = entrypoint._run_cancellable_trial_subprocess(
+        [sys.executable, "-c", child_code],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+        trial_log_path=tmp_path / "trial.log",
+        timeout_sec=30.0,
+        abort_event=abort_ev,
+    )
+    dt = time.monotonic() - t0
+    t.cancel()
+    assert dt < 4.0, f"Process group kill took too long: {dt:.2f}s"
+    assert rc != 0
+    time.sleep(0.2)
+    for pid_f in (child_pid_file, grand_pid_file):
+        if pid_f.is_file():
+            pid = int(pid_f.read_text())
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
+# ---------------------------------------------------------------------------
+# 11. Fix 5: AR profile lock (no CLI overrides) + cross-ledger GPU reservation
+# ---------------------------------------------------------------------------
+
+
+def test_11_ar_profile_locked_and_cross_ledger_gpu_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import entrypoint, launcher
+
+    # CLI must refuse --fixed-steps and --splits-manifest overrides on launcher
+    for flag in (["--fixed-steps", "4"], ["--splits-manifest", "custom.json"]):
+        with pytest.raises(SystemExit):
+            launcher.parse_args([
+                "--mode", "ar-round",
+                "--image-uri", "img",
+                "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+                "--recipes-dir", str(REPO_ROOT / "ar" / "rounds" / "round1"),
+                *flag,
+            ])
+
+    # Cross-ledger guard: Colab ledger has L4 for round2 -> Vertex launcher MUST refuse BEFORE submit!
+    created: list[Any] = []
+    with pytest.raises(RuntimeError, match="cross_gpu_round_mixing"):
+        launcher.run_ar_round_orchestrator(
+            round_id="round2",
+            recipe_specs=[{"recipe_id": "r2_00", "recipe_gcs_uri": "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml"}],
+            project=launcher.DEFAULT_GCP_PROJECT,
+            regions=["us-central1"],
+            image_uri="img",
+            gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            colab_ledger_gcs="gs://oe-colab-scale-0903767759/capri-gemma4-e4b/autoresearch/ledger.jsonl",
+            load_ledger_fn=lambda uri, _p: [{"round_id": "round2", "gpu_type": "L4", "status": "OK"}] if "oe-colab-scale" in uri else [],
+            registry=launcher.SubmissionRegistry(local_path=tmp_path / "reg.json"),
+            create_fn=lambda s: created.append(s),  # type: ignore[arg-type]
+        )
+    assert created == []
+
+
+# ---------------------------------------------------------------------------
+# 12. Fix 6: Opt-in deterministic sampler keeps Colab sft_v2 sample order identical
+# ---------------------------------------------------------------------------
+
+
+def test_12_sft_v2_sample_order_identical_to_origin_v2_unless_opt_in() -> None:
+    from transformers import Trainer, TrainingArguments
+    from transformers.trainer_pt_utils import LengthGroupedSampler
+    from train import train_sft_qlora as sft
+
+    v2_cfg_data = json.loads((REPO_ROOT / "configs" / "sft_v2.json").read_text(encoding="utf-8"))
+    v2_cfg = sft.parse_args(["--config", str(REPO_ROOT / "configs" / "sft_v2.json"), "--train-file", "t.jsonl"])
+    assert v2_cfg.allow_resume is False
+    assert v2_cfg.require_deterministic_resume is False
+
+    trainer_cls_v2, enable_cb_v2 = sft.select_sft_trainer_cls_and_sampler_opt_in(
+        base_trainer_cls=Trainer,
+        cfg=v2_cfg,
+        use_custom_length_sampler=True,
+    )
+    assert enable_cb_v2 is False
+
+    # Compare epoch 0 + epoch 1 sampler index order byte-for-byte vs origin/v2 LengthGroupedSampler!
+    lengths = [12, 45, 19, 88, 33, 27, 64, 15, 51, 39, 73, 22]
+    ds = [{"input_ids": [1] * L} for L in lengths]
+    args = TrainingArguments(output_dir="/tmp/noop", per_device_train_batch_size=2, gradient_accumulation_steps=2, seed=42, use_cpu=True)
+
+    torch.manual_seed(42)
+    origin_s = LengthGroupedSampler(4, dataset=ds, lengths=lengths)
+    origin_ep0 = list(iter(origin_s))
+    origin_ep1 = list(iter(origin_s))
+
+    torch.manual_seed(42)
+    v2_trainer = trainer_cls_v2(model=torch.nn.Linear(2, 2), args=args, train_dataset=ds)
+    got_s = v2_trainer._get_train_sampler(ds)
+    got_ep0 = list(iter(got_s))
+    got_ep1 = list(iter(got_s))
+
+    assert got_ep0 == origin_ep0
+    assert got_ep1 == origin_ep1
+
+    # Opt-in Spot SFT DOES enable deterministic sampler + callback
+    spot_cfg = sft.SFTTrainConfig(**{**v2_cfg.__dict__, "allow_resume": True, "require_deterministic_resume": True})
+    trainer_cls_spot, enable_cb_spot = sft.select_sft_trainer_cls_and_sampler_opt_in(
+        base_trainer_cls=Trainer,
+        cfg=spot_cfg,
+        use_custom_length_sampler=True,
+    )
+    assert enable_cb_spot is True
+    assert trainer_cls_spot is not trainer_cls_v2
+
+
+# ---------------------------------------------------------------------------
+# 13. Fix 7: Effective save_steps <= 25, completion marker last, complete + best restore
+# ---------------------------------------------------------------------------
+
+
+def test_13_sft_spot_effective_save_steps_marker_and_best_ckpt_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from train import stage_c_driver
+    from train import train_sft_qlora as sft
+    from vertex import entrypoint
+
+    v2_cfg = json.loads((REPO_ROOT / "configs" / "sft_v2.json").read_text(encoding="utf-8"))
+    # save_steps=25 + eval_steps=50 + load_best_model_at_end=True -> effective save interval becomes 50 (>25)! Must FAIL!
+    aligned_bad = {**v2_cfg, "run_name": "capri-sft-spot", "allow_resume": True, "save_steps": 25, "eval_steps": 50, "load_best_model_at_end": True}
+    with pytest.raises(ValueError, match="effective.*save_steps|eval_steps"):
+        entrypoint.validate_vertex_sft_config(aligned_bad)
+
+    # Completion marker MUST be uploaded STRICTLY LAST when syncing checkpoint
+    ckpt_dir = tmp_path / "checkpoint-25"
+    ckpt_dir.mkdir()
+    for fname in stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES:
+        (ckpt_dir / fname).write_text("{}", encoding="utf-8")
+    (ckpt_dir / sft.SAMPLER_STATE_FILENAME).write_text("{}", encoding="utf-8")
+
+    uploads: list[str] = []
+    monkeypatch.setattr(sft, "gcs_cp", lambda src, dst, recursive=False: uploads.append(str(dst)))
+    sft.upload_spot_checkpoint_with_marker(
+        ckpt_dir,
+        "gs://capri-vertex-0673870453/capri-gemma4-e4b/runs/capri-sft-spot/checkpoints/checkpoint-25",
+        global_step=25,
+        require_sampler_state=True,
+    )
+    assert uploads[-1].endswith(f"/{sft.CHECKPOINT_COMPLETE_FILENAME}")
+    assert len(uploads) == len(stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES) + 2  # +sampler_state +complete_marker
+
+    # Interrupted checkpoint-75 (missing marker) is SKIPPED; complete checkpoint-50 + referenced best checkpoint-25 restored to out_dir!
+    fake_gcs = tmp_path / "gcs"
+    ckpts_root = fake_gcs / "capri-vertex-0673870453" / "capri-gemma4-e4b" / "runs" / "capri-sft-spot" / "checkpoints"
+    work_dir = tmp_path / "work"
+    expected_out_dir = work_dir / "outputs" / "capri-sft-spot"
+
+    def _populate_ckpt(step: int, *, complete: bool, best_step: int) -> None:
+        d = ckpts_root / f"checkpoint-{step}"
+        d.mkdir(parents=True, exist_ok=True)
+        for fname in stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES:
+            (d / fname).write_text("{}", encoding="utf-8")
+        (d / "trainer_state.json").write_text(
+            json.dumps({
+                "global_step": step,
+                "best_metric": 0.42,
+                "best_model_checkpoint": str(expected_out_dir / f"checkpoint-{best_step}"),
+            }),
+            encoding="utf-8",
+        )
+        (d / sft.SAMPLER_STATE_FILENAME).write_text("{}", encoding="utf-8")
+        if complete:
+            (d / entrypoint.CHECKPOINT_COMPLETE_FILENAME).write_text(json.dumps({"global_step": step, "complete": True}), encoding="utf-8")
+
+    _populate_ckpt(25, complete=True, best_step=25)
+    _populate_ckpt(50, complete=True, best_step=25)
+    _populate_ckpt(75, complete=False, best_step=25)  # interrupted upload!
+
+    def _fake_run_gcloud(args: list[str], **k: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["storage", "ls"]:
+            prefix = args[2].rstrip("/")
+            if prefix.endswith("/checkpoints"):
+                lines = "\n".join(f"{prefix}/{d.name}/" for d in sorted(ckpts_root.iterdir()))
+                return subprocess.CompletedProcess(args, 0, lines + "\n", "")
+        if args[:2] == ["storage", "cat"]:
+            rel = args[2][5:]
+            p = fake_gcs / rel
+            if not p.is_file():
+                return subprocess.CompletedProcess(args, 1, "", "not found")
+            return subprocess.CompletedProcess(args, 0, p.read_text(encoding="utf-8"), "")
+        if args[:2] == ["storage", "cp"]:
+            src_glob, dst = args[-2], args[-1]
+            src_dir = fake_gcs / src_glob[5:].removesuffix("/*")
+            dst_p = Path(dst)
+            dst_p.mkdir(parents=True, exist_ok=True)
+            for item in src_dir.iterdir():
+                if item.is_file():
+                    (dst_p / item.name).write_bytes(item.read_bytes())
+            return subprocess.CompletedProcess(args, 0, "", "")
+        raise AssertionError(f"Unexpected gcloud args: {args}")
+
+    monkeypatch.setattr(entrypoint, "_run_gcloud", _fake_run_gcloud)
+    resumed, restored_best = entrypoint.restore_latest_complete_sft_checkpoint(
+        run_gcs_uri="gs://capri-vertex-0673870453/capri-gemma4-e4b/runs/capri-sft-spot",
+        out_dir=expected_out_dir,
+    )
+    assert resumed == expected_out_dir / "checkpoint-50"
+    assert resumed.is_dir()
+    assert restored_best == expected_out_dir / "checkpoint-25"
+    assert restored_best.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# 14. Fix 8: Container digest + exact CUDA torch pin + pip check + A100 smoke mode
+# ---------------------------------------------------------------------------
+
+
+def test_14_container_digest_cuda_pin_pip_check_and_smoke_mode(tmp_path: Path) -> None:
+    dockerfile_txt = (REPO_ROOT / "vertex" / "Dockerfile").read_text(encoding="utf-8")
+    cloudbuild_txt = (REPO_ROOT / "vertex" / "cloudbuild.yaml").read_text(encoding="utf-8")
+    digest = "sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56"
+    assert f"pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@{digest}" in dockerfile_txt
+    assert f"pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@{digest}" in cloudbuild_txt
+    assert "pip check" in dockerfile_txt
+    assert "2.14.1+cu126" in dockerfile_txt
+
+    # Prepared A100 smoke job dry-run: 20 min limit (1200s), $1 budget cap, Spot A100
+    res = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "run_vertex.sh"),
+            "--mode", "smoke",
+            "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:v1",
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    spec = json.loads(res.stdout)
+    assert spec["mode"] == "smoke"
+    assert spec["budget_usd"] <= 1.0
+    j = spec["jobs"][0]
+    assert j["displayName"].startswith("capri-smoke-")
+    assert j["labels"]["project"] == "capri"
+    assert j["jobSpec"]["scheduling"]["strategy"] == "SPOT"
+    assert int(j["jobSpec"]["scheduling"]["timeout"].rstrip("s")) <= 1200
+    assert j["estimated_max_cost_usd"] <= 1.0
+

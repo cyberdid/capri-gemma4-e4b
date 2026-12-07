@@ -10,11 +10,14 @@
 # Build (local Docker):
 #   docker build -f vertex/Dockerfile -t us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer:<git_sha> .
 
-# Verified official Docker Hub tags for torch==2.14.1 (linux/amd64):
-# - pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime (default: widest Vertex AI A100 host-driver compat)
-# - pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime (optional override via --build-arg BASE_IMAGE=...)
-ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime
+# Verified official Docker Hub manifest digest for torch==2.14.1+cu126 (linux/amd64):
+# - pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56
+ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56
+ARG EXPECTED_TORCH_BUILD="2.14.1+cu126"
+ARG EXPECTED_CUDA_VERSION="12.6"
 FROM ${BASE_IMAGE}
+ARG EXPECTED_TORCH_BUILD
+ARG EXPECTED_CUDA_VERSION
 
 LABEL project="capri"
 LABEL org.opencontainers.image.title="capri-gemma4-e4b-vertex-trainer"
@@ -62,12 +65,18 @@ RUN python3 -m pip install --no-cache-dir \
       "pyyaml==6.0.4" \
       "packaging==26.4"
 
-# Verify torch + exact pinned package versions at image build time (fail-closed)
-RUN python3 - <<'PY'
+# Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (fail-closed)
+RUN python3 -m pip check && python3 - <<'PY'
 import importlib.metadata as md
+import os
 import torch
 
-assert torch.__version__.startswith("2.14.1"), f"Unexpected torch version: {torch.__version__}"
+exp_torch = os.environ.get("EXPECTED_TORCH_BUILD", "2.14.1+cu126")
+exp_cuda = os.environ.get("EXPECTED_CUDA_VERSION", "12.6")
+assert torch.__version__ == exp_torch, f"Unexpected torch build string: {torch.__version__!r} (expected {exp_torch!r})"
+assert str(getattr(torch.version, "cuda", "")) == exp_cuda, (
+    f"Unexpected torch.version.cuda: {getattr(torch.version, 'cuda', None)!r} (expected {exp_cuda!r})"
+)
 expected = {
     "transformers": "5.19.0",
     "huggingface-hub": "2.5.0",
@@ -85,7 +94,7 @@ expected = {
 for pkg, exp_ver in expected.items():
     got = md.version(pkg)
     assert got == exp_ver, f"Pinned package mismatch for {pkg}: expected {exp_ver}, got {got}"
-print("[DOCKER_BUILD_OK] All pinned ML packages verified:", len(expected))
+print(f"[DOCKER_BUILD_OK] pip check clean; torch={torch.__version__} cuda={torch.version.cuda}; {len(expected)} pinned ML packages verified.")
 PY
 
 WORKDIR /workspace/capri-gemma4-e4b

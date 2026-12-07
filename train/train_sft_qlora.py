@@ -378,6 +378,10 @@ def parse_args(argv: Sequence[str] | None = None) -> SFTTrainConfig:
         raise ValueError(
             f"Config {pre_args.config!r} forbids resume (allow_resume=false); refusing --resume-from-checkpoint={resume_ckpt!r}."
         )
+    if bool(args.require_deterministic_resume) and not cfg_allow_resume:
+        raise ValueError(
+            "require_deterministic_resume=true requires allow_resume=true."
+        )
     no_reduce_max_steps = bool(args.no_reduce_max_steps) or bool(resume_ckpt) or cfg_require_full_epochs
     model_rev_raw = str(args.model_revision).strip() if args.model_revision else None
     model_rev = model_rev_raw or None
@@ -2270,6 +2274,8 @@ def run_dry_run(cfg: SFTTrainConfig) -> dict[str, Any]:
 
 SAMPLER_STATE_FILENAME = "capri_sampler_state.json"
 SAMPLER_STATE_VERSION = "deterministic_epoch_v1"
+CHECKPOINT_COMPLETE_FILENAME = "_CAPRI_CKPT_COMPLETE.json"
+CHECKPOINT_COMPLETE_VERSION = "capri_spot_ckpt_complete_v1"
 
 
 def _epoch_sampler_seed(base_seed: int, epoch: int) -> int:
@@ -2571,6 +2577,117 @@ def get_deterministic_resumable_trainer_cls(base_trainer_cls: type | None = None
 
         base_trainer_cls = Trainer
     return _build_deterministic_resumable_trainer_cls(base_trainer_cls)
+
+
+def compute_effective_save_steps(
+    save_steps: int,
+    eval_steps: int | None,
+    *,
+    load_best_model_at_end: bool,
+    has_eval_dataset: bool,
+) -> int:
+    """Return effective ``save_steps`` after ``load_best_model_at_end`` alignment."""
+    eff_save_steps = int(save_steps)
+    use_best = bool(has_eval_dataset and load_best_model_at_end)
+    if (
+        use_best
+        and eval_steps is not None
+        and int(eval_steps) > 0
+        and (eff_save_steps % int(eval_steps) != 0)
+    ):
+        eff_save_steps = int(eval_steps)
+    return eff_save_steps
+
+
+def select_sft_trainer_cls_and_sampler_opt_in(
+    *,
+    base_trainer_cls: type,
+    cfg: SFTTrainConfig,
+    use_custom_length_sampler: bool,
+) -> tuple[type, bool]:
+    """Select Trainer subclass and opt-in deterministic sampler flag.
+
+    Preserves exact ``origin/v2`` Colab sampling order whenever deterministic Spot
+    resume is NOT explicitly opted into.
+    """
+    opt_in = bool(cfg.require_deterministic_resume and cfg.allow_resume)
+    if opt_in:
+        return _build_deterministic_resumable_trainer_cls(base_trainer_cls), True
+    if use_custom_length_sampler:
+        from transformers.trainer_pt_utils import LengthGroupedSampler
+
+        class _LengthGroupedSFTTrainer(base_trainer_cls):
+            def _get_train_sampler(self, train_dataset: Any = None) -> Any:
+                ds = self.train_dataset if train_dataset is None else train_dataset
+                if ds is None:
+                    return None
+                lengths = [len(ds[i]["input_ids"]) for i in range(len(ds))]
+                return LengthGroupedSampler(
+                    self.args.train_batch_size * self.args.gradient_accumulation_steps,
+                    dataset=ds,
+                    lengths=lengths,
+                )
+
+        return _LengthGroupedSFTTrainer, False
+    return base_trainer_cls, False
+
+
+def _sha256_file_local(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def upload_spot_checkpoint_with_marker(
+    ckpt_dir: Path,
+    dest_uri: str,
+    *,
+    global_step: int,
+    require_sampler_state: bool = False,
+) -> Path:
+    """Upload all checkpoint files first, then publish completion marker strictly LAST."""
+    base_dest = dest_uri.rstrip("/")
+    marker_path = ckpt_dir / CHECKPOINT_COMPLETE_FILENAME
+    if require_sampler_state:
+        required = list(REQUIRED_RESUME_CHECKPOINT_FILES) + [SAMPLER_STATE_FILENAME]
+        missing = [f for f in required if not (ckpt_dir / f).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"Cannot mark Spot checkpoint {ckpt_dir} complete; missing files: {', '.join(missing)}"
+            )
+
+    files_sha256: dict[str, str] = {}
+
+    def _upload_tree(cur_dir: Path, cur_dest: str, rel_prefix: str) -> None:
+        for entry in sorted(cur_dir.iterdir()):
+            if entry.name == CHECKPOINT_COMPLETE_FILENAME:
+                continue
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            if entry.is_dir():
+                _upload_tree(entry, f"{cur_dest}/{entry.name}", rel)
+            else:
+                files_sha256[rel] = _sha256_file_local(entry)
+                gcs_cp(str(entry), f"{cur_dest}/{entry.name}", recursive=False)
+
+    _upload_tree(ckpt_dir, base_dest, "")
+    payload = {
+        "marker_version": CHECKPOINT_COMPLETE_VERSION,
+        "global_step": int(global_step),
+        "checkpoint_name": ckpt_dir.name,
+        "has_sampler_state": bool((ckpt_dir / SAMPLER_STATE_FILENAME).is_file()),
+        "files_sha256": files_sha256,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    marker_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    gcs_cp(str(marker_path), f"{base_dest}/{CHECKPOINT_COMPLETE_FILENAME}", recursive=False)
+    return marker_path
 
 
 def build_sft_training_kwargs(
@@ -3061,27 +3178,30 @@ def run_training(cfg: SFTTrainConfig) -> Path:
     if val_path:
         eval_dataset, eval_mask_stats = _build_dataset(val_path, "val", log_preview=False)
 
-    train_lengths = [len(train_dataset[i]["input_ids"]) for i in range(len(train_dataset))]
-    sampler_mega_bs = max(1, int(eff_bs) * int(eff_ga))
-    if resume_ckpt_path is not None and cfg.require_deterministic_resume:
-        verify_resumable_sampler_checkpoint(
-            resume_ckpt_path,
-            expected_seed=cfg.seed,
-            expected_group_by_length=eff_group_by_len,
-            expected_dataset_len=len(train_dataset),
-            lengths=train_lengths,
-            mega_batch_size=sampler_mega_bs,
+    use_deterministic_sampler = bool(cfg.require_deterministic_resume and cfg.allow_resume)
+    callbacks: list[Any] = []
+    if use_deterministic_sampler:
+        train_lengths = [len(train_dataset[i]["input_ids"]) for i in range(len(train_dataset))]
+        sampler_mega_bs = max(1, int(eff_bs) * int(eff_ga))
+        if resume_ckpt_path is not None:
+            verify_resumable_sampler_checkpoint(
+                resume_ckpt_path,
+                expected_seed=cfg.seed,
+                expected_group_by_length=eff_group_by_len,
+                expected_dataset_len=len(train_dataset),
+                lengths=train_lengths,
+                mega_batch_size=sampler_mega_bs,
+            )
+        callbacks.append(
+            DeterministicSamplerCheckpointCallback(
+                seed=cfg.seed,
+                group_by_length=eff_group_by_len,
+                dataset_len=len(train_dataset),
+                lengths=train_lengths,
+                mega_batch_size=sampler_mega_bs,
+            )
         )
 
-    callbacks: list[Any] = [
-        DeterministicSamplerCheckpointCallback(
-            seed=cfg.seed,
-            group_by_length=eff_group_by_len,
-            dataset_len=len(train_dataset),
-            lengths=train_lengths,
-            mega_batch_size=sampler_mega_bs,
-        )
-    ]
     if cfg.gcs_uri:
         gcs_ckpt_uri = f"{cfg.gcs_uri}/checkpoints"
 
@@ -3091,20 +3211,37 @@ def run_training(cfg: SFTTrainConfig) -> Path:
                 if ckpt_dir.exists():
                     dest_uri = f"{gcs_ckpt_uri}/{ckpt_dir.name}"
                     print(f"[GCS] Syncing {ckpt_dir} -> {dest_uri}/")
-                    gcs_upload_dir_contents(ckpt_dir, dest_uri)
+                    if use_deterministic_sampler:
+                        upload_spot_checkpoint_with_marker(
+                            ckpt_dir,
+                            dest_uri,
+                            global_step=int(state.global_step),
+                            require_sampler_state=True,
+                        )
+                    else:
+                        gcs_upload_dir_contents(ckpt_dir, dest_uri)
 
         callbacks.append(GCSSyncCallback())
 
     use_best = bool(eval_dataset is not None and cfg.load_best_model_at_end)
     eff_eval_steps = cfg.eval_steps if eval_dataset is not None else None
-    eff_save_steps = cfg.save_steps
-    if use_best and eff_eval_steps is not None and (eff_save_steps % eff_eval_steps != 0):
+    eff_save_steps = compute_effective_save_steps(
+        cfg.save_steps,
+        eff_eval_steps,
+        load_best_model_at_end=cfg.load_best_model_at_end,
+        has_eval_dataset=eval_dataset is not None,
+    )
+    if eff_save_steps != cfg.save_steps:
         print(
-            f"[WARN] save_steps ({eff_save_steps}) is not a multiple of eval_steps ({eff_eval_steps}) "
-            f"with load_best_model_at_end=True; aligning save_steps={eff_eval_steps}.",
+            f"[WARN] save_steps ({cfg.save_steps}) is not a multiple of eval_steps ({eff_eval_steps}) "
+            f"with load_best_model_at_end=True; aligning save_steps={eff_save_steps}.",
             flush=True,
         )
-        eff_save_steps = eff_eval_steps
+    if use_deterministic_sampler and eff_save_steps > 25:
+        raise ValueError(
+            f"Spot deterministic SFT requires effective save_steps <= 25, got {eff_save_steps} "
+            f"(save_steps={cfg.save_steps}, eval_steps={eff_eval_steps}, load_best_model_at_end={use_best})."
+        )
 
     steps_per_epoch = max(1, math.ceil(len(train_dataset) / max(1, eff_bs * eff_ga)))
     planned_total_steps = (
@@ -3199,7 +3336,19 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         else _make_gemma4_fallback_collator(tokenizer)
     )
 
-    trainer_cls = _build_deterministic_resumable_trainer_cls(SFTTrainer)
+    trainer_cls, det_enabled = select_sft_trainer_cls_and_sampler_opt_in(
+        base_trainer_cls=SFTTrainer,
+        cfg=cfg,
+        use_custom_length_sampler=use_custom_length_sampler,
+    )
+    trainer_extra_kwargs: dict[str, Any] = (
+        {
+            "capri_sampler_seed": cfg.seed,
+            "capri_group_by_length": eff_group_by_len,
+        }
+        if det_enabled
+        else {}
+    )
 
     trainer = trainer_cls(
         model=model,
@@ -3210,8 +3359,7 @@ def run_training(cfg: SFTTrainConfig) -> Path:
         processing_class=tokenizer,
         data_collator=collator,
         callbacks=callbacks,
-        capri_sampler_seed=cfg.seed,
-        capri_group_by_length=eff_group_by_len,
+        **trainer_extra_kwargs,
     )
 
     lora_module_paths = sorted(
