@@ -783,6 +783,7 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
         poll_interval_sec=0.05,
         max_preemptions=2,
         max_parallel=2,
+        min_comparable_results=2,
         registry=reg_6b,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
@@ -836,6 +837,7 @@ def test_6_launcher_pending_failover_preemption_retry_budget_and_capri_isolation
         poll_interval_sec=0.02,
         max_preemptions=1,
         max_parallel=1,
+        min_comparable_results=1,
         registry=reg_6c,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
@@ -1041,6 +1043,18 @@ def test_8_workload_isolation_registry_api_recheck_and_variant_a_allowlist(
     cancel_rpc_called = {"hit": False}
 
     def _mock_gcloud_live_tampered(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps([{
+                    "name": owned_handle.resource_name,
+                    "displayName": "trellis2-hijacked",
+                    "labels": {"project": "game", "capri_request_id": "req-t8"},
+                    "state": "JOB_STATE_RUNNING",
+                }]),
+                "",
+            )
         if "describe" in cmd:
             return subprocess.CompletedProcess(
                 cmd,
@@ -1128,6 +1142,7 @@ def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Pat
         spot_usd_per_hour=2.50,
         trial_deadline_sec=3600.0,
         poll_interval_sec=0.01,
+        min_comparable_results=1,
         registry=reg_9a,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
@@ -1209,6 +1224,7 @@ def test_9_budget_reservation_terminal_before_failover_and_cleanup(tmp_path: Pat
         round_deadline_sec=20.0,
         poll_interval_sec=0.02,
         max_preemptions=2,
+        min_comparable_results=1,
         registry=reg,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
@@ -1750,13 +1766,22 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
         launcher.subprocess,
         "run",
         lambda cmd, **k: subprocess.CompletedProcess(
-            cmd, 0, json.dumps({
+            cmd,
+            0,
+            json.dumps([{
                 "name": rn,
                 "displayName": "capri-ar-vx_round2-r2_00-a1",
-                "labels": {"project": "capri"},
+                "labels": {"project": "capri", "capri_request_id": "req-abc123"},
                 "state": "JOB_STATE_RUNNING",
                 "jobSpec": {"serviceAccount": "249916677093-compute@developer.gserviceaccount.com"},
-            }), ""
+            }]) if "list" in cmd else json.dumps({
+                "name": rn,
+                "displayName": "capri-ar-vx_round2-r2_00-a1",
+                "labels": {"project": "capri", "capri_request_id": "req-abc123"},
+                "state": "JOB_STATE_RUNNING",
+                "jobSpec": {"serviceAccount": "249916677093-compute@developer.gserviceaccount.com"},
+            }),
+            "",
         ),
     )
     ok_payload = launcher.gcloud_describe_custom_job(h, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
@@ -1766,7 +1791,17 @@ def test_15_dedicated_worker_sa_append_only_registry_and_api_reread_on_describe(
         launcher.subprocess,
         "run",
         lambda cmd, **k: subprocess.CompletedProcess(
-            cmd, 0, json.dumps({"name": rn, "displayName": "capri-ar-vx_round2-r2_00-a1", "labels": {"project": "wrong"}, "state": "JOB_STATE_RUNNING"}), ""
+            cmd,
+            0,
+            json.dumps([{
+                "name": rn,
+                "displayName": "capri-ar-vx_round2-r2_00-a1",
+                "labels": {"project": "wrong", "capri_request_id": "req-abc123"},
+                "state": "JOB_STATE_RUNNING",
+            }]) if "list" in cmd else json.dumps({
+                "name": rn, "displayName": "capri-ar-vx_round2-r2_00-a1", "labels": {"project": "wrong"}, "state": "JOB_STATE_RUNNING"
+            }),
+            "",
         ),
     )
     with pytest.raises(ValueError, match="project=capri"):
@@ -1842,6 +1877,7 @@ def test_16_rate_floor_precreate_intent_api_timestamps_cost_and_watchdog(
         trial_deadline_sec=600.0,
         poll_interval_sec=0.02,
         max_preemptions=2,
+        min_comparable_results=1,
         registry=reg,
         colab_ledger_gcs="",
         reserve_round_gpu_fn=lambda **k: None,
@@ -2152,6 +2188,15 @@ def test_19_sft_final_adapter_manifest_export_only_recovery_and_strict_hash_mani
     def _fake_gcloud_export_rec(args: list[str], **k: Any) -> subprocess.CompletedProcess[str]:
         if args[:2] == ["storage", "cat"] and args[2].endswith("/adapter/training_manifest.json"):
             return subprocess.CompletedProcess(args, 0, (adapter_gcs_src / "training_manifest.json").read_text(), "")
+        if args[:2] == ["storage", "cat"] and "/checkpoints/checkpoint-244/" in args[2]:
+            files_sha = {fn: hashlib.sha256(b"{}").hexdigest() for fn in list(stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES) + [sft.SAMPLER_STATE_FILENAME]}
+            return subprocess.CompletedProcess(args, 0, json.dumps({"global_step": 244, "files_sha256": files_sha}), "")
+        if args[:2] == ["storage", "cp"] and "/checkpoints/checkpoint-244/*" in args[-2]:
+            dst = Path(args[-1])
+            dst.mkdir(parents=True, exist_ok=True)
+            for fn in list(stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES) + [sft.SAMPLER_STATE_FILENAME]:
+                (dst / fn).write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["storage", "cp"] and "/adapter/*" in args[-2]:
             dst = Path(args[-1])
             dst.mkdir(parents=True, exist_ok=True)
@@ -2239,3 +2284,556 @@ def test_20_sft_verifies_tokenizer_hashes_and_launcher_requires_verified_smoke_d
     assert ok_smoke["status"] == "OK"
 
 
+
+
+# ---------------------------------------------------------------------------
+# 21. VERTEX3 Fix 1: Server-filtered match (project=capri & capri_request_id) before describe/cancel
+# ---------------------------------------------------------------------------
+
+
+def test_21_server_filtered_match_before_describe_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import launcher
+
+    reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg_21.jsonl")
+    rn = "projects/249916677093/locations/us-central1/customJobs/701"
+    dn = "capri-ar-vx_round2-r1-a1"
+    req_id = "req-real-701"
+    labels = {"project": "capri", "capri_request_id": req_id}
+    reg.record_intent(
+        request_id=req_id, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name=dn, labels=labels, mode="ar-trial", reserved_usd=2.5, max_runtime_sec=3600,
+    )
+    reg.record_submission(
+        request_id=req_id, resource_name=rn, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name=dn, labels=labels, mode="ar-trial", reserved_usd=2.5, max_runtime_sec=3600,
+    )
+    h = launcher.VertexJobHandle(rn, dn, "us-central1", labels)
+
+    rpc_calls: list[list[str]] = []
+
+    def _mock_list_mismatch(cmd: list[str], **k: Any) -> subprocess.CompletedProcess[str]:
+        rpc_calls.append(cmd)
+        if "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps([{"name": rn, "displayName": dn, "labels": {"project": "capri", "capri_request_id": "req-WRONG"}}]), ""
+            )
+        raise AssertionError(f"describe/cancel MUST NOT execute after server-filtered mismatch: {cmd}")
+
+    monkeypatch.setattr(launcher.subprocess, "run", _mock_list_mismatch)
+    with pytest.raises(ValueError, match="capri_request_id|server-filtered"):
+        launcher.gcloud_describe_custom_job(h, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
+    assert any("list" in c and any("labels.capri_request_id=" in a for a in c) for c in rpc_calls)
+    assert not any("describe" in c for c in rpc_calls)
+
+    with pytest.raises(ValueError, match="capri_request_id|server-filtered"):
+        launcher.gcloud_cancel_custom_job(h, project=launcher.DEFAULT_GCP_PROJECT, registry=reg)
+    assert not any("cancel" in c for c in rpc_calls)
+
+    # Even if list matches AND describe mock returns mismatched capri_request_id, cancel MUST NOT run!
+    cancel_hit = {"hit": False}
+
+    def _mock_list_ok_cancel_guard(cmd: list[str], **k: Any) -> subprocess.CompletedProcess[str]:
+        if "cancel" in cmd:
+            cancel_hit["hit"] = True
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", _mock_list_ok_cancel_guard)
+    with pytest.raises(ValueError, match="capri_request_id"):
+        launcher.gcloud_cancel_custom_job(
+            h,
+            project=launcher.DEFAULT_GCP_PROJECT,
+            registry=reg,
+            list_by_request_id_fn=lambda **_k: [{
+                "name": rn, "displayName": dn, "labels": {"project": "capri", "capri_request_id": req_id}, "state": "JOB_STATE_RUNNING",
+            }],
+            describe_fn=lambda _h: {
+                "name": rn, "displayName": dn, "labels": {"project": "capri", "capri_request_id": "req-TAMPERED"}, "state": "JOB_STATE_RUNNING",
+            },
+        )
+    assert cancel_hit["hit"] is False
+
+
+# ---------------------------------------------------------------------------
+# 22. VERTEX3 Fix 2: GCS CAS registry, open ambiguous intents, persistent idle/transient watchdog
+# ---------------------------------------------------------------------------
+
+
+def test_22_cas_registry_open_ambiguous_intent_and_persistent_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from vertex import launcher
+
+    # 22a. Concurrent writer CAS merge on GCS registry (if_generation_match + retry on 412)
+    remote_blob = {"text": json.dumps({
+        "schema_version": 2, "event_id": "ev-remote-1", "event_type": "ROUND_TERMINAL",
+        "round_id": "vx_other", "status": "DONE", "launcher_exited": True, "timestamp_utc": "2026-12-07T08:00:00Z",
+    }) + "\n", "gen": 1}
+    cas_attempts = {"n": 0}
+
+    def _fake_get_gen(_uri: str) -> str:
+        return str(remote_blob["gen"])
+
+    def _fake_cat(_uri: str) -> str:
+        return remote_blob["text"]
+
+    def _fake_cp_cas(src: str, dst: str, *, if_generation_match: str | None = None, **_k: Any) -> int:
+        assert if_generation_match is not None
+        cas_attempts["n"] += 1
+        if cas_attempts["n"] == 1:
+            # Simulate concurrent writer bumping generation from 1 -> 2 right before our upload!
+            remote_blob["text"] += json.dumps({
+                "schema_version": 2, "event_id": "ev-concurrent-2", "event_type": "CREATE_NOT_FOUND",
+                "request_id": "req-concurrent", "timestamp_utc": "2026-12-07T08:00:01Z",
+            }) + "\n"
+            remote_blob["gen"] = 2
+            raise launcher.GCSRPCError("412 PreconditionFailed")
+        assert if_generation_match == "2"
+        remote_blob["text"] = Path(src).read_text(encoding="utf-8")
+        remote_blob["gen"] += 1
+        return 0
+
+    reg_cas = launcher.SubmissionRegistry(
+        local_path=tmp_path / "reg_cas.jsonl",
+        gcs_uri="gs://capri-vertex-0673870453/capri-gemma4-e4b/vertex_registry/submissions.jsonl",
+        get_gcs_gen_fn=_fake_get_gen,
+        read_gcs_text_fn=_fake_cat,
+        upload_gcs_cas_fn=_fake_cp_cas,
+    )
+    reg_cas.record_intent(
+        request_id="req-cas-1", project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name="capri-ar-vx_round2-r1-a1", labels={"project": "capri", "capri_request_id": "req-cas-1"},
+        mode="ar-trial", reserved_usd=2.5, max_runtime_sec=3600, round_id="vx_round2",
+    )
+    assert cas_attempts["n"] == 2
+    saved_ids = {json.loads(ln)["event_id"] for ln in remote_blob["text"].splitlines() if ln.strip()}
+    assert {"ev-remote-1", "ev-concurrent-2"}.issubset(saved_ids)
+    assert "req-cas-1" in reg_cas.intents
+
+    # If GCS CAS intent persistence fails before create, gcloud_create_custom_job MUST fail BEFORE create!
+    create_called = {"hit": False}
+    reg_fail_cas = launcher.SubmissionRegistry(
+        local_path=tmp_path / "reg_fail.jsonl",
+        gcs_uri="gs://capri-vertex-0673870453/capri-gemma4-e4b/vertex_registry/fail.jsonl",
+        get_gcs_gen_fn=lambda _u: "0",
+        read_gcs_text_fn=lambda _u: None,
+        upload_gcs_cas_fn=lambda *a, **k: (_ for _ in ()).throw(launcher.GCSRPCError("503 unavailable")),
+    )
+    spec_fail = launcher.build_ar_trial_job_spec(
+        project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        round_id="vx_round2", recipe_id="r2_00",
+        recipe_gcs_uri="gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01.yaml",
+    )
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: (create_called.update(hit=True), subprocess.CompletedProcess([], 0, "", ""))[1])
+    with pytest.raises(launcher.GCSRPCError):
+        launcher.gcloud_create_custom_job(spec_fail, registry=reg_fail_cas)
+    assert create_called["hit"] is False
+
+    # 22b. Ambiguous INTENT stays OPEN across empty lookups before max_runtime_sec + grace!
+    reg_amb = launcher.SubmissionRegistry(local_path=tmp_path / "reg_amb.jsonl")
+    reg_amb.record_intent(
+        request_id="req-amb-1", project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name="capri-ar-vx_round2-r1-a1", labels={"project": "capri", "capri_request_id": "req-amb-1"},
+        mode="ar-trial", reserved_usd=2.5, max_runtime_sec=600, round_id="vx_round2",
+    )
+    created_t = launcher._parse_iso_utc(reg_amb.intents["req-amb-1"]["created_utc"])
+    assert created_t is not None
+    # Before timeout + grace (created + 30s): empty list keeps intent open!
+    r1 = launcher.reconcile_pending_intents(
+        registry=reg_amb, list_by_request_id_fn=lambda **_k: [],
+        now_utc_fn=lambda: created_t + 30.0, intent_expiry_grace_sec=600.0,
+    )
+    assert r1["still_pending"] == 1 and r1["not_found"] == 0
+    assert len(reg_amb.list_pending_intents()) == 1
+    # Past timeout + grace (created + 1300s): clean empty list closes intent!
+    r2 = launcher.reconcile_pending_intents(
+        registry=reg_amb, list_by_request_id_fn=lambda **_k: [],
+        now_utc_fn=lambda: created_t + 1300.0, intent_expiry_grace_sec=600.0,
+    )
+    assert r2["not_found"] == 1 and len(reg_amb.list_pending_intents()) == 0
+
+    # 22c. Watchdog persists through idle iterations AND transient errors until explicit stop!
+    reg_idle = launcher.SubmissionRegistry(local_path=tmp_path / "reg_idle.jsonl")
+    stop_ev = threading.Event()
+    polls = {"n": 0}
+
+    def _lister_flaky(**_k: Any) -> list[dict[str, Any]]:
+        polls["n"] += 1
+        if polls["n"] == 2:
+            raise RuntimeError("transient RPC timeout")
+        if polls["n"] >= 3:
+            stop_ev.set()
+        return []
+
+    # Add an ambiguous intent so lister is invoked cleanly across idle loops, then check 3+ iterations!
+    reg_idle.record_intent(
+        request_id="req-idle-1", project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name="capri-ar-vx_round2-r1-a1", labels={"project": "capri", "capri_request_id": "req-idle-1"},
+        mode="ar-trial", reserved_usd=2.5, max_runtime_sec=600, round_id="vx_round2",
+    )
+    # Also test pure idle (0 active, 0 intents) stays running until stop_ev!
+    idle_empty = launcher.SubmissionRegistry(local_path=tmp_path / "reg_idle_empty.jsonl")
+    stop_idle = threading.Event()
+    sleep_calls = {"n": 0}
+
+    def _sleep_idle(_s: float) -> None:
+        sleep_calls["n"] += 1
+        if sleep_calls["n"] >= 3:
+            stop_idle.set()
+
+    wd_idle_res = launcher.run_watchdog(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        registry=idle_empty,
+        once=False,
+        stop_event=stop_idle,
+        sleep_fn=_sleep_idle,
+    )
+    assert wd_idle_res["iterations"] == 3  # 3 idle passes + 3 sleeps -> stops on stop_event!
+
+    # Test watchdog surviving outer transient RPC/GCS exception (e.g. during sync_from_gcs) without exiting!
+    sync_calls = {"n": 0}
+    orig_sync = reg_idle.sync_from_gcs
+
+    def _flaky_sync(**k: Any) -> None:
+        sync_calls["n"] += 1
+        if sync_calls["n"] == 1:
+            raise RuntimeError("transient GCS error")
+        orig_sync(**k)
+        if sync_calls["n"] >= 3:
+            stop_ev.set()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(reg_idle, "sync_from_gcs", _flaky_sync)
+        wd_err_res = launcher.run_watchdog(
+            project=launcher.DEFAULT_GCP_PROJECT,
+            registry=reg_idle,
+            once=False,
+            stop_event=stop_ev,
+            list_by_request_id_fn=_lister_flaky,
+            sleep_fn=lambda _s: None,
+        )
+    assert wd_err_res["transient_errors"] >= 1 and wd_err_res["iterations"] >= 3
+
+
+# ---------------------------------------------------------------------------
+# 23. VERTEX3 Fix 4: Attempt-local failed status (never clobber winner) & versioned #generation recipe download
+# ---------------------------------------------------------------------------
+
+
+def test_23_ar_failed_attempt_status_attempt_local_and_versioned_recipe_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from train import stage_c_driver
+    from vertex import entrypoint
+
+    y1_bytes = (REPO_ROOT / "ar" / "rounds" / "round1" / "01_r1_00_baseline_v1_e2.yaml").read_bytes()
+    y1_sha = hashlib.sha256(y1_bytes).hexdigest()
+    copied_srcs: list[str] = []
+    published_uris: list[str] = []
+
+    monkeypatch.setattr(stage_c_driver, "run_cuda_preflight", lambda **k: {"gpu_name": "NVIDIA A100"})
+    monkeypatch.setattr(stage_c_driver, "verify_stage_b_dataset_hashes", lambda *a, **k: {})
+    monkeypatch.setattr(entrypoint, "verify_full_pinned_snapshot_local", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "_run_gcloud", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "not found"))
+    monkeypatch.setattr(entrypoint, "load_existing_ledger", lambda *a, **k: [])
+    monkeypatch.setattr(entrypoint, "_upload_immutable_artifact", lambda *a, **k: {"sha256": "0" * 64})
+    monkeypatch.setattr(
+        entrypoint,
+        "_gcloud_cp",
+        lambda src, dst, **k: (
+            copied_srcs.append(str(src)),
+            (Path(dst).write_bytes(y1_bytes) if str(dst).endswith(".yaml") else Path(dst).write_text("{}\n")) if not str(dst).startswith("gs://") else 0,
+        )[-1],
+    )
+    monkeypatch.setattr(entrypoint, "_publish_json_gcs", lambda payload, uri, **k: published_uris.append(uri))
+    monkeypatch.setattr(entrypoint, "_run_cancellable_trial_subprocess", lambda *a, **k: (1, False))
+
+    snap = tmp_path / "snap_23"
+    snap.mkdir()
+    rc = entrypoint.run_vertex_ar_trial(
+        entrypoint.parse_args([
+            "--mode", "ar-trial",
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            "--round-id", "vx_round2",
+            "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01_r1_00_baseline_v1_e2.yaml",
+            "--recipe-sha256", y1_sha,
+            "--recipe-generation", "777",
+            "--base-model", str(snap),
+            "--work-dir", str(tmp_path / "w_23"),
+            "--skip-code-manifest",
+        ])
+    )
+    assert rc == 1
+    assert any(s.endswith(".yaml#777") for s in copied_srcs), f"Must fetch versioned #generation recipe URI: {copied_srcs}"
+    assert published_uris, "Expected attempt-local failed status publish"
+    assert all("/vertex_trials/" not in u and "/autoresearch/results/" in u for u in published_uris), (
+        f"Failed attempt MUST NOT overwrite shared vertex_trials/.../status.json: {published_uris}"
+    )
+
+    # Live worker MUST require --recipe-generation
+    with pytest.raises(ValueError, match="recipe-generation|recipe_generation"):
+        entrypoint.run_vertex_ar_trial(
+            entrypoint.parse_args([
+                "--mode", "ar-trial",
+                "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+                "--round-id", "vx_round2",
+                "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/01_r1_00_baseline_v1_e2.yaml",
+                "--recipe-sha256", y1_sha,
+                "--base-model", str(snap),
+                "--work-dir", str(tmp_path / "w_23_nogen"),
+                "--skip-code-manifest",
+            ])
+        )
+
+
+# ---------------------------------------------------------------------------
+# 24. VERTEX3 Fix 5: AR round DONE requires 9 comparable OK/DQ results; INCOMPLETE -> round INCOMPLETE
+# ---------------------------------------------------------------------------
+
+
+def test_24_ar_round_requires_9_comparable_ok_dq_and_flags_incomplete(tmp_path: Path) -> None:
+    from vertex import launcher
+
+    def _run_round_with_statuses(statuses: dict[str, str], **kwargs: Any) -> dict[str, Any]:
+        reg = launcher.SubmissionRegistry(local_path=tmp_path / f"reg_{len(statuses)}_{len(kwargs)}.jsonl")
+        cnt = {"n": 0}
+        specs = [
+            {
+                "recipe_id": rid,
+                "recipe_gcs_uri": f"gs://capri-vertex-0673870453/capri-gemma4-e4b/q/{rid}.yaml",
+            }
+            for rid in statuses
+        ]
+
+        def _create(spec: dict[str, Any]) -> launcher.VertexJobHandle:
+            cnt["n"] += 1
+            reg_name = spec["region"]
+            rn = f"projects/249916677093/locations/{reg_name}/customJobs/{cnt['n']}"
+            reg.record_intent(
+                request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region=reg_name,
+                display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+                reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+                round_id="vx_round2", recipe_id=spec["recipe_id"],
+            )
+            reg.record_submission(
+                request_id=spec["request_id"], resource_name=rn, project=launcher.DEFAULT_GCP_PROJECT, region=reg_name,
+                display_name=spec["displayName"], labels=spec["labels"], mode="ar-trial",
+                reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+                round_id="vx_round2", recipe_id=spec["recipe_id"],
+            )
+            return launcher.VertexJobHandle(rn, spec["displayName"], reg_name, spec["labels"])
+
+        return launcher.run_ar_round_orchestrator(
+            round_id="vx_round2",
+            recipe_specs=specs,
+            project=launcher.DEFAULT_GCP_PROJECT,
+            regions=["us-central1", "europe-west4", "asia-southeast1"],
+            image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+            gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            poll_interval_sec=0.01,
+            max_preemptions=0,
+            registry=reg,
+            colab_ledger_gcs="",
+            reserve_round_gpu_fn=lambda **k: None,
+            verify_smoke_fn=lambda **k: {"status": "OK"},
+            create_fn=_create,
+            describe_fn=lambda h: {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels, "state": "JOB_STATE_SUCCEEDED"},
+            read_status_fn=lambda rid: {"status": statuses[rid], "recipe_id": rid},
+            **kwargs,
+        )
+
+    # Fewer than 9 comparable results -> INCOMPLETE by default (even if all 2 succeeded OK!)
+    few = _run_round_with_statuses({"r1": "OK", "r2": "OK"})
+    assert few["status"] == "INCOMPLETE"
+    assert few["comparable_count"] == 2 and few["required_comparable_count"] == 9
+
+    # 8 OK/DQ + 1 INCOMPLETE -> round status MUST be INCOMPLETE (not DONE!)
+    with_inc = _run_round_with_statuses({f"r{i}": ("INCOMPLETE" if i == 9 else "OK") for i in range(1, 10)})
+    assert with_inc["status"] == "INCOMPLETE"
+    assert "r9" in with_inc["incomplete"] and "r9" not in with_inc["completed"]
+    assert with_inc["comparable_count"] == 8
+
+    # Exactly 9 comparable OK/DISQUALIFIED results -> DONE!
+    nine_ok = _run_round_with_statuses({f"r{i}": ("DISQUALIFIED" if i == 9 else "OK") for i in range(1, 10)})
+    assert nine_ok["status"] == "DONE"
+    assert nine_ok["comparable_count"] == 9
+
+
+# ---------------------------------------------------------------------------
+# 25. VERTEX3 Fix 6: Export-only recovery restores and verifies best checkpoint into expected path before export
+# ---------------------------------------------------------------------------
+
+
+def test_25_export_only_recovery_restores_and_verifies_best_checkpoint_before_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from train import stage_c_driver
+    from train import train_sft_qlora as sft
+    from vertex import entrypoint
+
+    v2_cfg = json.loads((REPO_ROOT / "configs" / "sft_v2.json").read_text(encoding="utf-8"))
+    spot_cfg = tmp_path / "spot_25.json"
+    spot_cfg.write_text(json.dumps({**v2_cfg, "run_name": "capri-sft-v3", "allow_resume": True, "save_steps": 25, "eval_steps": 25}), encoding="utf-8")
+
+    work_dir = tmp_path / "new_vm_work"
+    stale_best_ckpt = "/old_preempted_vm/outputs/capri-sft-v3/checkpoint-244"
+    adapter_gcs_src = tmp_path / "adapter_25"
+    adapter_gcs_src.mkdir()
+    (adapter_gcs_src / "adapter_model.safetensors").write_bytes(b"weights")
+    (adapter_gcs_src / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (adapter_gcs_src / "training_manifest.json").write_text(
+        json.dumps({
+            "base_model": "google/gemma-4-E4B-it",
+            "completed_full_epochs": True,
+            "completed_epochs": 2.0,
+            "best_model_checkpoint": stale_best_ckpt,
+            "best_eval_loss": 0.35,
+            "lm_only_lora_verified": True,
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(stage_c_driver, "run_cuda_preflight", lambda **k: {"gpu_name": "NVIDIA A100"})
+    monkeypatch.setattr(stage_c_driver, "verify_stage_b_dataset_hashes", lambda *a, **k: {})
+    monkeypatch.setattr(stage_c_driver, "verify_export_bundle_checksums", lambda *a, **k: {"verified": True})
+    monkeypatch.setattr(entrypoint, "verify_full_pinned_snapshot_local", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "_publish_json_gcs", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "_gcloud_cp", lambda src, dst, **k: Path(dst).write_text("{}\n") if not str(dst).startswith("gs://") else 0)
+
+    snap_dir = tmp_path / "hf_snap_25"
+    snap_dir.mkdir()
+    sft_args = entrypoint.parse_args([
+        "--mode", "sft",
+        "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        "--config", str(spot_cfg),
+        "--base-model", str(snap_dir),
+        "--work-dir", str(work_dir),
+        "--skip-code-manifest",
+    ])
+
+    # 25a. If best checkpoint is missing in GCS checkpoints/, MUST fail closed BEFORE calling export_gguf.py!
+    def _fake_gcloud_missing_ckpt(args: list[str], **k: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["storage", "cat"] and args[2].endswith("/adapter/training_manifest.json"):
+            return subprocess.CompletedProcess(args, 0, (adapter_gcs_src / "training_manifest.json").read_text(), "")
+        if args[:2] == ["storage", "cp"] and "/adapter/*" in args[-2]:
+            dst = Path(args[-1])
+            dst.mkdir(parents=True, exist_ok=True)
+            for item in adapter_gcs_src.iterdir():
+                (dst / item.name).write_bytes(item.read_bytes())
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 1, "", "not found")
+
+    export_cmds: list[list[str]] = []
+    monkeypatch.setattr(entrypoint, "_run_gcloud", _fake_gcloud_missing_ckpt)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: (export_cmds.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
+    with pytest.raises((FileNotFoundError, RuntimeError, ValueError)):
+        entrypoint.run_vertex_sft(sft_args)
+    assert export_cmds == []
+
+    # 25b. When checkpoints/checkpoint-244 exists with valid hash manifest, worker restores & verifies it into
+    # new_vm_work/outputs/capri-sft-v3/checkpoint-244 AND updates final_adapter/training_manifest.json so export_gguf passes!
+    files_sha = {fn: hashlib.sha256(b"{}").hexdigest() for fn in list(stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES) + [sft.SAMPLER_STATE_FILENAME]}
+
+    def _fake_gcloud_with_ckpt(args: list[str], **k: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["storage", "cat"] and "/checkpoints/checkpoint-244/" in args[2]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({"global_step": 244, "files_sha256": files_sha}), "")
+        if args[:2] == ["storage", "cp"] and "/checkpoints/checkpoint-244/*" in args[-2]:
+            dst = Path(args[-1])
+            dst.mkdir(parents=True, exist_ok=True)
+            for fn in list(stage_c_driver.REQUIRED_RESUME_CHECKPOINT_FILES) + [sft.SAMPLER_STATE_FILENAME]:
+                (dst / fn).write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return _fake_gcloud_missing_ckpt(args, **k)
+
+    monkeypatch.setattr(entrypoint, "_run_gcloud", _fake_gcloud_with_ckpt)
+    assert entrypoint.run_vertex_sft(sft_args) == 0
+    expected_best = work_dir / "outputs" / "capri-sft-v3" / "checkpoint-244"
+    assert expected_best.is_dir()
+    local_manifest = json.loads((work_dir / "outputs" / "capri-sft-v3" / "final_adapter" / "training_manifest.json").read_text())
+    assert local_manifest["best_model_checkpoint"] == str(expected_best)
+    assert any("export_gguf.py" in " ".join(c) for c in export_cmds)
+
+
+# ---------------------------------------------------------------------------
+# 26. VERTEX3 Fix 7: Smoke retries=0 and rejects NaN / Inf / non-positive metrics
+# ---------------------------------------------------------------------------
+
+
+def test_26_smoke_zero_retries_and_rejects_nan_or_nonfinite_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import entrypoint, launcher
+
+    # 26a. _validate_smoke_metrics rejects NaN/Inf/non-positive deltas and non-finite losses
+    with pytest.raises(RuntimeError, match="non-finite|NaN"):
+        entrypoint._validate_smoke_metrics([2.0, float("nan")], 0.05)
+    with pytest.raises(RuntimeError, match="non-finite|inf"):
+        entrypoint._validate_smoke_metrics([float("inf"), 1.0], 0.05)
+    with pytest.raises(RuntimeError, match="finite positive|weight delta"):
+        entrypoint._validate_smoke_metrics([2.0, 1.5], float("nan"))
+    with pytest.raises(RuntimeError, match="finite positive|weight delta"):
+        entrypoint._validate_smoke_metrics([2.0, 1.5], float("inf"))
+    with pytest.raises(RuntimeError, match="finite positive|weight delta"):
+        entrypoint._validate_smoke_metrics([2.0, 1.5], 0.0)
+    entrypoint._validate_smoke_metrics([2.1, 1.9], 0.01)
+
+    # 26b. Launcher --mode smoke sets max_preemptions=0 (at most 1 attempt total, retries=0)
+    assert launcher.DEFAULT_SMOKE_MAX_PREEMPTIONS == 0
+    reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg_smoke_0.jsonl")
+    smoke_attempts: list[str] = []
+
+    def _fake_smoke_create(spec: dict[str, Any]) -> launcher.VertexJobHandle:
+        rn = f"projects/249916677093/locations/us-central1/customJobs/{len(smoke_attempts) + 1}"
+        smoke_attempts.append(rn)
+        reg.record_intent(
+            request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=spec["displayName"], labels=spec["labels"], mode="smoke",
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"], round_id="smoke",
+        )
+        reg.record_submission(
+            request_id=spec["request_id"], resource_name=rn, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=spec["displayName"], labels=spec["labels"], mode="smoke",
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"], round_id="smoke",
+        )
+        return launcher.VertexJobHandle(rn, spec["displayName"], "us-central1", spec["labels"])
+
+    res_smoke = launcher.run_single_job_orchestrator(
+        mode="smoke",
+        build_spec_fn=lambda r, _att: launcher.build_smoke_job_spec(
+            project=launcher.DEFAULT_GCP_PROJECT,
+            region=r,
+            image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+            gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        ),
+        project=launcher.DEFAULT_GCP_PROJECT,
+        regions=["us-central1", "europe-west4"],
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        poll_interval_sec=0.01,
+        max_preemptions=launcher.DEFAULT_SMOKE_MAX_PREEMPTIONS,
+        registry=reg,
+        create_fn=_fake_smoke_create,
+        describe_fn=lambda h: {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels, "state": "JOB_STATE_FAILED"},
+    )
+    assert res_smoke["status"] == "FAILED"
+    assert len(smoke_attempts) == 1
+
+    # Also verify launcher.main(..., --mode smoke) passes max_preemptions=0!
+    captured_mp: list[int] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(launcher, "SubmissionRegistry", lambda **k: reg)
+        mp.setattr(
+            launcher,
+            "run_single_job_orchestrator",
+            lambda **k: (captured_mp.append(int(k["max_preemptions"])), {"status": "DONE"})[1],
+        )
+        rc = launcher.main([
+            "--mode", "smoke",
+            "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        ])
+    assert rc == 0 and captured_mp == [0]

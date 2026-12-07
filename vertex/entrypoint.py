@@ -20,8 +20,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -467,26 +469,25 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     pre_entries = load_existing_ledger(ledger_gcs, local_ledger)
     assert_single_gpu_type_for_round(pre_entries, round_id=args.round_id, current_gpu_type=gpu_type)
 
-    # Download & verify pinned remote recipe YAML (generation + SHA-256) from GCS!
-    if args.recipe_generation and not args.dry_run:
-        got_gen = get_gcs_object_generation(args.recipe_gcs_uri)
-        if str(got_gen) != str(args.recipe_generation):
-            raise ValueError(
-                f"Remote recipe generation mismatch for {args.recipe_gcs_uri}: "
-                f"expected #{args.recipe_generation}, got #{got_gen}"
-            )
-    elif not args.dry_run and not args.recipe_sha256:
-        raise ValueError("Live Vertex AR worker requires pinned --recipe-sha256")
+    # Download exact pinned generation (#<generation>) & verify SHA-256 of remote recipe YAML!
+    pinned_recipe_gen = str(args.recipe_generation or "").strip()
+    pinned_recipe_sha = str(args.recipe_sha256 or "").strip()
+    if not args.dry_run:
+        if not pinned_recipe_gen:
+            raise ValueError("Live Vertex AR worker requires pinned --recipe-generation")
+        if not pinned_recipe_sha:
+            raise ValueError("Live Vertex AR worker requires pinned --recipe-sha256")
 
     queue_file = args.recipe_gcs_uri.rstrip("/").rsplit("/", 1)[-1]
     local_recipe = work_dir / "recipe" / queue_file
     local_recipe.parent.mkdir(parents=True, exist_ok=True)
-    _gcloud_cp(args.recipe_gcs_uri, str(local_recipe), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+    recipe_fetch_uri = f"{args.recipe_gcs_uri}#{pinned_recipe_gen}" if pinned_recipe_gen else args.recipe_gcs_uri
+    _gcloud_cp(recipe_fetch_uri, str(local_recipe), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
     actual_recipe_sha = _sha256_file(local_recipe)
-    if args.recipe_sha256 and actual_recipe_sha != str(args.recipe_sha256).strip():
+    if pinned_recipe_sha and actual_recipe_sha != pinned_recipe_sha:
         raise ValueError(
-            f"Remote recipe recipe_sha256 mismatch for {args.recipe_gcs_uri}: "
-            f"expected {args.recipe_sha256}, got {actual_recipe_sha}"
+            f"Remote recipe recipe_sha256 mismatch for {recipe_fetch_uri}: "
+            f"expected {pinned_recipe_sha}, got {actual_recipe_sha}"
         )
     recipe = load_and_validate_recipe(local_recipe)
     recipe_base_hash = recipe.hyperparams_hash_ignoring_seed()
@@ -519,9 +520,9 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "trial_key": committed.get("trial_key", trial_key),
                 "trial_index": committed.get("trial_index"),
                 "gpu_type": committed.get("gpu_type", gpu_type),
-                "platform": "vertex",
-                "vertex_region": args.vertex_region,
-                "vertex_job_id": args.vertex_job_id,
+                "platform": committed.get("platform", "vertex"),
+                "vertex_region": committed.get("vertex_region", args.vertex_region),
+                "vertex_job_id": committed.get("vertex_job_id", args.vertex_job_id),
                 "score": committed.get("score"),
                 "result_gcs_uri": committed.get("result_gcs_uri"),
                 "reconciled": True,
@@ -665,6 +666,7 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "reason": fail_reason,
                 "round_id": args.round_id,
                 "recipe_id": recipe.recipe_id,
+                "trial_key": trial_key,
                 "attempt_id": attempt_id,
                 "gpu_type": gpu_type,
                 "platform": "vertex",
@@ -672,9 +674,9 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
                 "vertex_job_id": args.vertex_job_id,
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
-            trial_status_gcs,
+            f"{shared_dest}/attempt_status.json",
             work_dir=work_dir,
-            name="trial_status.json",
+            name="attempt_status.json",
         )
         return 1
 
@@ -1166,8 +1168,26 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
                 )
                 if cp_ad.returncode != 0:
                     raise RuntimeError(f"Failed pulling completed GCS adapter: {cp_ad.stderr}")
-                stage_c_driver.verify_best_checkpoint_for_export(gcs_tr_manifest, require_path_exists=False)
-                _log("Export-only recovery: training already completed in GCS adapter/; running export_gguf only.")
+                best_ckpt_raw = str(gcs_tr_manifest.get("best_model_checkpoint") or "").strip().rstrip("/")
+                best_ckpt_name = Path(best_ckpt_raw).name if best_ckpt_raw else ""
+                if not best_ckpt_name or not _CKPT_STEP_RE.match(best_ckpt_name + "/"):
+                    raise ValueError(
+                        f"Export-only recovery requires valid best_model_checkpoint in training_manifest.json (got {best_ckpt_raw!r})"
+                    )
+                expected_best_dir = out_dir / best_ckpt_name
+                _download_and_verify_complete_checkpoint(
+                    ckpt_gcs_uri=f"{run_gcs_uri}/checkpoints/{best_ckpt_name}",
+                    target_dir=expected_best_dir,
+                )
+                gcs_tr_manifest = {
+                    **gcs_tr_manifest,
+                    "best_model_checkpoint": str(expected_best_dir),
+                }
+                (final_adapter_dir / "training_manifest.json").write_text(
+                    json.dumps(gcs_tr_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                stage_c_driver.verify_best_checkpoint_for_export(gcs_tr_manifest, require_path_exists=True)
+                _log("Export-only recovery: restored & verified best checkpoint; running export_gguf only.")
                 return _export_and_publish_sft_done(
                     run_name=run_name,
                     cfg=cfg,
@@ -1312,6 +1332,21 @@ def run_vertex_sft(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _validate_smoke_metrics(losses: Sequence[float], delta: float) -> None:
+    if not losses:
+        raise RuntimeError("Smoke check recorded zero training losses")
+    for idx, val in enumerate(losses):
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+            raise RuntimeError(f"Smoke check non-finite loss at step {idx}: {val!r}")
+    if (
+        not isinstance(delta, (int, float))
+        or isinstance(delta, bool)
+        or not math.isfinite(float(delta))
+        or float(delta) <= 0.0
+    ):
+        raise RuntimeError(f"Smoke check requires finite positive LoRA weight delta (got {delta!r})")
+
+
 def run_vertex_smoke(args: argparse.Namespace) -> int:
     assert_keyless_adc_env()
     validate_capri_gcs_uri(args.gcs_root)
@@ -1409,8 +1444,7 @@ def run_vertex_smoke(args: argparse.Namespace) -> int:
         losses.append(float(loss.detach().item()))
     torch.cuda.synchronize()
     delta = float((trainable[0].detach().float() - before_vec).abs().max().item())
-    if delta <= 0.0:
-        raise RuntimeError("PagedAdamW8bit 2-step smoke check did not update LoRA weights")
+    _validate_smoke_metrics(losses, delta)
 
     image_uri = str(os.environ.get("CAPRI_IMAGE_URI") or "").strip()
     image_digest = str(os.environ.get("CAPRI_IMAGE_DIGEST") or "").strip()

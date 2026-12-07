@@ -33,6 +33,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -78,7 +79,10 @@ DEFAULT_BOOT_DISK_GB = 200
 DEFAULT_GCLOUD_TIMEOUT_SEC = 45.0
 DEFAULT_AR_TRIAL_STARTUP_BUFFER_SEC = 300
 DEFAULT_PENDING_TIMEOUT_SEC = 600.0
+DEFAULT_INTENT_EXPIRY_GRACE_SEC = 600.0
+MAX_REGISTRY_CAS_RETRIES = 12
 DEFAULT_SMOKE_DEADLINE_SEC = 1200.0
+DEFAULT_SMOKE_MAX_PREEMPTIONS = 0
 DEFAULT_WATCHDOG_INTERVAL_SEC = 120.0
 DEFAULT_COLAB_LEDGER_GCS = "gs://oe-colab-scale-0903767759/capri-gemma4-e4b/autoresearch/ledger.jsonl"
 DEFAULT_REGISTRY_PATH = REPO_ROOT / "work" / "vertex_submissions.jsonl"
@@ -86,6 +90,7 @@ DEFAULT_REGISTRY_PATH = REPO_ROOT / "work" / "vertex_submissions.jsonl"
 LOCKED_AR_FIXED_STEPS = 16
 LOCKED_AR_SPLITS_MANIFEST = "ar/splits_manifest_v2.json"
 LOCKED_AR_GPU_TYPE = "A100"
+LOCKED_AR_MIN_COMPARABLE_RESULTS = 9
 
 _FORBIDDEN_NAME_TOKENS = ("trellis2", "stranding")
 _LABEL_SANITIZE_RE = re.compile(r"[^a-z0-9_-]+")
@@ -289,11 +294,22 @@ def compute_job_actual_cost_usd(
 class SubmissionRegistry:
     """Append-only event log of Capri Vertex AI CustomJob intents, creations, and terminal states."""
 
-    def __init__(self, *, local_path: Path, gcs_uri: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        local_path: Path,
+        gcs_uri: str = "",
+        get_gcs_gen_fn: Callable[[str], str] | None = None,
+        read_gcs_text_fn: Callable[[str], str | None] | None = None,
+        upload_gcs_cas_fn: Callable[..., Any] | None = None,
+    ) -> None:
         self.local_path = Path(local_path)
         self.gcs_uri = gcs_uri.strip()
         if self.gcs_uri:
             validate_capri_gcs_uri(self.gcs_uri)
+        self._get_gcs_gen = get_gcs_gen_fn or (lambda u: get_gcs_object_generation(u, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC))
+        self._read_gcs_text = read_gcs_text_fn or (lambda u: _gcloud_cat(u, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC))
+        self._upload_gcs_cas = upload_gcs_cas_fn or _gcloud_cp
         self.events: list[dict[str, Any]] = []
         self.intents: dict[str, dict[str, Any]] = {}
         self.entries: dict[str, dict[str, Any]] = {}
@@ -396,15 +412,11 @@ class SubmissionRegistry:
                 self.events.append(ev)
                 self._apply_event(ev)
 
-    def sync_from_gcs(self, *, read_text_fn: Callable[[str], str | None] | None = None) -> None:
-        if not self.gcs_uri:
-            return
-        reader = read_text_fn or (lambda u: _gcloud_cat(u, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC))
-        raw = reader(self.gcs_uri)
+    def _merge_remote_events_text(self, raw: str) -> bool:
         if not raw or not raw.strip():
-            return
+            return False
         known_ids = {str(e.get("event_id") or "") for e in self.events}
-        appended = False
+        merged_new: list[dict[str, Any]] = []
         for line in raw.splitlines():
             s = line.strip()
             if not s:
@@ -414,10 +426,35 @@ class SubmissionRegistry:
                 eid = str(ev.get("event_id") or "")
                 if eid and eid not in known_ids:
                     known_ids.add(eid)
-                    self.events.append(ev)
-                    self._apply_event(ev)
-                    appended = True
-        if appended:
+                    merged_new.append(ev)
+        if not merged_new:
+            return False
+        # Preserve remote ordering ahead of purely local uncommitted events?
+        # Replaying union sorted/merged ensures no concurrent event is ever lost!
+        local_only = [e for e in self.events if str(e.get("event_id") or "") not in {str(x.get("event_id") or "") for x in merged_new}]
+        self.events = []
+        self.intents.clear()
+        self.entries.clear()
+        self.terminal_rounds.clear()
+        seen: set[str] = set()
+        for ev in merged_new + local_only:
+            eid = str(ev.get("event_id") or "")
+            if eid and eid in seen:
+                continue
+            if eid:
+                seen.add(eid)
+            self.events.append(ev)
+            self._apply_event(ev)
+        return True
+
+    def sync_from_gcs(self, *, read_text_fn: Callable[[str], str | None] | None = None) -> None:
+        if not self.gcs_uri:
+            return
+        reader = read_text_fn or self._read_gcs_text
+        raw = reader(self.gcs_uri)
+        if not raw or not raw.strip():
+            return
+        if self._merge_remote_events_text(raw):
             self._write_all_events_local()
 
     def _write_all_events_local(self) -> None:
@@ -426,7 +463,49 @@ class SubmissionRegistry:
         tmp_p.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.events), encoding="utf-8")
         os.replace(tmp_p, self.local_path)
 
-    def _append_event(self, ev: dict[str, Any], *, mirror_gcs: bool = True) -> None:
+    def _push_cas_to_gcs(self) -> None:
+        if not self.gcs_uri:
+            return
+        last_exc: Exception | None = None
+        for attempt in range(MAX_REGISTRY_CAS_RETRIES):
+            try:
+                gen = str(self._get_gcs_gen(self.gcs_uri))
+                if gen != "0":
+                    raw = self._read_gcs_text(self.gcs_uri)
+                    if raw:
+                        if self._merge_remote_events_text(raw):
+                            self._write_all_events_local()
+                with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+                    tf.write("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.events))
+                    tmp_path = tf.name
+                try:
+                    self._upload_gcs_cas(
+                        tmp_path,
+                        self.gcs_uri,
+                        if_generation_match=gen,
+                        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+                    )
+                    return
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            except Exception as exc:
+                last_exc = exc
+                if _is_gcs_precondition_failed(str(exc)):
+                    time.sleep(min(0.25, 0.03 * (attempt + 1)))
+                    continue
+                raise
+        raise GCSRPCError(f"Exceeded {MAX_REGISTRY_CAS_RETRIES} CAS retries updating {self.gcs_uri}: {last_exc}")
+
+    def _append_event(
+        self,
+        ev: dict[str, Any],
+        *,
+        mirror_gcs: bool = True,
+        require_gcs_sync: bool = False,
+    ) -> None:
         ev_full = {
             "schema_version": 2,
             "event_id": uuid.uuid4().hex,
@@ -435,16 +514,14 @@ class SubmissionRegistry:
         }
         self.events.append(ev_full)
         self._apply_event(ev_full)
-        self.local_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.local_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(ev_full, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        self._write_all_events_local()
         if mirror_gcs and self.gcs_uri:
             try:
-                _gcloud_cp(str(self.local_path), self.gcs_uri, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC)
+                self._push_cas_to_gcs()
             except Exception as exc:
-                print(f"[WARN] Failed mirroring append-only registry to {self.gcs_uri}: {exc}", file=sys.stderr)
+                if require_gcs_sync:
+                    raise
+                print(f"[WARN] Failed CAS mirroring append-only registry to {self.gcs_uri}: {exc}", file=sys.stderr)
 
     def record_intent(
         self,
@@ -490,7 +567,8 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(spot_usd_per_hour),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
-            }
+            },
+            require_gcs_sync=bool(self.gcs_uri),
         )
 
     def record_submission(
@@ -543,7 +621,8 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(spot_usd_per_hour),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
-            }
+            },
+            require_gcs_sync=bool(self.gcs_uri),
         )
 
     def record_round_terminal(
@@ -567,7 +646,8 @@ class SubmissionRegistry:
                 "launcher_exited": bool(launcher_exited),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
-            }
+            },
+            require_gcs_sync=bool(self.gcs_uri),
         )
 
     def mark_intent_not_found(self, request_id: str) -> None:
@@ -710,6 +790,17 @@ def verify_smoke_passed_for_image(
         raise RuntimeError(
             f"Invalid/incomplete A100 smoke verification record at {smoke_uri}: {rec!r}"
         )
+    if "losses" in rec:
+        losses = rec["losses"]
+        if not isinstance(losses, list) or not losses or any(
+            not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(float(x))
+            for x in losses
+        ):
+            raise RuntimeError(f"Smoke verification record has non-finite losses at {smoke_uri}: {rec!r}")
+    if "max_weight_delta" in rec:
+        wd = rec["max_weight_delta"]
+        if not isinstance(wd, (int, float)) or isinstance(wd, bool) or not math.isfinite(float(wd)) or float(wd) <= 0.0:
+            raise RuntimeError(f"Smoke verification record has non-finite/non-positive weight delta at {smoke_uri}: {rec!r}")
     return rec
 
 
@@ -1079,6 +1170,7 @@ def _verify_api_payload_is_capri(
     expected_resource_name: str,
     region: str,
     expected_display_name: str = "",
+    expected_request_id: str = "",
     expected_service_account: str = "",
 ) -> None:
     if not isinstance(payload, dict):
@@ -1102,6 +1194,12 @@ def _verify_api_payload_is_capri(
             labels={str(k): str(v) for k, v in labels.items()},
         )
     )
+    if expected_request_id:
+        got_rid = str(labels.get("capri_request_id") or "")
+        if got_rid != expected_request_id:
+            raise ValueError(
+                f"Vertex API labels.capri_request_id {got_rid!r} mismatches Capri registry {expected_request_id!r}"
+            )
     api_sa = str((payload.get("jobSpec") or {}).get("serviceAccount") or "")
     if api_sa:
         validate_worker_service_account(api_sa)
@@ -1109,6 +1207,39 @@ def _verify_api_payload_is_capri(
             raise ValueError(
                 f"Vertex API serviceAccount {api_sa!r} mismatches registry {expected_service_account!r}"
             )
+
+
+def _require_server_filtered_capri_match(
+    *,
+    handle: VertexJobHandle,
+    project: str,
+    reg_ent: dict[str, Any],
+    list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Query Vertex with server-side filter (labels.project=capri & capri_request_id) and require exact match."""
+    req_id = str(reg_ent.get("request_id") or "").strip()
+    if not req_id:
+        raise ValueError(
+            f"Refusing Vertex RPC on {handle.resource_name!r}: missing registered capri_request_id."
+        )
+    lister = list_by_request_id_fn or _list_capri_jobs_by_request_id
+    matches = lister(project=project, region=handle.region, request_id=req_id)
+    for item in matches:
+        if str(item.get("name") or "") != handle.resource_name:
+            continue
+        _verify_api_payload_is_capri(
+            item,
+            expected_resource_name=handle.resource_name,
+            region=handle.region,
+            expected_display_name=str(reg_ent["display_name"]),
+            expected_request_id=req_id,
+            expected_service_account=str(reg_ent.get("service_account") or ""),
+        )
+        return item
+    raise ValueError(
+        f"Refusing Vertex RPC on {handle.resource_name!r}: no server-filtered match for "
+        f"labels.project=capri AND labels.capri_request_id={req_id!r} with matching displayName."
+    )
 
 
 def _list_capri_jobs_by_request_id(
@@ -1151,16 +1282,25 @@ def reconcile_pending_intents(
     *,
     registry: SubmissionRegistry,
     list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
+    now_utc_fn: Callable[[], float] | None = None,
+    intent_expiry_grace_sec: float = DEFAULT_INTENT_EXPIRY_GRACE_SEC,
 ) -> dict[str, int]:
-    """Reconcile any crashed/lost-response ``INTENT`` records via label-scoped Capri query."""
+    """Reconcile ambiguous ``INTENT`` records; keep unresolved intents open until found or server timeout + grace."""
     lister = list_by_request_id_fn or _list_capri_jobs_by_request_id
+    now_ts = (now_utc_fn or time.time)()
     reconciled_created = 0
     not_found = 0
+    still_pending = 0
     for it in registry.list_pending_intents():
         req_id = str(it["request_id"])
         proj = str(it["project"])
         reg_name = str(it["region"])
-        matches = lister(project=proj, region=reg_name, request_id=req_id)
+        try:
+            matches = lister(project=proj, region=reg_name, request_id=req_id)
+        except Exception:
+            # Keep intent open across transient RPC errors!
+            still_pending += 1
+            continue
         if matches:
             obj = matches[0]
             rn = _validate_resource_name(str(obj["name"]), region=reg_name)
@@ -1183,9 +1323,18 @@ def reconcile_pending_intents(
             )
             reconciled_created += 1
         else:
-            registry.mark_intent_not_found(req_id)
-            not_found += 1
-    return {"reconciled_created": reconciled_created, "not_found": not_found}
+            created_ts = _parse_iso_utc(it.get("created_utc"))
+            max_rt = max(0, int(it.get("max_runtime_sec") or 0))
+            if created_ts is not None and now_ts >= (created_ts + float(max_rt) + float(intent_expiry_grace_sec)):
+                registry.mark_intent_not_found(req_id)
+                not_found += 1
+            else:
+                still_pending += 1
+    return {
+        "reconciled_created": reconciled_created,
+        "not_found": not_found,
+        "still_pending": still_pending,
+    }
 
 
 def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegistry) -> VertexJobHandle:
@@ -1260,13 +1409,16 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
             pass
 
     if created is None:
-        # Lost/ambiguous create response: reconcile by unique capri_request_id label before failing!
-        matches = _list_capri_jobs_by_request_id(project=project, region=spec["region"], request_id=request_id)
+        # Lost/ambiguous create response: reconcile by unique capri_request_id label;
+        # if not visible yet, keep INTENT open in registry for subsequent reconcile!
+        try:
+            matches = _list_capri_jobs_by_request_id(project=project, region=spec["region"], request_id=request_id)
+        except Exception:
+            matches = []
         if matches:
             created = matches[0]
         else:
-            registry.mark_intent_not_found(request_id)
-            raise RuntimeError(f"gcloud ai custom-jobs create failed ({create_err})")
+            raise RuntimeError(f"gcloud ai custom-jobs create failed or ambiguous (INTENT retained open): {create_err}")
 
     res_name = _validate_resource_name(str(created["name"]), region=spec["region"])
     api_dn = str(created.get("displayName") or spec["displayName"])
@@ -1304,10 +1456,17 @@ def gcloud_describe_custom_job(
     *,
     project: str,
     registry: SubmissionRegistry,
+    list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     assert_approved_project(project)
     assert_capri_job_isolation(handle)
     reg_ent = registry.require_owned_job(handle.resource_name, project=project, region=handle.region)
+    _require_server_filtered_capri_match(
+        handle=handle,
+        project=project,
+        reg_ent=reg_ent,
+        list_by_request_id_fn=list_by_request_id_fn,
+    )
     res = subprocess.run(
         [
             "gcloud",
@@ -1331,6 +1490,7 @@ def gcloud_describe_custom_job(
         expected_resource_name=handle.resource_name,
         region=handle.region,
         expected_display_name=str(reg_ent["display_name"]),
+        expected_request_id=str(reg_ent.get("request_id") or ""),
         expected_service_account=str(reg_ent.get("service_account") or ""),
     )
     state = str(payload.get("state") or "JOB_STATE_UNSPECIFIED")
@@ -1357,22 +1517,35 @@ def gcloud_cancel_custom_job(
     project: str,
     registry: SubmissionRegistry,
     describe_fn: Callable[[VertexJobHandle], dict[str, Any]] | None = None,
+    list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> None:
-    """Strictly verified cancel: checks append-only registry ownership AND re-reads live API job before cancelling."""
+    """Strictly verified cancel: server-filtered label match + registry ownership + live API re-read."""
     assert_approved_project(project)
     assert_capri_job_isolation(handle)
     reg_ent = registry.require_owned_job(handle.resource_name, project=project, region=handle.region)
+    _require_server_filtered_capri_match(
+        handle=handle,
+        project=project,
+        reg_ent=reg_ent,
+        list_by_request_id_fn=list_by_request_id_fn,
+    )
 
     live = (
         describe_fn(handle)
         if describe_fn is not None
-        else gcloud_describe_custom_job(handle, project=project, registry=registry)
+        else gcloud_describe_custom_job(
+            handle,
+            project=project,
+            registry=registry,
+            list_by_request_id_fn=list_by_request_id_fn,
+        )
     )
     _verify_api_payload_is_capri(
         live,
         expected_resource_name=handle.resource_name,
         region=handle.region,
         expected_display_name=str(reg_ent["display_name"]),
+        expected_request_id=str(reg_ent.get("request_id") or ""),
         expected_service_account=str(reg_ent.get("service_account") or ""),
     )
     if str(live.get("state") or "") in _TERMINAL_STATES:
@@ -1587,9 +1760,14 @@ def run_watchdog(
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
     pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
+    intent_expiry_grace_sec: float = DEFAULT_INTENT_EXPIRY_GRACE_SEC,
     watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
     max_runtime_sec_override: float = 0.0,
+    max_iterations: int = 0,
+    watch_round_id: str = "",
     once: bool = False,
+    stop_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
     describe_fn: Callable[[VertexJobHandle], dict[str, Any]] | None = None,
     cancel_fn: Callable[[VertexJobHandle], None] | None = None,
     list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
@@ -1598,7 +1776,8 @@ def run_watchdog(
 ) -> dict[str, Any]:
     """Independent watchdog daemon polling Capri jobs and cancelling stuck PENDING, runtime-hung, and orphaned jobs.
 
-    Dollar budget does NOT stop or cancel jobs (``budget_usd`` is advisory/optional only).
+    Remains running across idle intervals and transient RPC/GCS errors until explicit stop (``SIGINT``/``SIGTERM``,
+    ``stop_event``, ``once``, ``max_iterations``) or confirmed terminal round completion.
     """
     assert_approved_project(project)
     rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
@@ -1610,12 +1789,23 @@ def run_watchdog(
     _describe = describe_fn or (lambda h: gcloud_describe_custom_job(h, project=project, registry=registry))
     _cancel = cancel_fn or (lambda h: gcloud_cancel_custom_job(h, project=project, registry=registry, describe_fn=_describe))
     _now_utc = now_utc_fn or time.time
+    _sleep = sleep_fn or time.sleep
 
     cancelled_total: list[str] = []
     cancel_reasons: dict[str, str] = {}
     last_closed_spend = 0.0
     iterations = 0
+    transient_errors = 0
     local_host = socket.gethostname()
+
+    stop_flag = {"hit": False}
+    prev_int = prev_term = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    if on_main_thread:
+        def _on_stop_sig(_sig: int, _frame: Any) -> None:
+            stop_flag["hit"] = True
+        prev_int = signal.signal(signal.SIGINT, _on_stop_sig)
+        prev_term = signal.signal(signal.SIGTERM, _on_stop_sig)
 
     def _is_launcher_alive(ent: dict[str, Any], term_rec: dict[str, Any] | None) -> bool:
         if is_launcher_alive_fn is not None:
@@ -1630,104 +1820,134 @@ def run_watchdog(
             return _is_local_pid_alive(pid)
         return True
 
-    while True:
-        iterations += 1
-        registry.sync_from_gcs()
-        reconcile_pending_intents(registry=registry, list_by_request_id_fn=list_by_request_id_fn)
+    def _round_finished_cleanly() -> bool:
+        if registry.list_active_entries() or registry.list_pending_intents():
+            return False
+        if watch_round_id:
+            return watch_round_id in registry.terminal_rounds
+        return False
 
-        now_ts = _now_utc()
-        closed_spend = 0.0
-        for ent in registry.entries.values():
-            if ent.get("terminal"):
-                billed = ent.get("billed_usd")
-                closed_spend += float(billed) if billed is not None else float(ent.get("reserved_usd") or 0.0)
-
-        active_entries = registry.list_active_entries()
-        to_cancel: list[tuple[VertexJobHandle, str]] = []
-
-        for ent in active_entries:
-            rn = str(ent["resource_name"])
-            reg_name = str(ent["region"])
-            registry.require_owned_job(rn, project=project, region=reg_name)
-            h = VertexJobHandle(
-                resource_name=rn,
-                display_name=str(ent["display_name"]),
-                region=reg_name,
-                labels={str(k): str(v) for k, v in (ent.get("labels") or {}).items()},
-            )
-            live = _describe(h)
-            _verify_api_payload_is_capri(
-                live,
-                expected_resource_name=rn,
-                region=reg_name,
-                expected_display_name=str(ent["display_name"]),
-                expected_service_account=str(ent.get("service_account") or ""),
-            )
-            st = str(live.get("state") or "JOB_STATE_UNSPECIFIED")
-            if st in _TERMINAL_STATES:
-                billed = compute_job_actual_cost_usd(
-                    live,
-                    reserved_usd=float(ent.get("reserved_usd") or 0.0),
-                    spot_usd_per_hour=rate,
+    try:
+        while True:
+            if stop_flag["hit"] or (stop_event is not None and stop_event.is_set()):
+                break
+            iterations += 1
+            try:
+                registry.sync_from_gcs()
+                reconcile_pending_intents(
+                    registry=registry,
+                    list_by_request_id_fn=list_by_request_id_fn,
+                    now_utc_fn=_now_utc,
+                    intent_expiry_grace_sec=intent_expiry_grace_sec,
                 )
-                registry.update_state(
-                    rn,
-                    st,
-                    billed_usd=billed,
-                    start_time=str(live.get("startTime") or ""),
-                    end_time=str(live.get("endTime") or ""),
-                )
-                closed_spend += billed
-                continue
 
-            cancel_reason: str | None = None
-            # 1. Stuck in PENDING > N min
-            if st in _PENDING_STATES:
-                pend_ts = _parse_iso_utc(live.get("createTime")) or _parse_iso_utc(ent.get("created_utc"))
-                pend_elapsed = max(0.0, now_ts - pend_ts) if pend_ts is not None else 0.0
-                if pend_elapsed >= pending_timeout_sec:
-                    cancel_reason = "pending_timeout"
+                now_ts = _now_utc()
+                closed_spend = 0.0
+                for ent in registry.entries.values():
+                    if ent.get("terminal"):
+                        billed = ent.get("billed_usd")
+                        closed_spend += float(billed) if billed is not None else float(ent.get("reserved_usd") or 0.0)
 
-            # 2. Exceeded server-side/registry max_runtime_sec
-            if cancel_reason is None:
-                start_ts = (
-                    _parse_iso_utc(live.get("startTime"))
-                    or _parse_iso_utc(live.get("createTime"))
-                    or _parse_iso_utc(ent.get("created_utc"))
-                )
-                elapsed_sec = max(0.0, now_ts - start_ts) if start_ts is not None else 0.0
-                limit_sec = (
-                    float(max_runtime_sec_override)
-                    if max_runtime_sec_override > 0.0
-                    else float(ent.get("max_runtime_sec") or 0)
-                )
-                if limit_sec > 0.0 and elapsed_sec >= limit_sec:
-                    cancel_reason = "max_runtime_exceeded"
+                active_entries = registry.list_active_entries()
+                to_cancel: list[tuple[VertexJobHandle, str]] = []
 
-            # 3. Orphaned after round reached terminal state without live launcher
-            if cancel_reason is None:
-                rid = str(ent.get("round_id") or "")
-                term_rec = registry.terminal_rounds.get(rid) if rid else None
-                if term_rec is not None and not _is_launcher_alive(ent, term_rec):
-                    cancel_reason = "orphaned_after_round_terminal"
+                for ent in active_entries:
+                    rn = str(ent["resource_name"])
+                    reg_name = str(ent["region"])
+                    registry.require_owned_job(rn, project=project, region=reg_name)
+                    h = VertexJobHandle(
+                        resource_name=rn,
+                        display_name=str(ent["display_name"]),
+                        region=reg_name,
+                        labels={str(k): str(v) for k, v in (ent.get("labels") or {}).items()},
+                    )
+                    live = _describe(h)
+                    _verify_api_payload_is_capri(
+                        live,
+                        expected_resource_name=rn,
+                        region=reg_name,
+                        expected_display_name=str(ent["display_name"]),
+                        expected_request_id=str(ent.get("request_id") or ""),
+                        expected_service_account=str(ent.get("service_account") or ""),
+                    )
+                    st = str(live.get("state") or "JOB_STATE_UNSPECIFIED")
+                    if st in _TERMINAL_STATES:
+                        billed = compute_job_actual_cost_usd(
+                            live,
+                            reserved_usd=float(ent.get("reserved_usd") or 0.0),
+                            spot_usd_per_hour=rate,
+                        )
+                        registry.update_state(
+                            rn,
+                            st,
+                            billed_usd=billed,
+                            start_time=str(live.get("startTime") or ""),
+                            end_time=str(live.get("endTime") or ""),
+                        )
+                        closed_spend += billed
+                        continue
 
-            if cancel_reason is not None:
-                to_cancel.append((h, cancel_reason))
+                    cancel_reason: str | None = None
+                    # 1. Stuck in PENDING > N min
+                    if st in _PENDING_STATES:
+                        pend_ts = _parse_iso_utc(live.get("createTime")) or _parse_iso_utc(ent.get("created_utc"))
+                        pend_elapsed = max(0.0, now_ts - pend_ts) if pend_ts is not None else 0.0
+                        if pend_elapsed >= pending_timeout_sec:
+                            cancel_reason = "pending_timeout"
 
-        for h, reason in to_cancel:
-            _cancel(h)
-            if h.resource_name not in cancelled_total:
-                cancelled_total.append(h.resource_name)
-                cancel_reasons[h.resource_name] = reason
+                    # 2. Exceeded server-side/registry max_runtime_sec
+                    if cancel_reason is None:
+                        start_ts = (
+                            _parse_iso_utc(live.get("startTime"))
+                            or _parse_iso_utc(live.get("createTime"))
+                            or _parse_iso_utc(ent.get("created_utc"))
+                        )
+                        elapsed_sec = max(0.0, now_ts - start_ts) if start_ts is not None else 0.0
+                        limit_sec = (
+                            float(max_runtime_sec_override)
+                            if max_runtime_sec_override > 0.0
+                            else float(ent.get("max_runtime_sec") or 0)
+                        )
+                        if limit_sec > 0.0 and elapsed_sec >= limit_sec:
+                            cancel_reason = "max_runtime_exceeded"
 
-        last_closed_spend = closed_spend
-        if once or not registry.list_active_entries():
-            break
-        time.sleep(watchdog_interval_sec)
+                    # 3. Orphaned after round reached terminal state without live launcher
+                    if cancel_reason is None:
+                        rid = str(ent.get("round_id") or "")
+                        term_rec = registry.terminal_rounds.get(rid) if rid else None
+                        if term_rec is not None and not _is_launcher_alive(ent, term_rec):
+                            cancel_reason = "orphaned_after_round_terminal"
+
+                    if cancel_reason is not None:
+                        to_cancel.append((h, cancel_reason))
+
+                for h, reason in to_cancel:
+                    _cancel(h)
+                    if h.resource_name not in cancelled_total:
+                        cancelled_total.append(h.resource_name)
+                        cancel_reasons[h.resource_name] = reason
+
+                last_closed_spend = closed_spend
+            except Exception as exc:
+                transient_errors += 1
+                print(f"[WATCHDOG WARN] Transient watchdog error (continuing): {exc}", file=sys.stderr)
+
+            if once or (max_iterations > 0 and iterations >= max_iterations):
+                break
+            if stop_flag["hit"] or (stop_event is not None and stop_event.is_set()):
+                break
+            if _round_finished_cleanly():
+                break
+            _sleep(watchdog_interval_sec)
+    finally:
+        if on_main_thread and prev_int is not None and prev_term is not None:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
 
     return {
         "status": "WATCHDOG_DONE",
         "iterations": iterations,
+        "transient_errors": transient_errors,
         "cancelled_count": len(cancelled_total),
         "cancelled": cancelled_total,
         "cancel_reasons": cancel_reasons,
@@ -1837,6 +2057,7 @@ def run_ar_round_orchestrator(
     poll_interval_sec: float = 30.0,
     max_preemptions: int = 3,
     max_parallel: int = 9,
+    min_comparable_results: int = LOCKED_AR_MIN_COMPARABLE_RESULTS,
     data_gcs_root: str = "",
     private_gcs_prefix: str = "",
     baseline_recipe_id: str = "",
@@ -1920,6 +2141,7 @@ def run_ar_round_orchestrator(
     ]
     active: dict[str, _ActiveTrial] = {}
     completed: dict[str, dict[str, Any]] = {}
+    incomplete: dict[str, dict[str, Any]] = {}
     failed: dict[str, dict[str, Any]] = {}
     closed_actual_usd = 0.0
     t_round_start = time.monotonic()
@@ -2084,9 +2306,24 @@ def run_ar_round_orchestrator(
                         continue
 
                     gcs_st = _read_status(rid)
-                    if state == "JOB_STATE_SUCCEEDED" and gcs_st and gcs_st.get("status") in ("OK", "DISQUALIFIED", "INCOMPLETE"):
+                    st_val = str(gcs_st.get("status") or "") if isinstance(gcs_st, dict) else ""
+                    if state == "JOB_STATE_SUCCEEDED" and st_val in ("OK", "DISQUALIFIED"):
                         completed[rid] = gcs_st
-                    elif tr.attempt_num <= max_preemptions and (gcs_st is None or gcs_st.get("status") != "OK"):
+                    elif st_val == "INCOMPLETE":
+                        if tr.attempt_num <= max_preemptions:
+                            pending_queue.append(
+                                {
+                                    "recipe_id": rid,
+                                    "recipe_gcs_uri": tr.recipe_gcs_uri,
+                                    "recipe_sha256": tr.recipe_sha256,
+                                    "recipe_generation": tr.recipe_generation,
+                                    "next_region_idx": (tr.region_idx + 1) % len(region_list),
+                                    "attempts": tr.attempt_num,
+                                }
+                            )
+                        else:
+                            incomplete[rid] = gcs_st
+                    elif tr.attempt_num <= max_preemptions:
                         pending_queue.append(
                             {
                                 "recipe_id": rid,
@@ -2126,8 +2363,13 @@ def run_ar_round_orchestrator(
     finally:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
-        if final_status == "DONE" and failed:
-            final_status = "PARTIAL_FAILED"
+        if final_status == "DONE":
+            if incomplete:
+                final_status = "INCOMPLETE"
+            elif failed:
+                final_status = "PARTIAL_FAILED"
+            elif len(completed) < min_comparable_results:
+                final_status = "INCOMPLETE"
         try:
             reg.record_round_terminal(
                 round_id=round_id,
@@ -2142,7 +2384,10 @@ def run_ar_round_orchestrator(
         "status": final_status,
         "round_id": round_id,
         "completed": completed,
+        "incomplete": incomplete,
         "failed": failed,
+        "comparable_count": len(completed),
+        "required_comparable_count": min_comparable_results,
         "actual_spent_usd": round(closed_actual_usd, 4),
         "estimated_spent_usd": round(_current_elapsed_usd(time.monotonic()), 4),
         "budget_usd": budget_usd,
@@ -2678,7 +2923,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pending_timeout_sec=args.pending_timeout_sec,
             round_deadline_sec=eff_deadline + 300.0,
             poll_interval_sec=args.poll_interval_sec,
-            max_preemptions=1,
+            max_preemptions=DEFAULT_SMOKE_MAX_PREEMPTIONS,
             round_id="smoke",
             registry=reg,
         )
