@@ -375,6 +375,7 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(ev.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
                 "launcher_pid": int(ev.get("launcher_pid") or 0),
                 "launcher_host": str(ev.get("launcher_host") or ""),
+                "launcher_instance_id": str(ev.get("launcher_instance_id") or ""),
                 "heartbeat_gcs_uri": str(ev.get("heartbeat_gcs_uri") or ""),
                 "heartbeat_ttl_sec": float(ev.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC),
                 "resolved_resource_name": prev_it.get("resolved_resource_name"),
@@ -404,6 +405,7 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(ev.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
                 "launcher_pid": int(ev.get("launcher_pid") or 0),
                 "launcher_host": str(ev.get("launcher_host") or ""),
+                "launcher_instance_id": str(ev.get("launcher_instance_id") or ""),
                 "heartbeat_gcs_uri": str(ev.get("heartbeat_gcs_uri") or ""),
                 "heartbeat_ttl_sec": float(ev.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC),
                 "state": prev_ent.get("state", "JOB_STATE_QUEUED"),
@@ -426,6 +428,17 @@ class SubmissionRegistry:
                 return
             ent = self.entries[rn]
             st = str(ev.get("state") or ent["state"])
+            if ent.get("terminal") or ent.get("state") in _TERMINAL_STATES:
+                # Terminal job states are irreversible across stale or replayed non-terminal events.
+                if st not in _TERMINAL_STATES:
+                    return
+                if ent.get("billed_usd") is None and ev.get("billed_usd") is not None:
+                    ent["billed_usd"] = float(ev["billed_usd"])
+                if not ent.get("start_time") and ev.get("start_time"):
+                    ent["start_time"] = ev["start_time"]
+                if not ent.get("end_time") and ev.get("end_time"):
+                    ent["end_time"] = ev["end_time"]
+                return
             ent["state"] = st
             ent["terminal"] = st in _TERMINAL_STATES
             if ev.get("billed_usd") is not None:
@@ -601,6 +614,7 @@ class SubmissionRegistry:
         attempt_num: int = 1,
         launcher_pid: int | None = None,
         launcher_host: str | None = None,
+        launcher_instance_id: str = "",
         heartbeat_gcs_uri: str = "",
         heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
     ) -> None:
@@ -628,6 +642,7 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(spot_usd_per_hour),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
+                "launcher_instance_id": str(launcher_instance_id or ""),
                 "heartbeat_gcs_uri": str(heartbeat_gcs_uri or ""),
                 "heartbeat_ttl_sec": float(heartbeat_ttl_sec),
             },
@@ -654,6 +669,7 @@ class SubmissionRegistry:
         spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
         launcher_pid: int | None = None,
         launcher_host: str | None = None,
+        launcher_instance_id: str = "",
         heartbeat_gcs_uri: str = "",
         heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
     ) -> None:
@@ -686,6 +702,7 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(spot_usd_per_hour),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
+                "launcher_instance_id": str(launcher_instance_id or ""),
                 "heartbeat_gcs_uri": str(heartbeat_gcs_uri or ""),
                 "heartbeat_ttl_sec": float(heartbeat_ttl_sec),
             },
@@ -729,13 +746,17 @@ class SubmissionRegistry:
         start_time: str = "",
         end_time: str = "",
     ) -> None:
-        if resource_name not in self.entries:
+        ent = self.entries.get(resource_name)
+        if ent is None:
+            return
+        st = str(state)
+        if (ent.get("terminal") or ent.get("state") in _TERMINAL_STATES) and st not in _TERMINAL_STATES:
             return
         self._append_event(
             {
                 "event_type": "STATE",
                 "resource_name": resource_name,
-                "state": str(state),
+                "state": st,
                 "billed_usd": round(float(billed_usd), 6) if billed_usd is not None else None,
                 "start_time": start_time,
                 "end_time": end_time,
@@ -1285,6 +1306,48 @@ def _verify_api_payload_is_capri(
             )
 
 
+def _validate_api_candidate_for_intent(
+    candidate: dict[str, Any],
+    *,
+    region: str,
+    expected_display_name: str,
+    expected_request_id: str,
+    expected_labels: dict[str, str] | None = None,
+    expected_service_account: str = "",
+) -> str:
+    """Validate that a Vertex API create/list candidate matches every recorded INTENT attribute."""
+    rn = _validate_resource_name(str(candidate.get("name") or ""), region=region)
+    _verify_api_payload_is_capri(
+        candidate,
+        expected_resource_name=rn,
+        region=region,
+        expected_display_name=expected_display_name,
+        expected_request_id=expected_request_id,
+        expected_service_account=expected_service_account,
+    )
+    api_dn = str(candidate.get("displayName") or "")
+    if not expected_display_name or api_dn != expected_display_name:
+        raise ValueError(
+            f"Vertex API displayName {api_dn!r} mismatches INTENT displayName {expected_display_name!r}"
+        )
+    raw_labels = candidate.get("labels")
+    if not isinstance(raw_labels, dict):
+        raise ValueError("Vertex API candidate missing labels dictionary")
+    api_labels = {str(k): str(v) for k, v in raw_labels.items()}
+    for k, exp_v in (expected_labels or {}).items():
+        if api_labels.get(str(k)) != str(exp_v):
+            raise ValueError(
+                f"Vertex API label {k!r}={api_labels.get(str(k))!r} mismatches INTENT {str(exp_v)!r}"
+            )
+    if expected_service_account and isinstance(candidate.get("jobSpec"), dict):
+        api_sa = str(candidate["jobSpec"].get("serviceAccount") or "")
+        if api_sa != expected_service_account:
+            raise ValueError(
+                f"Vertex API serviceAccount {api_sa!r} mismatches INTENT {expected_service_account!r}"
+            )
+    return rn
+
+
 def _require_server_filtered_capri_match(
     *,
     handle: VertexJobHandle,
@@ -1412,17 +1475,15 @@ def reconcile_pending_intents(
             continue
 
         matched_obj: dict[str, Any] | None = None
+        expected_labels = {str(k): str(v) for k, v in (it.get("labels") or {}).items()}
         for obj in matches:
             try:
-                rn = _validate_resource_name(str(obj.get("name") or ""), region=reg_name)
-                if str(obj.get("displayName") or "") != intent_dn:
-                    continue
-                _verify_api_payload_is_capri(
+                _validate_api_candidate_for_intent(
                     obj,
-                    expected_resource_name=rn,
                     region=reg_name,
                     expected_display_name=intent_dn,
                     expected_request_id=req_id,
+                    expected_labels=expected_labels,
                     expected_service_account=str(it.get("service_account") or ""),
                 )
                 matched_obj = obj
@@ -1437,7 +1498,7 @@ def reconcile_pending_intents(
                 project=proj,
                 region=reg_name,
                 display_name=intent_dn,
-                labels={str(k): str(v) for k, v in (matched_obj.get("labels") or it["labels"]).items()},
+                labels={str(k): str(v) for k, v in matched_obj["labels"].items()},
                 mode=str(it.get("mode") or ""),
                 service_account=str(it.get("service_account") or ""),
                 request_id=req_id,
@@ -1448,6 +1509,7 @@ def reconcile_pending_intents(
                 reserved_usd=float(it.get("reserved_usd") or 0.0),
                 max_runtime_sec=int(it.get("max_runtime_sec") or 0),
                 spot_usd_per_hour=float(it.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
+                launcher_instance_id=str(it.get("launcher_instance_id") or ""),
                 heartbeat_gcs_uri=str(it.get("heartbeat_gcs_uri") or ""),
                 heartbeat_ttl_sec=float(it.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC),
             )
@@ -1490,6 +1552,7 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
     sched_timeout_sec = int(spec.get("sched_timeout_sec") or 0)
     hb_uri = str(spec.get("heartbeat_gcs_uri") or "")
     hb_ttl = float(spec.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC)
+    launcher_instance_id = str(spec.get("launcher_instance_id") or "")
     # 1. Persist INTENT BEFORE calling gcloud create!
     registry.record_intent(
         request_id=request_id,
@@ -1505,6 +1568,7 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         recipe_id=str(spec.get("recipe_id") or ""),
         trial_key=str(spec.get("trial_key") or ""),
         attempt_num=int(spec.get("attempt_num") or 1),
+        launcher_instance_id=launcher_instance_id,
         heartbeat_gcs_uri=hb_uri,
         heartbeat_ttl_sec=hb_ttl,
     )
@@ -1547,26 +1611,47 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
 
     if created is None:
         # Lost/ambiguous create response: reconcile by unique capri_request_id label;
-        # if not visible yet, keep INTENT open in registry for subsequent reconcile!
+        # validate candidate against INTENT before committing CREATED so mismatched candidates keep INTENT open!
         try:
             matches = _list_capri_jobs_by_request_id(project=project, region=spec["region"], request_id=request_id)
         except Exception:
             matches = []
-        if matches:
-            created = matches[0]
+        validated_match: dict[str, Any] | None = None
+        for cand in matches:
+            try:
+                _validate_api_candidate_for_intent(
+                    cand,
+                    region=spec["region"],
+                    expected_display_name=spec["displayName"],
+                    expected_request_id=request_id,
+                    expected_labels=dict(spec["labels"]),
+                    expected_service_account=sa,
+                )
+                validated_match = cand
+                break
+            except Exception:
+                continue
+        if validated_match is not None:
+            created = validated_match
         else:
             raise RuntimeError(f"gcloud ai custom-jobs create failed or ambiguous (INTENT retained open): {create_err}")
 
-    res_name = _validate_resource_name(str(created["name"]), region=spec["region"])
-    api_dn = str(created.get("displayName") or spec["displayName"])
-    api_labels = dict(created.get("labels") or spec["labels"])
+    res_name = _validate_api_candidate_for_intent(
+        created,
+        region=spec["region"],
+        expected_display_name=spec["displayName"],
+        expected_request_id=request_id,
+        expected_labels=dict(spec["labels"]),
+        expected_service_account=sa,
+    )
+    api_dn = str(created["displayName"])
+    api_labels = {str(k): str(v) for k, v in created["labels"].items()}
     api_handle = VertexJobHandle(
         resource_name=res_name,
         display_name=api_dn,
         region=spec["region"],
-        labels={str(k): str(v) for k, v in api_labels.items()},
+        labels=api_labels,
     )
-    assert_capri_job_isolation(api_handle)
 
     # 2. Confirm CREATED linking request_id -> resource_name
     registry.record_submission(
@@ -1584,6 +1669,7 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         attempt_num=int(spec.get("attempt_num") or 1),
         reserved_usd=float(spec.get("estimated_max_cost_usd") or 0.0),
         max_runtime_sec=sched_timeout_sec,
+        launcher_instance_id=launcher_instance_id,
         heartbeat_gcs_uri=hb_uri,
         heartbeat_ttl_sec=hb_ttl,
     )
@@ -1911,7 +1997,12 @@ def run_cleanup(
     )
     still_non_terminal = [h.resource_name for h in pending_handles]
     unresolved_intents = [str(it["request_id"]) for it in registry.list_pending_intents()]
-    clean_status = "CLEAN" if (not still_non_terminal and not unresolved_intents) else "PENDING_CLEANUP"
+    remaining_active = [str(e["resource_name"]) for e in registry.list_active_entries()]
+    clean_status = (
+        "CLEAN"
+        if (not still_non_terminal and not unresolved_intents and not remaining_active)
+        else "PENDING_CLEANUP"
+    )
     return {
         "status": clean_status,
         "cancelled_count": len(cancelled),
@@ -1919,6 +2010,7 @@ def run_cleanup(
         "already_terminal": already_terminal,
         "still_non_terminal": still_non_terminal,
         "unresolved_intents": unresolved_intents,
+        "remaining_active": remaining_active,
     }
 
 
@@ -2004,8 +2096,12 @@ def run_watchdog(
             hb_ttl = float(ent.get("heartbeat_ttl_sec") or heartbeat_ttl_sec)
             hb = _read_hb(hb_uri)
             if isinstance(hb, dict):
-                if str(hb.get("status") or "").upper() in ("EXITED", "DEAD", "TERMINAL"):
-                    return "dead_launcher_heartbeat"
+                hb_status = str(hb.get("status") or "").upper()
+                ent_inst = str(ent.get("launcher_instance_id") or "").strip()
+                hb_inst = str(hb.get("launcher_instance_id") or "").strip()
+                if hb_status in ("EXITED", "DEAD", "TERMINAL"):
+                    if not ent_inst or (hb_inst and hb_inst == ent_inst):
+                        return "dead_launcher_heartbeat"
                 hb_ts = _parse_iso_utc(hb.get("timestamp_utc"))
                 if hb_ts is not None and (now_ts - hb_ts) > hb_ttl:
                     return "dead_launcher_heartbeat"
@@ -2179,6 +2275,35 @@ class _ActiveTrial:
     last_state: str = "JOB_STATE_QUEUED"
     cancelling: bool = False
     cancel_reason: str = ""
+
+
+class _HeartbeatLoop:
+    """Background daemon thread keeping launcher heartbeat fresh across blocking RPCs."""
+
+    def __init__(self, write_fn: Callable[[str], None] | None, *, interval_sec: float) -> None:
+        self._write_fn = write_fn
+        self._interval_sec = max(0.01, float(interval_sec))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._write_fn is None:
+            return
+        self._write_fn("ALIVE")
+        self._thread = threading.Thread(target=self._run, name="capri-heartbeat", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        assert self._write_fn is not None
+        while not self._stop.wait(self._interval_sec):
+            self._write_fn("ALIVE")
+
+    def stop(self, final_status: str = "EXITED") -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        if self._write_fn is not None:
+            self._write_fn(final_status)
 
 
 def _wait_all_cancelled_terminal(
@@ -2381,8 +2506,10 @@ def run_ar_round_orchestrator(
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
 
     final_status = "DONE"
+    launcher_instance_id = f"{round_id}_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:10]}"
     hb_uri = f"{gcs_root.rstrip('/')}/vertex_registry/heartbeats/{round_id}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
     eff_hb_ttl = max(float(heartbeat_ttl_sec), float(poll_interval_sec) * 3.0)
+    hb_interval = min(15.0, max(0.01, eff_hb_ttl / 3.0))
     _hb_writer = write_heartbeat_fn or (_write_heartbeat_json if create_fn is None else None)
 
     def _emit_hb(hb_status: str) -> None:
@@ -2395,6 +2522,7 @@ def run_ar_round_orchestrator(
                     "round_id": round_id,
                     "mode": "ar-round",
                     "status": hb_status,
+                    "launcher_instance_id": launcher_instance_id,
                     "host": socket.gethostname(),
                     "pid": os.getpid(),
                     "heartbeat_ttl_sec": eff_hb_ttl,
@@ -2404,10 +2532,10 @@ def run_ar_round_orchestrator(
         except Exception:
             pass
 
-    _emit_hb("ALIVE")
+    hb_loop = _HeartbeatLoop(_emit_hb if _hb_writer is not None else None, interval_sec=hb_interval)
+    hb_loop.start()
     try:
         while pending_queue or active:
-            _emit_hb("ALIVE")
             if interrupted["flag"]:
                 _abort_active()
                 final_status = "INTERRUPTED"
@@ -2456,6 +2584,7 @@ def run_ar_round_orchestrator(
                     baseline_replica_recipe_id=baseline_replica_recipe_id,
                     noise_replica_pairs=noise_replica_pairs,
                 )
+                spec["launcher_instance_id"] = launcher_instance_id
                 spec["heartbeat_gcs_uri"] = hb_uri if _hb_writer is not None else ""
                 spec["heartbeat_ttl_sec"] = eff_hb_ttl
                 worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
@@ -2609,7 +2738,7 @@ def run_ar_round_orchestrator(
             )
         except Exception:
             pass
-        _emit_hb("EXITED")
+        hb_loop.stop("EXITED")
 
     return {
         "status": final_status,
@@ -2683,8 +2812,10 @@ def run_single_job_orchestrator(
     reg_idx = 0
     eff_round_id = round_id or mode
     final_status = "FAILED"
+    launcher_instance_id = f"{eff_round_id}_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:10]}"
     hb_uri = f"{gcs_root.rstrip('/')}/vertex_registry/heartbeats/{eff_round_id}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
     eff_hb_ttl = max(float(heartbeat_ttl_sec), float(poll_interval_sec) * 3.0)
+    hb_interval = min(15.0, max(0.01, eff_hb_ttl / 3.0))
     _hb_writer = write_heartbeat_fn or (_write_heartbeat_json if create_fn is None else None)
 
     def _emit_single_hb(hb_status: str) -> None:
@@ -2697,6 +2828,7 @@ def run_single_job_orchestrator(
                     "round_id": eff_round_id,
                     "mode": mode,
                     "status": hb_status,
+                    "launcher_instance_id": launcher_instance_id,
                     "host": socket.gethostname(),
                     "pid": os.getpid(),
                     "heartbeat_ttl_sec": eff_hb_ttl,
@@ -2706,10 +2838,10 @@ def run_single_job_orchestrator(
         except Exception:
             pass
 
-    _emit_single_hb("ALIVE")
+    hb_loop = _HeartbeatLoop(_emit_single_hb if _hb_writer is not None else None, interval_sec=hb_interval)
+    hb_loop.start()
     try:
         for attempt in range(1, max_preemptions + 2):
-            _emit_single_hb("ALIVE")
             if (time.monotonic() - t_start) >= round_deadline_sec:
                 final_status = "ROUND_DEADLINE_EXCEEDED"
                 return {
@@ -2722,6 +2854,7 @@ def run_single_job_orchestrator(
                 }
             spec = build_spec_fn(region_list[reg_idx % len(region_list)], attempt)
             eff_round_id = round_id or str(spec.get("round_id") or spec.get("run_name") or mode)
+            spec["launcher_instance_id"] = launcher_instance_id
             spec["heartbeat_gcs_uri"] = hb_uri if _hb_writer is not None else ""
             spec["heartbeat_ttl_sec"] = eff_hb_ttl
             worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
@@ -2826,7 +2959,7 @@ def run_single_job_orchestrator(
             )
         except Exception:
             pass
-        _emit_single_hb("EXITED")
+        hb_loop.stop("EXITED")
 
 
 # ---------------------------------------------------------------------------

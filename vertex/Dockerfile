@@ -30,9 +30,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HF_MODEL_ID="google/gemma-4-E4B-it" \
     HF_MODEL_REVISION="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c" \
     CAPRI_REPO_DIR="/workspace/capri-gemma4-e4b" \
-    PYTHONPATH="/workspace/capri-gemma4-e4b:/workspace/capri-gemma4-e4b/src"
+    PYTHONPATH="/workspace/capri-gemma4-e4b:/workspace/capri-gemma4-e4b/src" \
+    EXPECTED_PYTHON_EXECUTABLE="/opt/capri-venv/bin/python"
 
-# System dependencies + Google Cloud CLI (`gcloud storage`) + build tools for optional llama.cpp GGUF export
+# System dependencies + Google Cloud CLI (`gcloud storage`) + build tools for optional llama.cpp GGUF export.
+# After apt installs google-cloud-cli, verify /usr/bin/python3 still imports base image torch and create
+# an explicit venv (/opt/capri-venv) with --system-site-packages to satisfy PEP 668 cleanly without bypassing managed-environment checks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       apt-transport-https \
       build-essential \
@@ -42,16 +45,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git \
       gnupg \
       procps \
+      python3-venv \
     && curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
          | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg \
     && echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
          > /etc/apt/sources.list.d/google-cloud-sdk.list \
     && apt-get update && apt-get install -y --no-install-recommends google-cloud-cli \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/bin/python3 -c "import sys, torch; print('base_python:', sys.executable, 'torch:', torch.__version__, 'cuda:', torch.version.cuda)" \
+    && /usr/bin/python3 -m venv --system-site-packages /opt/capri-venv
+
+ENV PATH="/opt/capri-venv/bin:${PATH}"
 
 # Exact pinned ML stack matching train/stage_c_driver.py (PINNED_COLAB_PACKAGES)
-# Torch 2.14.1 is supplied by the official PyTorch/CUDA base image above.
-RUN python3 -m pip install --no-cache-dir \
+# Torch 2.14.1 is supplied via --system-site-packages from the official PyTorch/CUDA base image above.
+RUN /opt/capri-venv/bin/python -m pip install --no-cache-dir \
       "transformers==5.19.0" \
       "huggingface-hub==2.5.0" \
       "peft==0.22.0" \
@@ -67,7 +75,7 @@ RUN python3 -m pip install --no-cache-dir \
 
 # Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (no heredoc for Docker 20.10 / Cloud Build compatibility)
 COPY vertex/verify_image.py /tmp/verify_image.py
-RUN python3 -m pip check && python3 /tmp/verify_image.py && rm -f /tmp/verify_image.py
+RUN /opt/capri-venv/bin/python -m pip check && /opt/capri-venv/bin/python /tmp/verify_image.py && rm -f /tmp/verify_image.py
 
 ARG SOURCE_GIT_SHA=""
 ENV CAPRI_SOURCE_GIT_SHA="${SOURCE_GIT_SHA}"
@@ -75,8 +83,8 @@ ENV CAPRI_SOURCE_GIT_SHA="${SOURCE_GIT_SHA}"
 WORKDIR /workspace/capri-gemma4-e4b
 COPY . /workspace/capri-gemma4-e4b
 
-# Stamp exact source commit SHA into image code_manifest.json when provided and verify all 27 file hashes
-RUN if [ -n "${SOURCE_GIT_SHA}" ]; then python3 -m ar.build_code_manifest --manifest-out /workspace/capri-gemma4-e4b/ar/code_manifest.json --repo-root /workspace/capri-gemma4-e4b --stamp-git-commit "${SOURCE_GIT_SHA}"; fi \
-    && python3 -c "from pathlib import Path; from ar.build_code_manifest import verify_code_manifest; print(verify_code_manifest(Path('/workspace/capri-gemma4-e4b')))"
+# Stamp exact source commit SHA into image code_manifest.json when provided and verify all tracked file hashes
+RUN if [ -n "${SOURCE_GIT_SHA}" ]; then /opt/capri-venv/bin/python -m ar.build_code_manifest --manifest-out /workspace/capri-gemma4-e4b/ar/code_manifest.json --repo-root /workspace/capri-gemma4-e4b --stamp-git-commit "${SOURCE_GIT_SHA}"; fi \
+    && /opt/capri-venv/bin/python -c "from pathlib import Path; from ar.build_code_manifest import verify_code_manifest; print(verify_code_manifest(Path('/workspace/capri-gemma4-e4b')))"
 
-ENTRYPOINT ["python3", "-m", "vertex.entrypoint"]
+ENTRYPOINT ["/opt/capri-venv/bin/python", "-m", "vertex.entrypoint"]

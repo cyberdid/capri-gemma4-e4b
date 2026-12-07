@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "9b1241b81007a1f0b25b1b8067937302db81405e",
+  "git_commit": "a4e2458b5f442f72fd6323e4e884ea40af73f1fd",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -22,7 +22,7 @@
     "scripts/run_stage_C.sh": "682099553c5001afec98b6e785edb9f136e9869f453b8e04fbd2e1bc5840a209",
     "scripts/run_vertex.sh": "6aff4a9293b8fc701b10dddb080e257fba5286da23edf1048a6c74d5e29d2316",
     "vertex/entrypoint.py": "5d2bd2266d9121e7023d0e9126976487af5987360d8e0b93e8551f207422bcfe",
-    "vertex/launcher.py": "bb79b2ef4175b7189244cb2d68fc49b4ab211058ccdc521f49fa50b4b222271c",
+    "vertex/launcher.py": "b5b24a749322e0b9ee896bdfaaeb10c2a1259b0a983a4a06757133329e601dcc",
     "train/train_sft_qlora.py": "9622021d2b09af01d1516ab1cdfc2f87af607d94b5f45522e00a6477f36c078e",
     "train/stage_c_driver.py": "67a96b5a8a2c651df6ec73d7eb642defbd1453d0ef60f659bf3e082f32dc6909",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
@@ -37,5 +37,5 @@
     "contracts/b12_runtime_profile.json": "c599973ede626e29c08797997b6598ec29f706434a946366ea15ce4bc8f9a58b",
     "manifests/stage_B_manifest.json": "ccc542bfb7795b4c2c216cb3c8c4872c47a851a4f7455194ef111701dab6271c"
   },
-  "generated_utc": "2026-12-07T09:53:43Z"
+  "generated_utc": "2026-12-07T10:08:16Z"
 }

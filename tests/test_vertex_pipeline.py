@@ -63,7 +63,10 @@ def test_1_dockerfile_pins_packages_hf_revision_and_entrypoint() -> None:
         assert pkg in txt, f"Missing pinned package {pkg!r} in vertex/Dockerfile"
     assert PINNED_HF_MODEL_ID in txt
     assert PINNED_HF_MODEL_REVISION in txt
-    assert 'ENTRYPOINT ["python3", "-m", "vertex.entrypoint"]' in txt
+    assert 'ENTRYPOINT ["/opt/capri-venv/bin/python", "-m", "vertex.entrypoint"]' in txt
+    assert "--system-site-packages /opt/capri-venv" in txt
+    assert "/opt/capri-venv/bin/python -m pip install" in txt
+    assert "--break-system-packages" not in txt
     assert 'LABEL project="capri"' in txt
     # Cloud Build config exists alongside Dockerfile
     assert (REPO_ROOT / "vertex" / "cloudbuild.yaml").is_file()
@@ -3329,3 +3332,298 @@ def test_33_cloudbuild_source_sha_stamped_into_manifest_and_used_by_ar_audit(tmp
     prov = run_trial._resolve_audit_info(repo_root=fake_repo, code_manifest_path=mf_path, skip_code_manifest=False)
     assert prov["git_commit"] == new_sha
     assert prov["code_manifest_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 34. VERTEX6 Fix A: Explicit venv interpreter in Dockerfile (no PEP 668 error) & verify_image.py check
+# ---------------------------------------------------------------------------
+
+
+def test_34_dockerfile_uses_explicit_venv_interpreter_and_verify_image_checks_torch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import verify_image
+
+    dockerfile_txt = (REPO_ROOT / "vertex" / "Dockerfile").read_text(encoding="utf-8")
+    assert "python3-venv" in dockerfile_txt
+    assert "/usr/bin/python3 -m venv --system-site-packages /opt/capri-venv" in dockerfile_txt
+    assert "/opt/capri-venv/bin/python -m pip install" in dockerfile_txt
+    assert "/opt/capri-venv/bin/python -m pip check" in dockerfile_txt
+    assert "/opt/capri-venv/bin/python /tmp/verify_image.py" in dockerfile_txt
+    assert "/opt/capri-venv/bin/python -m ar.build_code_manifest" in dockerfile_txt
+    assert 'ENTRYPOINT ["/opt/capri-venv/bin/python", "-m", "vertex.entrypoint"]' in dockerfile_txt
+    assert "--break-system-packages" not in dockerfile_txt
+    # Post-apt base python torch check ensures google-cloud-cli didn't hijack /usr/bin/python3
+    assert '/usr/bin/python3 -c "import sys, torch' in dockerfile_txt
+
+    # verify_image.verify_environment() must print sys.executable and fail on interpreter mismatch
+    assert hasattr(verify_image, "verify_environment")
+    monkeypatch.setenv("EXPECTED_PYTHON_EXECUTABLE", "/nonexistent/wrong/python")
+    with pytest.raises(RuntimeError, match="sys.executable|interpreter|EXPECTED_PYTHON_EXECUTABLE"):
+        verify_image.verify_environment()
+
+
+# ---------------------------------------------------------------------------
+# 35. VERTEX6 Fix B: Validate create/lost-create API candidates against INTENT
+# ---------------------------------------------------------------------------
+
+
+def test_35_lost_create_and_direct_create_validate_candidate_against_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import launcher
+
+    spec = launcher.build_smoke_job_spec(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        region="us-central1",
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+    )
+    req_id = spec["request_id"]
+    bad_rn = "projects/249916677093/locations/us-central1/customJobs/555001"
+
+    # 35a. Lost-create response: list API returns mismatched displayName/extra labels -> MUST NOT bind INTENT!
+    reg_lost = launcher.SubmissionRegistry(local_path=tmp_path / "reg_35a.jsonl")
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "rpc timeout"))
+    monkeypatch.setattr(
+        launcher,
+        "_list_capri_jobs_by_request_id",
+        lambda **_k: [
+            {
+                "name": bad_rn,
+                "displayName": "capri-other-unrelated-job",
+                "labels": dict(spec["labels"]),
+                "jobSpec": {},
+            }
+        ],
+    )
+    with pytest.raises(RuntimeError):
+        launcher.gcloud_create_custom_job(spec, registry=reg_lost)
+    assert reg_lost.entries == {}
+    assert reg_lost.intents[req_id]["terminal"] is False
+
+    # 35b. Lost-create response: mismatched intent labels (tampered mode) -> MUST NOT bind INTENT!
+    bad_labels = dict(spec["labels"])
+    bad_labels["mode"] = "tampered-mode"
+    monkeypatch.setattr(
+        launcher,
+        "_list_capri_jobs_by_request_id",
+        lambda **_k: [
+            {
+                "name": bad_rn,
+                "displayName": spec["displayName"],
+                "labels": bad_labels,
+                "jobSpec": {},
+            }
+        ],
+    )
+    with pytest.raises(RuntimeError):
+        launcher.gcloud_create_custom_job(spec, registry=reg_lost)
+    assert reg_lost.entries == {}
+    assert reg_lost.intents[req_id]["terminal"] is False
+
+    # 35c. Direct create response missing displayName / wrong labels MUST NOT fall back to spec["displayName"]
+    reg_direct = launcher.SubmissionRegistry(local_path=tmp_path / "reg_35c.jsonl")
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a[0],
+            0,
+            json.dumps({"name": bad_rn, "displayName": "capri-wrong-dn", "labels": dict(spec["labels"])}),
+            "",
+        ),
+    )
+    with pytest.raises(ValueError, match="displayName|mismatch"):
+        launcher.gcloud_create_custom_job(spec, registry=reg_direct)
+    assert reg_direct.entries == {}
+    assert reg_direct.intents[spec["request_id"]]["terminal"] is False
+
+
+# ---------------------------------------------------------------------------
+# 36. VERTEX6 Fix C: Terminal states are irreversible on registry replay
+# ---------------------------------------------------------------------------
+
+
+def test_36_terminal_state_irreversible_across_stale_running_replay(tmp_path: Path) -> None:
+    from vertex import launcher
+
+    rn = "projects/249916677093/locations/us-central1/customJobs/666001"
+    ev_i = {
+        "schema_version": 2, "event_id": "ei", "timestamp_utc": "2026-12-07T09:00:00Z",
+        "event_type": "INTENT", "request_id": "req-term-1",
+        "project": launcher.DEFAULT_GCP_PROJECT, "region": "us-central1",
+        "display_name": "capri-smoke-v6c-a1", "labels": {"project": "capri", "capri_request_id": "req-term-1"},
+        "mode": "smoke", "round_id": "v6c", "reserved_usd": 1.0, "max_runtime_sec": 600,
+    }
+    ev_c = {
+        "schema_version": 2, "event_id": "ec", "timestamp_utc": "2026-12-07T09:00:05Z",
+        "event_type": "CREATED", "request_id": "req-term-1", "resource_name": rn,
+        "project": launcher.DEFAULT_GCP_PROJECT, "region": "us-central1",
+        "display_name": "capri-smoke-v6c-a1", "labels": {"project": "capri", "capri_request_id": "req-term-1"},
+        "mode": "smoke", "round_id": "v6c", "reserved_usd": 1.0, "max_runtime_sec": 600,
+    }
+    ev_done = {
+        "schema_version": 2, "event_id": "es_done", "timestamp_utc": "2026-12-07T09:05:00Z",
+        "event_type": "STATE", "resource_name": rn, "state": "JOB_STATE_SUCCEEDED", "billed_usd": 0.42,
+    }
+    ev_stale_run = {
+        "schema_version": 2, "event_id": "es_stale", "timestamp_utc": "2026-12-07T09:05:30Z",
+        "event_type": "STATE", "resource_name": rn, "state": "JOB_STATE_RUNNING", "billed_usd": None,
+    }
+
+    reg_path = tmp_path / "reg_36.jsonl"
+    reg_path.write_text("".join(json.dumps(x) + "\n" for x in [ev_i, ev_c, ev_done, ev_stale_run]), encoding="utf-8")
+    reg = launcher.SubmissionRegistry(local_path=reg_path)
+    assert reg.entries[rn]["terminal"] is True
+    assert reg.entries[rn]["state"] == "JOB_STATE_SUCCEEDED"
+    assert reg.entries[rn]["billed_usd"] == pytest.approx(0.42)
+    assert reg.list_active_entries() == []
+
+
+# ---------------------------------------------------------------------------
+# 37. VERTEX6 Fix D: Background heartbeat thread, instance-scoped EXITED, cleanup post-reconcile active check
+# ---------------------------------------------------------------------------
+
+
+def test_37_background_heartbeat_thread_instance_scoping_and_cleanup_post_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import launcher
+
+    # 37a. Background heartbeat thread emits ALIVE during a slow RPC and EXITED shares exact launcher_instance_id
+    hb_events: list[dict[str, Any]] = []
+    reg_hb = launcher.SubmissionRegistry(local_path=tmp_path / "reg_37a.jsonl")
+    rn_hb = "projects/249916677093/locations/us-central1/customJobs/777001"
+    monkeypatch.setattr(launcher, "verify_smoke_passed_for_image", lambda **_k: {"status": "OK"})
+
+    def _slow_describe(h: launcher.VertexJobHandle) -> dict[str, Any]:
+        time.sleep(0.18)
+        return {
+            "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+            "state": "JOB_STATE_SUCCEEDED", "createTime": "2026-12-07T09:00:00Z",
+            "startTime": "2026-12-07T09:00:10Z", "endTime": "2026-12-07T09:01:10Z",
+        }
+
+    def _create_hb(spec: dict[str, Any]) -> launcher.VertexJobHandle:
+        h = launcher.VertexJobHandle(
+            resource_name=rn_hb, display_name=spec["displayName"], region=spec["region"], labels=dict(spec["labels"])
+        )
+        reg_hb.record_intent(
+            request_id=spec["request_id"], project=spec["project"], region=spec["region"],
+            display_name=spec["displayName"], labels=dict(spec["labels"]), mode="smoke",
+            reserved_usd=1.0, max_runtime_sec=600, round_id="smoke_v6d",
+            heartbeat_gcs_uri=spec.get("heartbeat_gcs_uri", ""), heartbeat_ttl_sec=spec.get("heartbeat_ttl_sec", 60.0),
+            launcher_instance_id=str(spec.get("launcher_instance_id") or ""),
+        )
+        reg_hb.record_submission(
+            resource_name=rn_hb, request_id=spec["request_id"], project=spec["project"], region=spec["region"],
+            display_name=spec["displayName"], labels=dict(spec["labels"]), mode="smoke",
+            reserved_usd=1.0, max_runtime_sec=600, round_id="smoke_v6d",
+            heartbeat_gcs_uri=spec.get("heartbeat_gcs_uri", ""), heartbeat_ttl_sec=spec.get("heartbeat_ttl_sec", 60.0),
+            launcher_instance_id=str(spec.get("launcher_instance_id") or ""),
+        )
+        return h
+
+    out_s = launcher.run_single_job_orchestrator(
+        mode="smoke",
+        build_spec_fn=lambda r, _att: launcher.build_smoke_job_spec(
+            project=launcher.DEFAULT_GCP_PROJECT, region=r,
+            image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "b" * 64,
+            gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        ),
+        project=launcher.DEFAULT_GCP_PROJECT,
+        regions=["us-central1"],
+        image_uri="us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "b" * 64,
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        round_id="smoke_v6d",
+        poll_interval_sec=0.01,
+        heartbeat_ttl_sec=0.09,
+        registry=reg_hb,
+        create_fn=_create_hb,
+        describe_fn=_slow_describe,
+        cancel_fn=lambda _h: None,
+        write_heartbeat_fn=lambda _u, payload: hb_events.append(dict(payload)),
+    )
+    assert out_s["status"] == "DONE"
+    alive_events = [e for e in hb_events if e.get("status") == "ALIVE"]
+    exited_events = [e for e in hb_events if e.get("status") == "EXITED"]
+    # With ~0.18s slow describe and ~0.03s daemon interval, >=3 ALIVE events must occur in background!
+    assert len(alive_events) >= 3, f"Expected background heartbeat thread to fire multiple ALIVE events, got {hb_events}"
+    assert len(exited_events) == 1
+    inst_ids = {e.get("launcher_instance_id") for e in hb_events}
+    assert len(inst_ids) == 1 and bool(next(iter(inst_ids)))
+
+    # 37b. EXITED heartbeat from a DIFFERENT launcher_instance_id must NOT trigger dead_launcher_heartbeat
+    reg_inst = launcher.SubmissionRegistry(local_path=tmp_path / "reg_37b.jsonl")
+    rn_mine = "projects/249916677093/locations/us-central1/customJobs/777002"
+    rn_other = "projects/249916677093/locations/us-central1/customJobs/777003"
+    shared_hb = "gs://capri-vertex-0673870453/capri-gemma4-e4b/vertex_registry/heartbeats/shared.json"
+    for rn, req_id, inst in [(rn_mine, "req-inst-mine", "inst-A"), (rn_other, "req-inst-other", "inst-B")]:
+        reg_inst.record_intent(
+            request_id=req_id, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=f"capri-ar-inst-{req_id}-a1", labels={"project": "capri", "capri_request_id": req_id},
+            mode="ar-trial", reserved_usd=2.0, max_runtime_sec=7200, round_id="inst_r",
+            heartbeat_gcs_uri=shared_hb, heartbeat_ttl_sec=120.0, launcher_instance_id=inst,
+        )
+        reg_inst.record_submission(
+            resource_name=rn, request_id=req_id, project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+            display_name=f"capri-ar-inst-{req_id}-a1", labels={"project": "capri", "capri_request_id": req_id},
+            mode="ar-trial", reserved_usd=2.0, max_runtime_sec=7200, round_id="inst_r",
+            heartbeat_gcs_uri=shared_hb, heartbeat_ttl_sec=120.0, launcher_instance_id=inst,
+        )
+    from datetime import datetime, timezone
+    now_ref = datetime(2026, 12, 7, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+    wd_cancelled: list[str] = []
+    launcher.run_watchdog(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        registry=reg_inst,
+        once=True,
+        describe_fn=lambda h: {
+            "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+            "state": "JOB_STATE_RUNNING", "createTime": "2026-12-07T09:58:00Z", "startTime": "2026-12-07T09:58:30Z",
+        },
+        cancel_fn=lambda h: wd_cancelled.append(h.resource_name),
+        read_heartbeat_fn=lambda _u: {
+            "status": "EXITED",
+            "launcher_instance_id": "inst-A",
+            "timestamp_utc": "2026-12-07T09:59:50Z",
+            "heartbeat_ttl_sec": 120.0,
+        },
+        now_utc_fn=lambda: now_ref,
+    )
+    assert rn_mine in wd_cancelled
+    assert rn_other not in wd_cancelled
+
+    # 37c. run_cleanup MUST NOT return CLEAN if final reconcile_pending_intents promotes a newly active job!
+    reg_late = launcher.SubmissionRegistry(local_path=tmp_path / "reg_37c.jsonl")
+    rn_late = "projects/249916677093/locations/us-central1/customJobs/777004"
+    late_labels = {"project": "capri", "capri_request_id": "req-late-1"}
+    reg_late.record_intent(
+        request_id="req-late-1", project=launcher.DEFAULT_GCP_PROJECT, region="us-central1",
+        display_name="capri-ar-late-r1-a1", labels=late_labels,
+        mode="ar-trial", reserved_usd=2.0, max_runtime_sec=600, round_id="late_r",
+    )
+    list_calls = {"n": 0}
+
+    def _lister_late(**_k: Any) -> list[dict[str, Any]]:
+        list_calls["n"] += 1
+        # Call 1 (start of run_cleanup): not visible yet; Call 2 (final reconcile): appears as active!
+        if list_calls["n"] < 2:
+            return []
+        return [{
+            "name": rn_late, "displayName": "capri-ar-late-r1-a1", "labels": late_labels, "jobSpec": {},
+        }]
+
+    res_clean = launcher.run_cleanup(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        registry=reg_late,
+        list_by_request_id_fn=_lister_late,
+        describe_fn=lambda h: {
+            "name": h.resource_name, "displayName": h.display_name, "labels": h.labels,
+            "state": "JOB_STATE_PENDING",
+        },
+        cancel_fn=lambda _h: None,
+    )
+    assert res_clean["status"] == "PENDING_CLEANUP"
+    assert rn_late in res_clean["remaining_active"]
