@@ -327,8 +327,6 @@ def _classify_row_source(row: dict[str, Any]) -> str:
         return "aya_uk"
     if "oasst2" in src:
         return "oasst2_en"
-    if "helpsteer2" in src:
-        return "helpsteer2"
     if "self_replay" in src:
         return "self_replay"
     if str(row.get("origin") or "").lower() == "open":

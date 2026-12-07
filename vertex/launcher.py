@@ -2414,6 +2414,10 @@ def _validate_unique_recipe_specs(recipe_specs: Sequence[dict[str, str]]) -> Non
         seen_uris.add(uri)
 
 
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _is_finite_float(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
@@ -2457,10 +2461,12 @@ def _validate_completed_trial_status(
         and _is_finite_float(gcs_st.get("behavior_score"))
     ):
         return False, "missing_or_nonfinite_eval_metrics"
-    if int(gcs_st.get("fixed_steps") or 0) != int(expected_fixed_steps):
-        return False, f"fixed_steps_mismatch:{gcs_st.get('fixed_steps')!r}!={expected_fixed_steps}"
-    if int(gcs_st.get("steps") or 0) != int(expected_fixed_steps):
-        return False, f"steps_mismatch:{gcs_st.get('steps')!r}!={expected_fixed_steps}"
+    raw_fixed_steps = gcs_st.get("fixed_steps")
+    if not _is_exact_int(raw_fixed_steps) or raw_fixed_steps != int(expected_fixed_steps):
+        return False, f"fixed_steps_mismatch:{raw_fixed_steps!r}!={expected_fixed_steps}"
+    raw_steps = gcs_st.get("steps")
+    if not _is_exact_int(raw_steps) or raw_steps != int(expected_fixed_steps):
+        return False, f"steps_mismatch:{raw_steps!r}!={expected_fixed_steps}"
     if gcs_st.get("scheduler_horizon_matched") is not True:
         return False, "scheduler_horizon_not_matched"
     if str(gcs_st.get("score_formula_version") or "") != expected_score_formula:

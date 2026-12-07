@@ -1,7 +1,7 @@
 schema_version: 1
 recipe_id: "vx_r2_08_combo_all_pools_seed2"
 replica_of: "vx_r2_07_combo_all_pools"
-description: "vx_round2 variant 08: seed2 noise-floor replica of vx_r2_07_combo_all_pools (identical 2498-row combo mix, seed=1337)."
+description: "vx_round2 variant 08: seed2 noise-floor replica of vx_r2_07_combo_all_pools (identical 2342-row combo mix, seed=1337)."
 hypothesis: "Measures run-to-run seed variance on the combined multi-pool mix to confirm gains exceed noise."
 lora:
   r: 32
@@ -24,4 +24,4 @@ data:
     nemotron_tc: 102
     when2call: 102
     nl2sh_alfa: 150
-    helpsteer2: 199
+    human_replay_v2: 43

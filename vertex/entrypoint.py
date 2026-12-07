@@ -299,17 +299,20 @@ def _find_committed_trial_row(
     round_id: str,
     recipe_id: str,
     trial_key: str | None = None,
+    match_fn: Any | None = None,
 ) -> dict[str, Any] | None:
     for row in entries:
         if trial_key and str(row.get("trial_key") or "") == trial_key:
-            return dict(row)
+            if match_fn is None or match_fn(row):
+                return dict(row)
     for row in entries:
         if (
             str(row.get("round_id") or "") == round_id
             and str(row.get("recipe_id") or "") == recipe_id
             and str(row.get("status") or "") in ("OK", "DISQUALIFIED")
         ):
-            return dict(row)
+            if match_fn is None or match_fn(row):
+                return dict(row)
     return None
 
 
@@ -399,6 +402,53 @@ def _run_cancellable_trial_subprocess(
 # ---------------------------------------------------------------------------
 
 
+_LEDGER_BINDING_KEYS: tuple[str, ...] = (
+    "recipe_file_sha256",
+    "recipe_hash",
+    "image_digest",
+    "fixed_steps",
+    "steps",
+    "scheduler_horizon_matched",
+    "val_sha256",
+    "dev_subset_sha256",
+    "score_formula_version",
+)
+
+
+def _entry_binding_match(candidate: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Default input-binding predicate for CAS ledger idempotency when no explicit match_fn is passed."""
+    entry_tk = str(entry.get("trial_key") or "").strip()
+    entry_aid = str(entry.get("attempt_id") or "").strip()
+    if entry_tk and entry_aid and str(candidate.get("trial_key") or "") == entry_tk and str(candidate.get("attempt_id") or "") == entry_aid:
+        return True
+    has_full_binding = (
+        bool(str(entry.get("recipe_file_sha256") or "").strip())
+        and bool(str(entry.get("recipe_hash") or "").strip())
+        and bool(str(entry.get("image_digest") or "").strip())
+        and _is_exact_int(entry.get("fixed_steps"))
+        and bool(str(entry.get("val_sha256") or "").strip())
+        and bool(str(entry.get("dev_subset_sha256") or "").strip())
+    )
+    if has_full_binding:
+        return _ledger_row_matches_current_inputs(
+            candidate,
+            expected_recipe_file_sha256=str(entry["recipe_file_sha256"]),
+            expected_recipe_hash=str(entry["recipe_hash"]),
+            expected_image_digest=str(entry["image_digest"]),
+            expected_fixed_steps=int(entry["fixed_steps"]),
+            expected_val_sha256=str(entry["val_sha256"]),
+            expected_dev_sha256=str(entry["dev_subset_sha256"]),
+            expected_score_formula=str(entry.get("score_formula_version") or "v3"),
+        )
+    for key in _LEDGER_BINDING_KEYS:
+        if key in entry and entry[key] is not None:
+            cand_v = candidate.get(key)
+            ent_v = entry[key]
+            if type(cand_v) is not type(ent_v) or cand_v != ent_v:
+                return False
+    return True
+
+
 def append_ledger_entry_cas(
     entry: dict[str, Any],
     *,
@@ -407,19 +457,32 @@ def append_ledger_entry_cas(
     round_id: str,
     gpu_type: str,
     max_retries: int = MAX_LEDGER_CAS_RETRIES,
+    match_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Append ``entry`` to GCS ``ledger.jsonl`` idempotently via ``trial_key`` + CAS retries."""
+    """Append ``entry`` to GCS ``ledger.jsonl`` idempotently via ``trial_key`` + input binding + CAS retries."""
     validate_capri_gcs_uri(ledger_gcs)
     trial_key = str(entry.get("trial_key") or "").strip()
+    attempt_id = str(entry.get("attempt_id") or "").strip()
     recipe_id = str(entry.get("recipe_id") or "").strip()
+    eff_match = match_fn if match_fn is not None else (lambda r: _entry_binding_match(r, entry))
+
+    def _same_attempt_or_bound_match(r: dict[str, Any]) -> bool:
+        if trial_key and attempt_id and str(r.get("trial_key") or "") == trial_key and str(r.get("attempt_id") or "") == attempt_id:
+            return True
+        return bool(eff_match(r))
+
     for attempt in range(1, max_retries + 1):
         gen = get_gcs_object_generation(ledger_gcs)
         existing = load_existing_ledger(ledger_gcs, local_ledger)
         assert_single_gpu_type_for_round(existing, round_id=round_id, current_gpu_type=gpu_type)
 
-        # Idempotent reconciliation: if previous attempt/lost-ACK already committed trial_key, return it!
+        # Idempotent reconciliation: ONLY match a committed row that satisfies current input binding (or exact lost-ACK attempt_id)!
         already = _find_committed_trial_row(
-            existing, round_id=round_id, recipe_id=recipe_id, trial_key=trial_key or None
+            existing,
+            round_id=round_id,
+            recipe_id=recipe_id,
+            trial_key=trial_key or None,
+            match_fn=_same_attempt_or_bound_match,
         )
         if already is not None and (
             (trial_key and str(already.get("trial_key") or "") == trial_key)
@@ -464,6 +527,10 @@ def append_ledger_entry_cas(
 # ---------------------------------------------------------------------------
 
 
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
@@ -503,9 +570,11 @@ def _ledger_row_matches_current_inputs(
         and _is_finite_number(row.get("behavior_score"))
     ):
         return False
-    if int(row.get("fixed_steps") or 0) != int(expected_fixed_steps):
+    raw_fixed_steps = row.get("fixed_steps")
+    if not _is_exact_int(raw_fixed_steps) or raw_fixed_steps != int(expected_fixed_steps):
         return False
-    if int(row.get("steps") or 0) != int(expected_fixed_steps):
+    raw_steps = row.get("steps")
+    if not _is_exact_int(raw_steps) or raw_steps != int(expected_fixed_steps):
         return False
     if row.get("scheduler_horizon_matched") is not True:
         return False
@@ -648,22 +717,26 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         splits_path_resolved = REPO_ROOT / splits_path_resolved
     expected_val_sha, expected_dev_sha = _load_expected_eval_hashes(splits_path_resolved)
 
+    def _row_matches_current(row: dict[str, Any]) -> bool:
+        return _ledger_row_matches_current_inputs(
+            row,
+            expected_recipe_file_sha256=actual_recipe_sha,
+            expected_recipe_hash=str(getattr(recipe, "recipe_hash", "") or ""),
+            expected_image_digest=current_image_digest,
+            expected_fixed_steps=int(args.fixed_steps),
+            expected_val_sha256=expected_val_sha,
+            expected_dev_sha256=expected_dev_sha,
+        )
+
     # Reconcile crash/retry ONLY if ledger row matches current recipe sha256, image digest, horizon, eval hashes, and score v3!
     committed = _find_committed_trial_row(
         pre_entries,
         round_id=args.round_id,
         recipe_id=recipe.recipe_id,
         trial_key=trial_key,
+        match_fn=_row_matches_current,
     )
-    if committed is not None and _ledger_row_matches_current_inputs(
-        committed,
-        expected_recipe_file_sha256=actual_recipe_sha,
-        expected_recipe_hash=str(getattr(recipe, "recipe_hash", "") or ""),
-        expected_image_digest=current_image_digest,
-        expected_fixed_steps=int(args.fixed_steps),
-        expected_val_sha256=expected_val_sha,
-        expected_dev_sha256=expected_dev_sha,
-    ):
+    if committed is not None:
         _log(
             f"Reconciling already-committed ledger row for round={args.round_id} recipe={recipe.recipe_id} "
             f"trial_key={committed.get('trial_key')!r} without re-running GPU trial."
@@ -704,10 +777,16 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
             name="trial_status.json",
         )
         return 0
-    if committed is not None:
+    stale_prior = _find_committed_trial_row(
+        pre_entries,
+        round_id=args.round_id,
+        recipe_id=recipe.recipe_id,
+        trial_key=trial_key,
+    )
+    if stale_prior is not None:
         _log(
             f"Ignoring prior ledger row for round={args.round_id} recipe={recipe.recipe_id} "
-            f"(trial_key={committed.get('trial_key')!r}): provenance/horizon/eval/score mismatch with current run."
+            f"(trial_key={stale_prior.get('trial_key')!r}): provenance/horizon/eval/score mismatch with current run."
         )
 
     attempt_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -1035,8 +1114,9 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         ledger_gcs=ledger_gcs,
         round_id=args.round_id,
         gpu_type=gpu_type,
+        match_fn=_row_matches_current,
     )
-    if str(written_row.get("attempt_id") or "") == attempt_id:
+    if str(written_row.get("attempt_id") or "") == attempt_id or _row_matches_current(written_row):
         _publish_json_gcs(
             {
                 "status": written_row["status"],

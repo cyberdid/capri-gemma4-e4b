@@ -1,7 +1,7 @@
 schema_version: 1
 recipe_id: "vx_r2_07_combo_all_pools"
-description: "vx_round2 variant 07: combo of Stage B v2 + all 4 provenance-approved pools (nemotron_tc 102 + when2call 102 + nl2sh_alfa 150 + helpsteer2 199 = 2498 rows; foreign-tool share 8.17% <= 10%)."
-hypothesis: "Combining all provenance-verified tool-calling, B-12 sandbox terminal, and HelpSteer2 replay pools improves overall tool/memory/generalization score over baseline v2."
+description: "vx_round2 variant 07: combo of Stage B v2 + all 4 provenance-approved pools (nemotron_tc 102 + when2call 102 + nl2sh_alfa 150 + human_replay_v2 43 = 2342 rows; foreign-tool share 8.71% <= 10%)."
+hypothesis: "Combining all provenance-verified tool-calling, B-12 sandbox terminal, and 100% human Aya/OASST2 replay pools improves overall tool/memory/generalization score over baseline v2."
 lora:
   r: 32
   alpha: 64
@@ -23,4 +23,4 @@ data:
     nemotron_tc: 102
     when2call: 102
     nl2sh_alfa: 150
-    helpsteer2: 199
+    human_replay_v2: 43

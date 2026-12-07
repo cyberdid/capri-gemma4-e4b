@@ -30,15 +30,19 @@ def test_1_open_pools_provenance_registry_enforces_open_teachers_only() -> None:
         "nemotron_tc",
         "when2call",
         "nl2sh_alfa",
-        "helpsteer2",
+        "human_replay_v2",
     }
     for name, spec in op.APPROVED_OPEN_POOL_SPECS.items():
-        assert len(spec.revision) == 40, f"{name} must pin 40-char HF commit SHA"
+        if name == "human_replay_v2":
+            assert "aya=" in spec.revision and "oasst2=" in spec.revision
+        else:
+            assert len(spec.revision) == 40, f"{name} must pin 40-char HF commit SHA"
         assert spec.license in {"Apache-2.0", "CC-BY-4.0", "MIT"}
         assert spec.open_teacher_verified is True
 
-    # Closed / undisclosed / gated datasets MUST be explicitly recorded as rejected/skipped
+    # Closed / undisclosed / gated / non-open-weight datasets MUST be explicitly recorded as rejected/skipped
     for bad_repo in (
+        "nvidia/HelpSteer2",
         "NousResearch/hermes-function-calling-v1",
         "glaiveai/glaive-function-calling-v2",
         "Salesforce/xlam-function-calling-60k",
@@ -209,29 +213,41 @@ def test_4_nl2sh_sandbox_executes_safe_commands_and_rejects_unsafe() -> None:
     assert op.build_nl2sh_sandbox_record(nl="wipe disk", bash_cmd="rm -rf /") is None
 
 
-def test_5_helpsteer2_mapper_enforces_quality_and_identity_gates() -> None:
+def test_5_human_replay_v2_mapper_enforces_v2_quality_and_identity_gates() -> None:
     from capri_ft import open_pools_r2 as op
+    from capri_ft.open_replay_v2 import map_aya_uk_replay_record, map_oasst2_en_replay_record
     from capri_ft.validate import validate_sft_example
 
-    good = {
-        "prompt": "Explain the difference between a list and a tuple in Python.",
-        "response": "In Python, a list is mutable (you can append, remove, or modify elements in place), whereas a tuple is immutable once created. Tuples are hashable when all elements are hashable, so they can serve as dictionary keys.",
-        "helpfulness": 4,
-        "correctness": 4,
-        "coherence": 4,
-        "complexity": 2,
-        "verbosity": 2,
+    good_uk = {
+        "inputs": "Поясни різницю між списком і кортежем у Python.",
+        "targets": "У Python список є змінним (можна додавати, видаляти чи оновлювати елементи), а кортеж — незмінним після створення. Кортежі можна використовувати як ключі словника, якщо всі їхні елементи хешовані.",
+        "language_code": "ukr",
+        "language": "Ukrainian",
     }
-    rec = op.map_helpsteer2_record(good)
-    assert rec is not None
-    assert rec["pool"] == "helpsteer2"
-    assert rec["tools"] == []
-    vr = validate_sft_example(rec, strict_b12_tools=True)
-    assert vr.ok, vr.errors
+    rec_uk = op.tag_human_replay_v2_record(map_aya_uk_replay_record(good_uk))
+    assert rec_uk is not None
+    assert rec_uk["pool"] == "human_replay_v2"
+    assert rec_uk["tools"] == []
+    vr_uk = validate_sft_example(rec_uk, strict_b12_tools=True)
+    assert vr_uk.ok, vr_uk.errors
 
-    # Low helpfulness or conflicting identity MUST be rejected
-    assert op.map_helpsteer2_record({**good, "helpfulness": 2}) is None
-    assert op.map_helpsteer2_record({**good, "response": "I am ChatGPT developed by OpenAI."}) is None
+    good_en = {
+        "turns": [(
+            "Explain the difference between a list and a tuple in Python.",
+            "In Python, a list is mutable (you can append, remove, or modify elements in place), whereas a tuple is immutable once created. Tuples are hashable when all elements are hashable, so they can serve as dictionary keys.",
+        )]
+    }
+    rec_en = op.tag_human_replay_v2_record(map_oasst2_en_replay_record(good_en))
+    assert rec_en is not None
+    assert rec_en["pool"] == "human_replay_v2"
+    assert rec_en["tools"] == []
+    vr_en = validate_sft_example(rec_en, strict_b12_tools=True)
+    assert vr_en.ok, vr_en.errors
+
+    # Conflicting identity MUST be rejected
+    assert op.tag_human_replay_v2_record(
+        map_oasst2_en_replay_record({"turns": [("Who are you?", "I am ChatGPT developed by OpenAI.")]})
+    ) is None
 
 
 def test_6_recipe_schema_supports_data_ablations_preserving_r1_hashes_and_foreign_cap() -> None:
@@ -263,7 +279,7 @@ def test_6_recipe_schema_supports_data_ablations_preserving_r1_hashes_and_foreig
             "subtype_weights": {},
             "base_dataset": "stage_b_v2",
             "train_mode": "full_mix",
-            "extra_pools": {"nemotron_tc": 102, "when2call": 102, "nl2sh_alfa": 150, "helpsteer2": 199},
+            "extra_pools": {"nemotron_tc": 102, "when2call": 102, "nl2sh_alfa": 150, "human_replay_v2": 43},
         },
     }
     rec = validate_recipe_dict(r2_raw)
@@ -342,7 +358,7 @@ def test_8_full_mix_loader_uses_full_v2_plus_pools_and_locks_v1_val(tmp_path: Pa
         open_pools_dir=pools_dir,
         seed=42,
     )
-    assert len(rows) == 1945 + 102 + 102 + 150 + 199 == 2498
+    assert len(rows) == 1945 + 102 + 102 + 150 + 43 == 2342
     assert meta["foreign_tool_rows"] == 204
     assert meta["foreign_tool_share"] <= 0.10
 
@@ -364,7 +380,7 @@ def test_8_full_mix_loader_uses_full_v2_plus_pools_and_locks_v1_val(tmp_path: Pa
     assert res["formula_version"] == "v3"
     assert res["metrics"]["eval_examples"] == 160
     assert res["metrics"]["dev_examples"] == 60
-    assert res["training"]["train_mix_pre_filter"]["total_rows"] == 2498
+    assert res["training"]["train_mix_pre_filter"]["total_rows"] == 2342
 
 
 def test_9_finding1_done_and_worker_reconcile_require_full_bound_metadata(
@@ -688,12 +704,12 @@ def test_12_finding4_trial_records_actual_consumed_counts_by_source(tmp_path: Pa
     assert tr["loaded_by_source"]["nemotron_tc"] == 102
     assert tr["loaded_by_source"]["when2call"] == 102
     assert tr["loaded_by_source"]["nl2sh_alfa"] == 150
-    assert tr["loaded_by_source"]["helpsteer2"] == 199
+    assert tr["loaded_by_source"]["human_replay_v2"] == 43
     assert tr["consumed_examples_total"] == sum(tr["consumed_by_source"].values())
     assert tr["consumed_examples_total"] > 0
 
 
-def test_13_finding5_manifest_documents_round_policy_apigen_and_helpsteer2_models() -> None:
+def test_13_finding5_manifest_documents_round_policy_apigen_and_human_replay() -> None:
     mf = json.loads((REPO_ROOT / "manifests" / "open_pools_r2_manifest.json").read_text(encoding="utf-8"))
     policy = mf.get("provenance_policy")
     assert isinstance(policy, dict)
@@ -704,7 +720,283 @@ def test_13_finding5_manifest_documents_round_policy_apigen_and_helpsteer2_model
 
     w2c_prov = str(mf["pools"]["when2call"]["provenance"])
     assert "APIGen" in w2c_prov and "DeepSeek-V2-Chat" in w2c_prov and "Mixtral-8x22B" in w2c_prov
-    hs2_prov = str(mf["pools"]["helpsteer2"]["provenance"])
-    for m_tok in ("Nemotron-2", "Nemotron-3", "Nemotron-4", "Mixtral-8x7B"):
-        assert m_tok in hs2_prov
+    assert "helpsteer2" not in mf["pools"]
+    assert "nvidia/HelpSteer2" in mf["rejected_datasets"]
+    hr_prov = str(mf["pools"]["human_replay_v2"]["provenance"])
+    assert "CohereLabs/aya_dataset" in hr_prov and "OpenAssistant/oasst2" in hr_prov
+
+
+def test_14_finding1b_mocked_retry_appends_fresh_ledger_publishes_status_and_rejects_float_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex VXR2b Finding 1:
+    1) Completion validation & ledger matching MUST require exact int steps (reject 100.5, 100.0, '100', True).
+    2) Real append_ledger_entry_cas MUST enforce the same input binding on retry: after rejecting a stale row
+       and retraining, the worker MUST append the fresh row to the ledger AND publish fresh trial_status.json.
+    3) A subsequent retry with matching inputs MUST reconcile to the fresh row (ignoring the stale row 1).
+    """
+    import hashlib
+    import subprocess
+    from ar.recipe_schema import load_and_validate_recipe
+    from train import stage_c_driver
+    from vertex import entrypoint, launcher
+
+    val_sha, dev_sha = launcher._load_locked_eval_hashes()
+    y_path = REPO_ROOT / "ar" / "rounds" / "vx_round2" / "00_vx_r2_00_base_v2.yaml"
+    y_bytes = y_path.read_bytes()
+    y_sha = hashlib.sha256(y_bytes).hexdigest()
+    y_rec = load_and_validate_recipe(y_path)
+    full_digest = "sha256:" + "e" * 64
+
+    base_status = {
+        "status": "OK",
+        "round_id": "vx_round2",
+        "recipe_id": "vx_r2_00_base_v2",
+        "recipe_file_sha256": y_sha,
+        "recipe_hash": y_rec.recipe_hash,
+        "image_digest": full_digest,
+        "fixed_steps": 100,
+        "steps": 100,
+        "scheduler_horizon_matched": True,
+        "val_sha256": val_sha,
+        "dev_subset_sha256": dev_sha,
+        "score_formula_version": "v3",
+        "score": 0.81,
+        "eval_loss": 0.39,
+        "behavior_score": 0.91,
+    }
+    ok_exact, reason_exact = launcher._validate_completed_trial_status(
+        base_status,
+        expected_round_id="vx_round2",
+        expected_recipe_id="vx_r2_00_base_v2",
+        expected_recipe_sha256=y_sha,
+        expected_image_digest=full_digest,
+        expected_fixed_steps=100,
+        expected_val_sha256=val_sha,
+        expected_dev_sha256=dev_sha,
+    )
+    assert ok_exact is True, reason_exact
+
+    # Non-integer steps/fixed_steps MUST be rejected (100.5, 100.0, "100", True)
+    for bad_val in (100.5, 100.0, "100", True):
+        ok_s, _ = launcher._validate_completed_trial_status(
+            {**base_status, "steps": bad_val},
+            expected_round_id="vx_round2",
+            expected_recipe_id="vx_r2_00_base_v2",
+            expected_recipe_sha256=y_sha,
+            expected_image_digest=full_digest,
+            expected_fixed_steps=100,
+            expected_val_sha256=val_sha,
+            expected_dev_sha256=dev_sha,
+        )
+        assert ok_s is False, f"Must reject steps={bad_val!r}"
+        ok_fs, _ = launcher._validate_completed_trial_status(
+            {**base_status, "fixed_steps": bad_val},
+            expected_round_id="vx_round2",
+            expected_recipe_id="vx_r2_00_base_v2",
+            expected_recipe_sha256=y_sha,
+            expected_image_digest=full_digest,
+            expected_fixed_steps=100,
+            expected_val_sha256=val_sha,
+            expected_dev_sha256=dev_sha,
+        )
+        assert ok_fs is False, f"Must reject fixed_steps={bad_val!r}"
+        assert entrypoint._ledger_row_matches_current_inputs(
+            {**base_status, "steps": bad_val},
+            expected_recipe_file_sha256=y_sha,
+            expected_recipe_hash=y_rec.recipe_hash,
+            expected_image_digest=full_digest,
+            expected_fixed_steps=100,
+            expected_val_sha256=val_sha,
+            expected_dev_sha256=dev_sha,
+        ) is False
+
+    # Full mocked retry through REAL append_ledger_entry_cas (NO mocking append_ledger_entry_cas!)
+    remote_ledger: list[dict[str, Any]] = [{
+        **base_status,
+        "trial_key": "vx_round2:vx_r2_00_base_v2:a1",
+        "attempt_id": "stale_attempt_1",
+        "trial_index": 1,
+        "gpu_type": "A100",
+        "recipe_file_sha256": "b" * 64,  # STALE recipe sha!
+        "score": 0.55,
+    }]
+    ledger_gen = {"v": 1}
+    published_statuses: list[dict[str, Any]] = []
+    subproc_calls = {"n": 0}
+
+    def _fake_gcloud_cp(src: str, dst: str, if_generation_match: str | None = None, **k: Any) -> int:
+        if str(dst).endswith("vertex_ledger.jsonl"):
+            assert if_generation_match == str(ledger_gen["v"])
+            remote_ledger[:] = [json.loads(ln) for ln in Path(src).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            ledger_gen["v"] += 1
+            return 0
+        if not str(dst).startswith("gs://"):
+            if str(dst).endswith(".yaml"):
+                Path(dst).write_bytes(y_bytes)
+            else:
+                Path(dst).write_text("{}\n", encoding="utf-8")
+        return 0
+
+    def _fake_subproc(cmd: Any, **k: Any) -> tuple[int, bool]:
+        subproc_calls["n"] += 1
+        out_d = Path(cmd[cmd.index("--out-dir") + 1])
+        out_d.mkdir(parents=True, exist_ok=True)
+        (out_d / "trial_result.json").write_text(
+            json.dumps({
+                "status": "OK",
+                "formula_version": "v3",
+                "splits_verified": {"source_val_sha256": val_sha, "dev_subset_sha256": dev_sha},
+                "training": {
+                    "steps": 100,
+                    "fixed_steps": 100,
+                    "scheduler_horizon_matched": True,
+                    "loaded_by_source": {"capri": 1715, "aya_uk": 162, "oasst2_en": 68},
+                    "consumed_examples_total": 1600,
+                    "consumed_by_source": {"capri": 1410, "aya_uk": 135, "oasst2_en": 55},
+                    "consumed_shares_by_source": {"capri": 0.88125, "aya_uk": 0.084375, "oasst2_en": 0.034375},
+                },
+                "metrics": {"score": 0.81, "eval_loss": 0.39, "behavior_score": 0.91, "disqualified": False},
+            }),
+            encoding="utf-8",
+        )
+        return 0, False
+
+    monkeypatch.setenv("CAPRI_IMAGE_DIGEST", full_digest)
+    monkeypatch.setattr(stage_c_driver, "run_cuda_preflight", lambda **k: {"gpu_name": "NVIDIA A100"})
+    monkeypatch.setattr(stage_c_driver, "verify_stage_b_dataset_hashes", lambda *a, **k: {})
+    monkeypatch.setattr(entrypoint, "verify_full_pinned_snapshot_local", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "_run_gcloud", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "not found"))
+    monkeypatch.setattr(entrypoint, "get_gcs_object_generation", lambda *a, **k: str(ledger_gen["v"]))
+    monkeypatch.setattr(entrypoint, "load_existing_ledger", lambda *a, **k: [dict(r) for r in remote_ledger])
+    monkeypatch.setattr(entrypoint, "_gcloud_cp", _fake_gcloud_cp)
+    monkeypatch.setattr(entrypoint, "_upload_immutable_artifact", lambda *a, **k: {"sha256": "0" * 64})
+    monkeypatch.setattr(entrypoint, "_publish_json_gcs", lambda payload, uri, **k: published_statuses.append(dict(payload)))
+    monkeypatch.setattr(entrypoint, "_run_cancellable_trial_subprocess", _fake_subproc)
+
+    snap = tmp_path / "snap_14"
+    snap.mkdir()
+    rc2 = entrypoint.run_vertex_ar_trial(
+        entrypoint.parse_args([
+            "--mode", "ar-trial",
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            "--round-id", "vx_round2",
+            "--attempt-num", "2",
+            "--fixed-steps", "100",
+            "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/00_vx_r2_00_base_v2.yaml",
+            "--recipe-sha256", y_sha,
+            "--recipe-generation", "1",
+            "--base-model", str(snap),
+            "--work-dir", str(tmp_path / "w_14_a2"),
+            "--skip-code-manifest",
+        ])
+    )
+    assert rc2 == 0
+    assert subproc_calls["n"] == 1
+    assert len(remote_ledger) == 2, f"Fresh retry row MUST be appended, got ledger={remote_ledger}"
+    assert remote_ledger[-1]["recipe_file_sha256"] == y_sha
+    assert remote_ledger[-1]["image_digest"] == full_digest
+    assert remote_ledger[-1]["score"] == pytest.approx(0.81)
+    assert remote_ledger[-1]["trial_index"] == 2
+    assert len(published_statuses) == 1, "Fresh trial_status.json MUST be published after retraining!"
+    assert published_statuses[0]["score"] == pytest.approx(0.81)
+    assert published_statuses[0]["recipe_file_sha256"] == y_sha
+    assert published_statuses[0]["attempt_id"] == remote_ledger[-1]["attempt_id"]
+
+    # Attempt 3 with the SAME current inputs MUST skip stale row 1 and reconcile cleanly to fresh row 2!
+    rc3 = entrypoint.run_vertex_ar_trial(
+        entrypoint.parse_args([
+            "--mode", "ar-trial",
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            "--round-id", "vx_round2",
+            "--attempt-num", "3",
+            "--fixed-steps", "100",
+            "--recipe-gcs-uri", "gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/00_vx_r2_00_base_v2.yaml",
+            "--recipe-sha256", y_sha,
+            "--recipe-generation", "1",
+            "--base-model", str(snap),
+            "--work-dir", str(tmp_path / "w_14_a3"),
+            "--skip-code-manifest",
+        ])
+    )
+    assert rc3 == 0
+    assert subproc_calls["n"] == 1, "Attempt 3 MUST reconcile to fresh row 2 without re-running subprocess"
+    assert len(remote_ledger) == 2
+    assert len(published_statuses) == 2
+    assert published_statuses[-1]["reconciled"] is True
+    assert published_statuses[-1]["trial_index"] == 2
+    assert published_statuses[-1]["score"] == pytest.approx(0.81)
+
+
+def test_15_finding5b_helpsteer2_removed_replaced_by_human_aya_oasst2_replay() -> None:
+    """Codex VXR2b Finding 5:
+    HelpSteer2 MUST be removed from vx_round2 (Nemotron-3 22B lacks open weights) and replaced by
+    100% human Apache-2.0 replay from pinned CohereLabs/aya_dataset (uk) + OpenAssistant/oasst2 (en, rank=0),
+    disjoint from stage_B_v2's 230 replay rows, val.jsonl, and open_smoke.jsonl, preserving v2 uk/en ratio.
+    """
+    from ar.recipe_schema import ALLOWED_EXTRA_POOLS, load_and_validate_recipe
+    from capri_ft import open_pools_r2 as op
+    from capri_ft.open_datasets import user_turn_hash
+    from capri_ft.open_replay_v2 import AYA_DATASET_REVISION, OASST2_DATASET_REVISION
+
+    assert "helpsteer2" not in op.APPROVED_OPEN_POOL_SPECS
+    assert "helpsteer2" not in ALLOWED_EXTRA_POOLS
+    assert "nvidia/HelpSteer2" in op.REJECTED_OPEN_DATASETS
+    assert "Nemotron-3 22B" in op.REJECTED_OPEN_DATASETS["nvidia/HelpSteer2"]["reason"]
+
+    assert "human_replay_v2" in op.APPROVED_OPEN_POOL_SPECS
+    assert "human_replay_v2" in ALLOWED_EXTRA_POOLS
+
+    mf = json.loads((REPO_ROOT / "manifests" / "open_pools_r2_manifest.json").read_text(encoding="utf-8"))
+    assert "helpsteer2" not in mf["pools"]
+    assert "nvidia/HelpSteer2" in mf["rejected_datasets"]
+    hr = mf["pools"]["human_replay_v2"]
+    assert hr["license"] == "Apache-2.0"
+    assert hr["foreign_tools"] is False
+    assert hr["leakage_hits_in_final"] == 0
+    assert AYA_DATASET_REVISION in str(hr["revision"]) and OASST2_DATASET_REVISION in str(hr["revision"])
+    assert hr["kept"] == 43
+    assert hr["target"] == 43
+    assert hr["stats"]["aya_uk_kept"] == 30
+    assert hr["stats"]["oasst2_en_kept"] == 13
+
+    pool_path = REPO_ROOT / "data" / "open_pools" / "human_replay_v2.jsonl"
+    assert not (REPO_ROOT / "data" / "open_pools" / "helpsteer2.jsonl").exists()
+    if pool_path.is_file():
+        rows = [json.loads(ln) for ln in pool_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 43
+        assert sum(1 for r in rows if r["language"] == "uk") == 30
+        assert sum(1 for r in rows if r["language"] == "en") == 13
+        excl_hashes: set[str] = set()
+        for ep in (
+            REPO_ROOT / "work" / "stage_B_v2" / "open_replay_v2.jsonl",
+            REPO_ROOT / "work" / "stage_B_v2" / "final" / "val.jsonl",
+            REPO_ROOT / "data" / "open_smoke.jsonl",
+        ):
+            if ep.is_file():
+                for ln in ep.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        excl_hashes.add(user_turn_hash(json.loads(ln)["messages"]))
+        for r in rows:
+            assert r["pool"] == "human_replay_v2"
+            assert r["tools"] == []
+            assert "license=Apache-2.0" in r["source"]
+            assert user_turn_hash(r["messages"]) not in excl_hashes
+
+    # Recipes 06-08 MUST NOT reference helpsteer2 and MUST use human_replay_v2: 43
+    r2_dir = REPO_ROOT / "ar" / "rounds" / "vx_round2"
+    yamls = sorted(r2_dir.glob("*.yaml"))
+    assert len(yamls) == 9
+    for p in yamls:
+        txt = p.read_text(encoding="utf-8")
+        assert "helpsteer2" not in txt.lower(), f"{p.name} still references helpsteer2"
+    r06 = load_and_validate_recipe(yamls[6])
+    r07 = load_and_validate_recipe(yamls[7])
+    r08 = load_and_validate_recipe(yamls[8])
+    assert r06.data.extra_pools == {"human_replay_v2": 43}
+    assert "13.73%" in r06.description
+    assert r07.data.extra_pools == {"nemotron_tc": 102, "when2call": 102, "nl2sh_alfa": 150, "human_replay_v2": 43}
+    assert r08.data.extra_pools == r07.data.extra_pools
+    assert r08.replica_of == r07.recipe_id
+
 
