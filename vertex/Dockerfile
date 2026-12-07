@@ -73,9 +73,15 @@ RUN /opt/capri-venv/bin/python -m pip install --no-cache-dir \
       "pyyaml==6.0.4" \
       "packaging==26.4"
 
-# Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (no heredoc for Docker 20.10 / Cloud Build compatibility)
+# Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (no heredoc for Docker 20.10 / Cloud Build compatibility).
+# Allowlist ONLY the single unused PyTorch base-image system-site-packages conflict (`spin 0.18` vs pinned `click 8.5.1`); any other conflict fails the build.
 COPY vertex/verify_image.py /tmp/verify_image.py
-RUN /opt/capri-venv/bin/python -m pip check && /opt/capri-venv/bin/python /tmp/verify_image.py && rm -f /tmp/verify_image.py
+RUN set +e; \
+    /opt/capri-venv/bin/python -m pip check --disable-pip-version-check > /tmp/pip_check.out 2> /tmp/pip_check.err; \
+    PIP_CHECK_RC=$?; \
+    set -e; \
+    /opt/capri-venv/bin/python /tmp/verify_image.py --pip-check-stdout /tmp/pip_check.out --pip-check-stderr /tmp/pip_check.err --pip-check-rc "${PIP_CHECK_RC}"; \
+    rm -f /tmp/verify_image.py /tmp/pip_check.out /tmp/pip_check.err
 
 ARG SOURCE_GIT_SHA=""
 ENV CAPRI_SOURCE_GIT_SHA="${SOURCE_GIT_SHA}"

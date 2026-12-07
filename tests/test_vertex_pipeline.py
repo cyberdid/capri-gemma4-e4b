@@ -3627,3 +3627,64 @@ def test_37_background_heartbeat_thread_instance_scoping_and_cleanup_post_reconc
     )
     assert res_clean["status"] == "PENDING_CLEANUP"
     assert rn_late in res_clean["remaining_active"]
+
+
+# ---------------------------------------------------------------------------
+# 38. VERTEX7 Fix: pip check allowlists ONLY the exact unused base-image `spin 0.18` conflict
+# ---------------------------------------------------------------------------
+
+
+def test_38_pip_check_allowlists_only_exact_spin_base_image_conflict() -> None:
+    from vertex import verify_image
+
+    exact_spin_line = "spin 0.18 has requirement click!=8.3.0,<8.4,>=8, but you have click 8.5.1."
+    assert verify_image.ALLOWED_PIP_CHECK_CONFLICTS == frozenset({exact_spin_line})
+
+    # Clean pip check (rc=0) passes
+    res_ok = verify_image.verify_pip_check_output("No broken requirements found.\n", "", returncode=0)
+    assert res_ok["ignored_conflicts"] == []
+
+    # Exact allowlisted base-image spin conflict alone passes
+    res_spin = verify_image.verify_pip_check_output(exact_spin_line + "\n", "", returncode=1)
+    assert res_spin["ignored_conflicts"] == [exact_spin_line]
+
+    # Exact spin conflict + harmless pip [notice] on stderr passes
+    res_notice = verify_image.verify_pip_check_output(
+        exact_spin_line + "\n",
+        "\n[notice] A new release of pip is available: 24.0 -> 25.0\n[notice] To update, run: pip install --upgrade pip\n",
+        returncode=1,
+    )
+    assert res_notice["ignored_conflicts"] == [exact_spin_line]
+
+    # Exact spin conflict PLUS any other conflict MUST fail
+    with pytest.raises(AssertionError, match="transformers"):
+        verify_image.verify_pip_check_output(
+            exact_spin_line + "\ntransformers 5.19.0 has requirement tokenizers<0.24, but you have tokenizers 0.99.0.\n",
+            "",
+            returncode=1,
+        )
+
+    # Any other spin conflict (different version/requirement) MUST fail
+    with pytest.raises(AssertionError, match="spin 0.19"):
+        verify_image.verify_pip_check_output(
+            "spin 0.19 has requirement click<8.4, but you have click 8.5.1.\n",
+            "",
+            returncode=1,
+        )
+
+    # Non-zero rc with empty stdout MUST fail closed
+    with pytest.raises(AssertionError, match="empty|failed"):
+        verify_image.verify_pip_check_output("", "", returncode=1)
+
+    # Non-zero rc with real stderr error MUST fail closed
+    with pytest.raises(AssertionError, match="stderr"):
+        verify_image.verify_pip_check_output(exact_spin_line + "\n", "ERROR: pip crashed\n", returncode=1)
+
+    # Dockerfile wires pip check output/rc into verify_image.py without heredoc and documents the spin allowlist
+    dockerfile_txt = (REPO_ROOT / "vertex" / "Dockerfile").read_text(encoding="utf-8")
+    assert "/opt/capri-venv/bin/python -m pip check" in dockerfile_txt
+    assert "--pip-check-stdout" in dockerfile_txt
+    assert "--pip-check-stderr" in dockerfile_txt
+    assert "--pip-check-rc" in dockerfile_txt
+    assert "spin 0.18" in dockerfile_txt
+    assert "<<" not in dockerfile_txt

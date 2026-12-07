@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.metadata as md
 import os
 from pathlib import Path
@@ -10,6 +11,13 @@ import sys
 
 EXPECTED_TORCH_BUILD = os.environ.get("EXPECTED_TORCH_BUILD", "2.14.1+cu126")
 EXPECTED_CUDA_VERSION = os.environ.get("EXPECTED_CUDA_VERSION", "12.6")
+# PyTorch base image ships `spin 0.18` in system site-packages (unused dev helper);
+# our pinned ML stack installs `click 8.5.1`, producing this single benign conflict in `--system-site-packages` venv.
+ALLOWED_PIP_CHECK_CONFLICTS: frozenset[str] = frozenset(
+    {
+        "spin 0.18 has requirement click!=8.3.0,<8.4,>=8, but you have click 8.5.1.",
+    }
+)
 PINNED_PACKAGES: dict[str, str] = {
     "transformers": "5.19.0",
     "huggingface-hub": "2.5.0",
@@ -72,14 +80,63 @@ def verify_environment() -> dict[str, object]:
     }
 
 
+def verify_pip_check_output(
+    stdout_text: str,
+    stderr_text: str = "",
+    *,
+    returncode: int = 0,
+) -> dict[str, object]:
+    """Fail on any `pip check` error/conflict except the exact allowlisted base-image `spin 0.18` line."""
+    if returncode == 0:
+        return {"returncode": 0, "ignored_conflicts": []}
+
+    stderr_errors = [
+        ln.strip()
+        for ln in stderr_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("[notice]")
+    ]
+    if stderr_errors:
+        raise AssertionError(
+            f"pip check failed (rc={returncode}) with unexpected stderr: {stderr_errors}"
+        )
+
+    stdout_lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+    if not stdout_lines:
+        raise AssertionError(f"pip check failed (rc={returncode}) with empty stdout")
+
+    disallowed = [ln for ln in stdout_lines if ln not in ALLOWED_PIP_CHECK_CONFLICTS]
+    if disallowed:
+        raise AssertionError(
+            f"pip check reported disallowed dependency conflict(s): {disallowed}"
+        )
+
+    print(f"[VERIFY_IMAGE] Ignoring allowlisted base-image pip check conflict(s): {stdout_lines}")
+    return {"returncode": returncode, "ignored_conflicts": stdout_lines}
+
+
 def verify_installed_stack() -> dict[str, object]:
     return verify_environment()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify Vertex container Python/Torch/pip stack")
+    parser.add_argument("--pip-check-stdout", default="")
+    parser.add_argument("--pip-check-stderr", default="")
+    parser.add_argument("--pip-check-rc", type=int, default=None)
+    args = parser.parse_args(argv)
+
+    if args.pip_check_rc is not None:
+        if not args.pip_check_stdout or not args.pip_check_stderr:
+            raise RuntimeError("--pip-check-stdout and --pip-check-stderr are required with --pip-check-rc")
+        verify_pip_check_output(
+            Path(args.pip_check_stdout).read_text(encoding="utf-8"),
+            Path(args.pip_check_stderr).read_text(encoding="utf-8"),
+            returncode=args.pip_check_rc,
+        )
+
     info = verify_environment()
     print(
-        f"[DOCKER_BUILD_OK] pip check clean; python={info['python']} "
+        f"[DOCKER_BUILD_OK] pip check verified; python={info['python']} "
         f"torch={info['torch']} cuda={info['cuda']}; "
         f"{len(PINNED_PACKAGES)} pinned ML packages verified."
     )
