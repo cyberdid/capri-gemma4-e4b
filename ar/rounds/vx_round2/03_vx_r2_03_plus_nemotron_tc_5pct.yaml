@@ -1,0 +1,23 @@
+schema_version: 1
+recipe_id: "vx_r2_03_plus_nemotron_tc_5pct"
+description: "vx_round2 variant 03: Stage B v2 + 5% nvidia/Nemotron-Post-Training-Dataset-v1 tool_calling (102 rows, Apache-2.0 Qwen3-235B-A22B; replaces provenance-rejected Hermes)."
+hypothesis: "Adding 5% multi-turn foreign-schema tool-calling trajectories from an Apache-2.0 open teacher improves tool-call generalization without interfering with B-12's 17 tools."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.0
+  target_modules: "all_linear"
+optimization:
+  lr: 0.0002
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  seed: 42
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}
+  base_dataset: "stage_b_v2"
+  train_mode: "full_mix"
+  extra_pools:
+    nemotron_tc: 102

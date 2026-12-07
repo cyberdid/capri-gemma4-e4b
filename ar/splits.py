@@ -652,6 +652,65 @@ def materialize_and_verify_splits(
     }
 
 
+def materialize_and_verify_eval_splits(
+    val_jsonl: Path,
+    out_dir: Path,
+    manifest_path: Path = DEFAULT_SPLITS_MANIFEST_V2,
+    *,
+    train_ids_to_check: set[str] | None = None,
+) -> dict[str, Any]:
+    """Verify frozen v1 ``val.jsonl`` (160) & materialize SHA-256-locked ``dev_subset_v2`` (60) for full-mix trials."""
+    if not manifest_path.is_file():
+        raise SplitIntegrityError(f"Autoresearch splits manifest missing: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    src = manifest.get("source") or {}
+    if not val_jsonl.is_file():
+        raise SplitIntegrityError(f"Source val dataset missing: {val_jsonl}")
+    exp_val_sha = str((src.get("val.jsonl") or {}).get("sha256") or "")
+    if len(exp_val_sha) != 64:
+        raise SplitIntegrityError("Manifest missing valid 64-hex sha256 for val.jsonl")
+    got_val_sha = sha256_file(val_jsonl)
+    if got_val_sha != exp_val_sha:
+        raise SplitIntegrityError(
+            f"Source val.jsonl SHA-256 mismatch: manifest={exp_val_sha}, actual={got_val_sha}"
+        )
+
+    _, val_raw = _load_raw_indexed_jsonl(val_jsonl)
+    if train_ids_to_check is not None and (train_ids_to_check & set(val_raw.keys())):
+        raise SplitIntegrityError("Train/val ID overlap detected in full-mix trial!")
+
+    dev_key = "dev_subset_v2" if "dev_subset_v2" in manifest else "dev_subset"
+    dev_sub_meta = manifest[dev_key]
+    dev_ids: list[str] = list(dev_sub_meta["ids"])
+    if not set(dev_ids).issubset(set(val_raw.keys())):
+        raise SplitIntegrityError(f"{dev_key} contains IDs outside val.jsonl!")
+    dev_sub_bytes = _canonical_subset_bytes(dev_ids, val_raw)
+    got_dev_sub_sha = sha256_bytes(dev_sub_bytes)
+    if got_dev_sub_sha != dev_sub_meta["sha256"]:
+        raise SplitIntegrityError(
+            f"{dev_key} SHA-256 mismatch: manifest={dev_sub_meta['sha256']}, actual={got_dev_sub_sha}"
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev_sub_path = out_dir / ("dev_subset_v2.jsonl" if dev_key == "dev_subset_v2" else "dev_40.jsonl")
+    dev_sub_path.write_bytes(dev_sub_bytes)
+    return {
+        "train_subset_path": None,
+        "dev_subset_path": dev_sub_path,
+        "dev_subset_version": dev_key,
+        "val_full_path": val_jsonl,
+        "verified_hashes": {
+            "source_val_sha256": exp_val_sha,
+            "dev_subset_sha256": got_dev_sub_sha,
+            "splits_manifest_sha256": sha256_file(manifest_path),
+        },
+        "counts": {
+            "dev_subset": len(dev_ids),
+            "val_full": len(val_raw),
+        },
+    }
+
+
 def summarize_mix_stats(
     rows: Sequence[dict[str, Any]],
     *,

@@ -923,6 +923,7 @@ def build_ar_trial_job_spec(
     recipe_sha256: str = "",
     recipe_generation: str = "",
     attempt_num: int = 1,
+    fixed_steps: int = LOCKED_AR_FIXED_STEPS,
     trial_deadline_sec: float = 3600.0,
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
@@ -943,6 +944,8 @@ def build_ar_trial_job_spec(
     if private_gcs_prefix:
         validate_capri_gcs_uri(private_gcs_prefix)
     _validate_positive_float("trial_deadline_sec", trial_deadline_sec)
+    if int(fixed_steps) not in (16, 100):
+        raise ValueError(f"Unsupported Vertex AR fixed_steps={fixed_steps} (allowed: 16 or 100)")
     rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
 
     request_id = f"req-{uuid.uuid4().hex[:16]}"
@@ -969,7 +972,7 @@ def build_ar_trial_job_spec(
         "--splits-manifest",
         LOCKED_AR_SPLITS_MANIFEST,
         "--fixed-steps",
-        str(LOCKED_AR_FIXED_STEPS),
+        str(int(fixed_steps)),
         "--trial-deadline-sec",
         str(int(math.ceil(trial_deadline_sec))),
         "--expected-gpu-type",
@@ -1835,6 +1838,7 @@ def reserve_round_gpu_type(
     gcs_root: str,
     round_id: str,
     expected_gpu_type: str = LOCKED_AR_GPU_TYPE,
+    fixed_steps: int = LOCKED_AR_FIXED_STEPS,
     colab_ledger_gcs: str = DEFAULT_COLAB_LEDGER_GCS,
     load_ledger_fn: Callable[[str, Path], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
@@ -1861,6 +1865,7 @@ def reserve_round_gpu_type(
         lock_payload = {
             "round_id": round_id,
             "gpu_type": expected_gpu_type,
+            "fixed_steps": int(fixed_steps),
             "platform": "vertex",
             "project": APPROVED_GCP_PROJECT,
             "reserved_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1875,6 +1880,10 @@ def reserve_round_gpu_type(
                 if locked_gpu != expected_gpu_type:
                     raise RuntimeError(
                         f"cross_gpu_round_mixing: round {round_id!r} already locked to {locked_gpu!r}"
+                    )
+                if existing.get("fixed_steps") is not None and int(existing["fixed_steps"]) != int(fixed_steps):
+                    raise RuntimeError(
+                        f"round_fixed_steps_mismatch: round {round_id!r} already locked to fixed_steps={existing['fixed_steps']}"
                     )
                 return existing
             lock_file = tmp_dir / "round_lock.json"
@@ -2378,6 +2387,7 @@ def run_ar_round_orchestrator(
     spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
     allow_lower_spot_rate: bool = False,
     pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
+    fixed_steps: int = LOCKED_AR_FIXED_STEPS,
     trial_deadline_sec: float = 3600.0,
     round_deadline_sec: float = 10800.0,
     poll_interval_sec: float = 30.0,
@@ -2445,6 +2455,7 @@ def run_ar_round_orchestrator(
             gcs_root=gcs_root,
             round_id=round_id,
             expected_gpu_type=LOCKED_AR_GPU_TYPE,
+            fixed_steps=fixed_steps,
             colab_ledger_gcs=colab_ledger_gcs,
             load_ledger_fn=load_ledger_fn,
         )
@@ -2575,6 +2586,7 @@ def run_ar_round_orchestrator(
                     recipe_sha256=item.get("recipe_sha256", ""),
                     recipe_generation=item.get("recipe_generation", ""),
                     attempt_num=item["attempts"] + 1,
+                    fixed_steps=fixed_steps,
                     trial_deadline_sec=trial_deadline_sec,
                     spot_usd_per_hour=rate,
                     allow_lower_spot_rate=allow_lower_spot_rate,
@@ -2991,6 +3003,7 @@ def _collect_ar_recipe_specs(
                         "recipe_gcs_uri": f"{gcs_queue_prefix}/{yp.name}",
                         "recipe_sha256": local_sha,
                         "recipe_generation": "",
+                        "train_mode": rec.data.train_mode,
                     }
                 )
 
@@ -3030,6 +3043,7 @@ def _collect_ar_recipe_specs(
                             "recipe_gcs_uri": uri,
                             "recipe_sha256": local_sha,
                             "recipe_generation": "",
+                            "train_mode": rec.data.train_mode,
                         }
                     )
                     continue
@@ -3054,6 +3068,7 @@ def _collect_ar_recipe_specs(
                     "recipe_gcs_uri": uri,
                     "recipe_sha256": remote_sha,
                     "recipe_generation": gen,
+                    "train_mode": rec.data.train_mode,
                 }
             )
 
@@ -3189,6 +3204,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "ar-round":
         validate_vertex_round_id(args.round_id)
         recipe_specs = _collect_ar_recipe_specs(args)
+        round_train_modes = {str(r.get("train_mode") or "subset_512") for r in recipe_specs}
+        if len(round_train_modes) != 1:
+            raise ValueError(
+                f"All recipes in round {args.round_id!r} must share identical data.train_mode, got {sorted(round_train_modes)}"
+            )
+        round_fixed_steps = 100 if next(iter(round_train_modes)) == "full_mix" else LOCKED_AR_FIXED_STEPS
         jobs = [
             build_ar_trial_job_spec(
                 project=args.project,
@@ -3202,6 +3223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 recipe_sha256=r.get("recipe_sha256", ""),
                 recipe_generation=r.get("recipe_generation", ""),
                 attempt_num=1,
+                fixed_steps=round_fixed_steps,
                 trial_deadline_sec=args.trial_deadline_sec,
                 spot_usd_per_hour=rate,
                 allow_lower_spot_rate=args.allow_lower_spot_rate,
@@ -3222,6 +3244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "project": args.project,
                         "service_account": args.service_account or "(project-default)",
                         "regions": regions,
+                        "fixed_steps": round_fixed_steps,
                         "spot_usd_per_hour": rate,
                         "budget_usd": args.budget_usd,
                         "budget_limit_enforced": False,
@@ -3245,6 +3268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             spot_usd_per_hour=rate,
             allow_lower_spot_rate=args.allow_lower_spot_rate,
             pending_timeout_sec=args.pending_timeout_sec,
+            fixed_steps=round_fixed_steps,
             trial_deadline_sec=args.trial_deadline_sec,
             round_deadline_sec=args.round_deadline_sec,
             poll_interval_sec=args.poll_interval_sec,

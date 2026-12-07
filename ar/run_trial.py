@@ -46,7 +46,12 @@ from ar.build_code_manifest import (
     verify_code_manifest,
     verify_pinned_snapshot_tokenizer,
 )
-from ar.recipe_schema import AutoresearchRecipe, load_and_validate_recipe
+from ar.recipe_schema import (
+    FOREIGN_TOOL_POOLS,
+    MAX_FOREIGN_TOOL_SHARE,
+    AutoresearchRecipe,
+    load_and_validate_recipe,
+)
 from ar.score import (
     SCORE_FORMULA_VERSION,
     build_reference_predictions,
@@ -57,6 +62,7 @@ from ar.splits import (
     DEFAULT_SPLITS_MANIFEST,
     FIXED_EVAL_MAX_SEQ_LEN,
     apply_recipe_train_weights_with_stats,
+    materialize_and_verify_eval_splits,
     materialize_and_verify_splits,
     sha256_file,
     summarize_mix_stats,
@@ -310,6 +316,56 @@ def _write_trial_artifacts(
 # ---------------------------------------------------------------------------
 
 
+def _load_full_mix_train_rows(
+    *,
+    train_jsonl: Path,
+    recipe: AutoresearchRecipe,
+    open_pools_dir: Path | None,
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load full base train mix + recipe-specified open pools (fail-closed on missing pool/short count/foreign cap)."""
+    base_rows = _load_jsonl(train_jsonl)
+    combined = list(base_rows)
+    pool_counts: dict[str, int] = {}
+    foreign_count = 0
+
+    for pool_name, req_count in sorted(recipe.data.extra_pools.items()):
+        if open_pools_dir is None:
+            raise ValueError(f"Recipe requests extra_pool {pool_name!r}, but --open-pools-dir was not provided")
+        pool_path = Path(open_pools_dir) / f"{pool_name}.jsonl"
+        if not pool_path.is_file():
+            raise FileNotFoundError(f"Required open pool file missing: {pool_path}")
+        p_rows = _load_jsonl(pool_path)
+        if len(p_rows) < int(req_count):
+            raise ValueError(
+                f"Open pool {pool_name!r} has only {len(p_rows)} rows, but recipe requested {req_count}"
+            )
+        selected = p_rows[: int(req_count)]
+        combined.extend(selected)
+        pool_counts[pool_name] = len(selected)
+        if pool_name in FOREIGN_TOOL_POOLS or any(bool(r.get("foreign_tools")) for r in selected):
+            foreign_count += len(selected)
+
+    total_n = len(combined)
+    foreign_share = (foreign_count / float(total_n)) if total_n > 0 else 0.0
+    if foreign_share > MAX_FOREIGN_TOOL_SHARE + 1e-9:
+        raise ValueError(
+            f"Full mix foreign-tool share {foreign_share:.4f} ({foreign_count}/{total_n}) exceeds 10% cap"
+        )
+
+    rng = random.Random(int(seed))
+    rng.shuffle(combined)
+    return combined, {
+        "train_mode": "full_mix",
+        "base_dataset": recipe.data.base_dataset,
+        "base_train_rows": len(base_rows),
+        "extra_pool_counts": pool_counts,
+        "total_train_rows": total_n,
+        "foreign_tool_rows": foreign_count,
+        "foreign_tool_share": round(foreign_share, 6),
+    }
+
+
 def run_dry_run_trial(
     *,
     recipe: AutoresearchRecipe,
@@ -323,6 +379,7 @@ def run_dry_run_trial(
     trial_deadline_sec: float,
     dry_run_pred_mode: str = "reference",
     skip_code_manifest: bool = False,
+    open_pools_dir: Path | None = None,
 ) -> dict[str, Any]:
     import torch
     from datasets import Dataset
@@ -336,15 +393,28 @@ def run_dry_run_trial(
         skip_code_manifest=skip_code_manifest,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    split_info = materialize_and_verify_splits(
-        train_jsonl, val_jsonl, out_dir / "_splits", manifest_path=splits_manifest
-    )
-
-    train_rows_raw = _load_jsonl(split_info["train_subset_path"])
+    train_seed = int(getattr(recipe.optimization, "seed", FIXED_TRAIN_SEED))
+    if recipe.data.train_mode == "full_mix":
+        train_rows_raw, _full_mix_meta = _load_full_mix_train_rows(
+            train_jsonl=train_jsonl,
+            recipe=recipe,
+            open_pools_dir=open_pools_dir,
+            seed=train_seed,
+        )
+        split_info = materialize_and_verify_eval_splits(
+            val_jsonl,
+            out_dir / "_splits",
+            manifest_path=splits_manifest,
+            train_ids_to_check={str(r.get("id") or "") for r in train_rows_raw if r.get("id")},
+        )
+    else:
+        split_info = materialize_and_verify_splits(
+            train_jsonl, val_jsonl, out_dir / "_splits", manifest_path=splits_manifest
+        )
+        train_rows_raw = _load_jsonl(split_info["train_subset_path"])
     dev_rows = _load_jsonl(split_info["dev_subset_path"])
     val_rows = _load_jsonl(split_info["val_full_path"])
 
-    train_seed = int(getattr(recipe.optimization, "seed", FIXED_TRAIN_SEED))
     weighted_train_rows, train_mix_pre_filter = apply_recipe_train_weights_with_stats(
         train_rows_raw,
         subtype_weights=recipe.data.subtype_weights,
@@ -676,6 +746,7 @@ def run_gpu_trial(
     eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     stop_file: Path | None = None,
     skip_code_manifest: bool = False,
+    open_pools_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a full QLoRA L4 autoresearch trial with fixed step horizon and pinned HF snapshot."""
     import peft
@@ -703,15 +774,28 @@ def run_gpu_trial(
         skip_code_manifest=skip_code_manifest,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    split_info = materialize_and_verify_splits(
-        train_jsonl, val_jsonl, out_dir / "_splits", manifest_path=splits_manifest
-    )
-
-    train_rows_raw = _load_jsonl(split_info["train_subset_path"])
+    train_seed = int(getattr(recipe.optimization, "seed", FIXED_TRAIN_SEED))
+    if recipe.data.train_mode == "full_mix":
+        train_rows_raw, _full_mix_meta = _load_full_mix_train_rows(
+            train_jsonl=train_jsonl,
+            recipe=recipe,
+            open_pools_dir=open_pools_dir,
+            seed=train_seed,
+        )
+        split_info = materialize_and_verify_eval_splits(
+            val_jsonl,
+            out_dir / "_splits",
+            manifest_path=splits_manifest,
+            train_ids_to_check={str(r.get("id") or "") for r in train_rows_raw if r.get("id")},
+        )
+    else:
+        split_info = materialize_and_verify_splits(
+            train_jsonl, val_jsonl, out_dir / "_splits", manifest_path=splits_manifest
+        )
+        train_rows_raw = _load_jsonl(split_info["train_subset_path"])
     dev_rows = _load_jsonl(split_info["dev_subset_path"])
     val_rows = _load_jsonl(split_info["val_full_path"])
 
-    train_seed = int(getattr(recipe.optimization, "seed", FIXED_TRAIN_SEED))
     weighted_train_rows, train_mix_pre_filter = apply_recipe_train_weights_with_stats(
         train_rows_raw,
         subtype_weights=recipe.data.subtype_weights,
@@ -1173,6 +1257,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-batch-size", type=int, default=DEFAULT_EVAL_BATCH_SIZE)
     parser.add_argument("--stop-file", type=Path, default=None)
     parser.add_argument(
+        "--open-pools-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing provenance-verified open pool JSONL files for full_mix recipes.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Run complete CPU dry-run on tiny synthetic CausalLM + real PEFT/Trainer/score v2.",
@@ -1206,6 +1296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             trial_deadline_sec=args.trial_deadline_sec,
             dry_run_pred_mode=args.dry_run_pred_mode,
             skip_code_manifest=args.skip_code_manifest,
+            open_pools_dir=args.open_pools_dir,
         )
     else:
         res = run_gpu_trial(
@@ -1225,6 +1316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             eval_batch_size=args.eval_batch_size,
             stop_file=args.stop_file,
             skip_code_manifest=args.skip_code_manifest,
+            open_pools_dir=args.open_pools_dir,
         )
     m = res.get("metrics") or {}
     print(

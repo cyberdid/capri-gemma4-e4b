@@ -12,7 +12,7 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -114,9 +114,17 @@ _ALLOWED_TOP_KEYS = frozenset(
     }
 )
 DEFAULT_TRAIN_SEED = 42
+ALLOWED_BASE_DATASETS: frozenset[str] = frozenset({"stage_b_v1", "stage_b_v2"})
+ALLOWED_TRAIN_MODES: frozenset[str] = frozenset({"subset_512", "full_mix"})
+ALLOWED_EXTRA_POOLS: frozenset[str] = frozenset({"nemotron_tc", "when2call", "nl2sh_alfa", "helpsteer2"})
+FOREIGN_TOOL_POOLS: frozenset[str] = frozenset({"nemotron_tc", "when2call"})
+BASE_DATASET_TRAIN_COUNTS: dict[str, int] = {"stage_b_v1": 1715, "stage_b_v2": 1945}
+MAX_FOREIGN_TOOL_SHARE = 0.10
 _ALLOWED_LORA_KEYS = frozenset({"r", "alpha", "dropout", "target_modules"})
 _ALLOWED_OPT_KEYS = frozenset({"lr", "warmup_ratio", "lr_scheduler_type", "weight_decay", "seed"})
-_ALLOWED_DATA_KEYS = frozenset({"max_seq_len", "multiturn_weight", "subtype_weights"})
+_ALLOWED_DATA_KEYS = frozenset(
+    {"max_seq_len", "multiturn_weight", "subtype_weights", "base_dataset", "train_mode", "extra_pools"}
+)
 
 
 class RecipeValidationError(ValueError):
@@ -149,6 +157,9 @@ class DataRecipe:
     max_seq_len: int
     multiturn_weight: float
     subtype_weights: dict[str, float]
+    base_dataset: str = "stage_b_v1"
+    train_mode: str = "subset_512"
+    extra_pools: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -180,6 +191,17 @@ class AutoresearchRecipe:
         }
         if include_seed and self.optimization.seed != DEFAULT_TRAIN_SEED:
             opt_dict["seed"] = self.optimization.seed
+        data_dict: dict[str, Any] = {
+            "max_seq_len": self.data.max_seq_len,
+            "multiturn_weight": self.data.multiturn_weight,
+            "subtype_weights": clean_weights,
+        }
+        if self.data.base_dataset != "stage_b_v1":
+            data_dict["base_dataset"] = self.data.base_dataset
+        if self.data.train_mode != "subset_512":
+            data_dict["train_mode"] = self.data.train_mode
+        if self.data.extra_pools:
+            data_dict["extra_pools"] = {k: int(v) for k, v in sorted(self.data.extra_pools.items())}
         return {
             "schema_version": self.schema_version,
             "lora": {
@@ -189,11 +211,7 @@ class AutoresearchRecipe:
                 "target_modules": self.lora.target_modules,
             },
             "optimization": opt_dict,
-            "data": {
-                "max_seq_len": self.data.max_seq_len,
-                "multiturn_weight": self.data.multiturn_weight,
-                "subtype_weights": clean_weights,
-            },
+            "data": data_dict,
         }
 
     def hyperparams_hash_ignoring_seed(self) -> str:
@@ -350,6 +368,40 @@ def validate_recipe_dict(
             st_w, f"data.subtype_weights.{st_name}", sw_lo, sw_hi
         )
 
+    base_dataset = _require_str(data_raw.get("base_dataset", "stage_b_v1"), "data.base_dataset", max_len=32)
+    if base_dataset not in ALLOWED_BASE_DATASETS:
+        raise RecipeValidationError(
+            f"data.base_dataset: {base_dataset!r} not in allowed {sorted(ALLOWED_BASE_DATASETS)}"
+        )
+    train_mode = _require_str(data_raw.get("train_mode", "subset_512"), "data.train_mode", max_len=32)
+    if train_mode not in ALLOWED_TRAIN_MODES:
+        raise RecipeValidationError(
+            f"data.train_mode: {train_mode!r} not in allowed {sorted(ALLOWED_TRAIN_MODES)}"
+        )
+    raw_pools = data_raw.get("extra_pools", {})
+    if raw_pools is None:
+        raw_pools = {}
+    pools_map = _require_mapping(raw_pools, "data.extra_pools")
+    clean_extra_pools: dict[str, int] = {}
+    for pool_name, pool_cnt in sorted(pools_map.items()):
+        if pool_name not in ALLOWED_EXTRA_POOLS:
+            raise RecipeValidationError(
+                f"data.extra_pools.{pool_name}: pool not in provenance-approved set {sorted(ALLOWED_EXTRA_POOLS)}"
+            )
+        clean_extra_pools[pool_name] = _require_int(pool_cnt, f"data.extra_pools.{pool_name}", 1, 1000)
+    if clean_extra_pools and train_mode != "full_mix":
+        raise RecipeValidationError("data.extra_pools requires data.train_mode='full_mix'")
+    if clean_extra_pools:
+        base_n = BASE_DATASET_TRAIN_COUNTS[base_dataset]
+        total_n = base_n + sum(clean_extra_pools.values())
+        foreign_n = sum(cnt for pn, cnt in clean_extra_pools.items() if pn in FOREIGN_TOOL_POOLS)
+        foreign_share = foreign_n / float(total_n)
+        if foreign_share > MAX_FOREIGN_TOOL_SHARE + 1e-9:
+            raise RecipeValidationError(
+                f"data.extra_pools foreign-tool share {foreign_share:.4f} ({foreign_n}/{total_n}) "
+                f"exceeds 10% cap ({MAX_FOREIGN_TOOL_SHARE:.2f})"
+            )
+
     lora_obj = LoRARecipe(
         r=lora_r,
         alpha=lora_alpha,
@@ -367,6 +419,9 @@ def validate_recipe_dict(
         max_seq_len=max_seq_len,
         multiturn_weight=multiturn_weight,
         subtype_weights=clean_subtype_weights,
+        base_dataset=base_dataset,
+        train_mode=train_mode,
+        extra_pools=clean_extra_pools,
     )
 
     provisional = AutoresearchRecipe(

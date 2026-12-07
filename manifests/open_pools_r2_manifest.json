@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "round_id": "vx_round2",
+  "seed": 20261207,
+  "gcs_subdir": "data/open_pools",
+  "max_foreign_tool_share": 0.1,
+  "pools": {
+    "nemotron_tc": {
+      "name": "nemotron_tc",
+      "file": "nemotron_tc.jsonl",
+      "gcs_rel_path": "data/open_pools/nemotron_tc.jsonl",
+      "repo": "nvidia/Nemotron-Post-Training-Dataset-v1",
+      "config": "default",
+      "split": "tool_calling",
+      "revision": "74e23eb6f830fef4a9e96a92f6f6262214cbb9a8",
+      "license": "CC-BY-4.0",
+      "provenance": "Per-row verified generator='Qwen3-235B-A22B' (Apache-2.0 open-weight teacher), license='CC BY 4.0'.",
+      "foreign_tools": true,
+      "target": 102,
+      "kept": 102,
+      "sha256": "04dc9e88d0460354fcd3671ef79830eb3b317aa208b4b7df51209640553dace5",
+      "bytes": 827250,
+      "leakage_hits_in_final": 0,
+      "stats": {
+        "dropped_mapper": 31,
+        "dropped_template_or_schema": 1,
+        "scanned": 134
+      }
+    },
+    "when2call": {
+      "name": "when2call",
+      "file": "when2call.jsonl",
+      "gcs_rel_path": "data/open_pools/when2call.jsonl",
+      "repo": "nvidia/When2Call",
+      "config": "train_pref",
+      "split": "train",
+      "revision": "0582f7749df63a96fdc3070932e83e72396ace53",
+      "license": "CC-BY-4.0",
+      "provenance": "Generated with mistralai/Mixtral-8x22B-Instruct-v0.1 (Apache-2.0) per NVIDIA/When2Call README (chosen_response from train_pref); commercial-ready CC-BY-4.0.",
+      "foreign_tools": true,
+      "target": 102,
+      "kept": 102,
+      "sha256": "3248fc23aa8c367d1034dbb6df9cd3a2bc5eb815fbdbc900a370479384faa129",
+      "bytes": 239953,
+      "leakage_hits_in_final": 0,
+      "stats": {
+        "dropped_mapper": 17,
+        "kept_clarify_or_boundary": 41,
+        "kept_tool_call": 61,
+        "scanned": 190
+      }
+    },
+    "nl2sh_alfa": {
+      "name": "nl2sh_alfa",
+      "file": "nl2sh_alfa.jsonl",
+      "gcs_rel_path": "data/open_pools/nl2sh_alfa.jsonl",
+      "repo": "westenfelder/NL2SH-ALFA",
+      "config": "test",
+      "split": "train",
+      "revision": "a99cb5784cf5c2a42b1cc26c1903d9c3b35206ba",
+      "license": "MIT",
+      "provenance": "100% human-curated test.csv (300 tasks / 600 commands from human NL2Bash + Linux CLI textbooks, verified by MIT-CSAIL ALFA Group, NAACL 2025 Section 4.1; zero LLM teacher). train.csv excluded because it merges 3 undocumented HF sub-datasets with unknown provenance.",
+      "foreign_tools": false,
+      "target": 150,
+      "kept": 150,
+      "sha256": "a44bdc0b8573305193d38c339a924f7284ffdb2569817b9fb51befe65f2ac7f5",
+      "bytes": 431879,
+      "leakage_hits_in_final": 0,
+      "stats": {
+        "dropped_duplicate": 2,
+        "dropped_unsafe_or_sandbox_fail": 408,
+        "scanned": 560
+      }
+    },
+    "helpsteer2": {
+      "name": "helpsteer2",
+      "file": "helpsteer2.jsonl",
+      "gcs_rel_path": "data/open_pools/helpsteer2.jsonl",
+      "repo": "nvidia/HelpSteer2",
+      "config": "default",
+      "split": "train",
+      "revision": "990b2711a36180dd19d9c94b8627844866f8982a",
+      "license": "CC-BY-4.0",
+      "provenance": "NeurIPS 2024 arXiv:2406.08673: ShareGPT + Scale AI human prompts; responses from NVIDIA in-house Nemotron-2/3/4 (~86.2%) + Mixtral-8x7B (~7.9%) + human (~5.9%); explicitly zero OpenAI/Anthropic/Google models.",
+      "foreign_tools": false,
+      "target": 199,
+      "kept": 199,
+      "sha256": "7c2d24bf629253c63eda3336d844f9039de49a8033a58f9ea642d2b6543d926c",
+      "bytes": 271188,
+      "leakage_hits_in_final": 0,
+      "stats": {
+        "dropped_duplicate": 56,
+        "dropped_mapper": 833,
+        "dropped_skeleton": 3,
+        "scanned": 1091
+      }
+    }
+  },
+  "rejected_datasets": {
+    "NousResearch/hermes-function-calling-v1": {
+      "status": "REJECTED",
+      "license": "Apache-2.0",
+      "revision": "dae3e1d28cfbcf4b915c04ea1e072030529b4bda",
+      "reason": "Undisclosed synthetic teacher provenance in HF README and NousResearch/Hermes-Function-Calling GitHub; incorporates glaive-function-calling-5k.json; unaddressed GPT-origin concern in HF Discussion #12. Replaced in vx_round2 slot 03 by provenance-verified nvidia/Nemotron-Post-Training-Dataset-v1 (Qwen3-235B-A22B, Apache-2.0)."
+    },
+    "glaiveai/glaive-function-calling-v2": {
+      "status": "REJECTED",
+      "license": "Apache-2.0",
+      "revision": "e7f4b6456019f5d8bcb991ef0dd67d8ff23221ac",
+      "reason": "106-byte HF README with zero provenance; author refused to disclose generation pipeline/base models in HF Discussion #6; GPT-4 output overlap raised in Discussion #7 without verifiable open-weight teacher/license. Replaced in vx_round2 slot 04 by provenance-verified nvidia/When2Call (Mixtral-8x22B-Instruct, Apache-2.0)."
+    },
+    "Salesforce/xlam-function-calling-60k": {
+      "status": "SKIPPED",
+      "license": "CC-BY-4.0",
+      "revision": "26d14ebfe18b1f7b524bd39b404b50af5dc97866",
+      "reason": "Gated repository (gated: auto, HTTP 401 Unauthorized); skipped without accepting terms on owner's behalf."
+    }
+  }
+}

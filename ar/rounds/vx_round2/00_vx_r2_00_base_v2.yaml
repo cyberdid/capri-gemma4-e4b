@@ -1,0 +1,22 @@
+schema_version: 1
+recipe_id: "vx_r2_00_base_v2"
+description: "vx_round2 variant 00: baseline r1_08 (lr=2e-4, r=32, alpha=64, dropout=0.0, all_linear) on full Stage B v2 mix (Capri 1715 + replay 230 = 1945 rows, 100 steps)."
+hypothesis: "Establishes the full-mix 100-step Stage B v2 baseline against which all data ablations are measured on frozen v1 val (160) + dev v2 (60) + score v3."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.0
+  target_modules: "all_linear"
+optimization:
+  lr: 0.0002
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  seed: 42
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}
+  base_dataset: "stage_b_v2"
+  train_mode: "full_mix"
+  extra_pools: {}

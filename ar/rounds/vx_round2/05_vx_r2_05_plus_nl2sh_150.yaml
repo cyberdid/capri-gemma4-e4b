@@ -1,0 +1,23 @@
+schema_version: 1
+recipe_id: "vx_r2_05_plus_nl2sh_150"
+description: "vx_round2 variant 05: Stage B v2 + 150 real B-12 sandbox-executed westenfelder/NL2SH-ALFA human-verified terminal trajectories (run_command + declared_effects)."
+hypothesis: "Adding 150 grounded B-12 run_command trajectories executed in CapriSandbox strengthens terminal/tool invocation reliability."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.0
+  target_modules: "all_linear"
+optimization:
+  lr: 0.0002
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  seed: 42
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}
+  base_dataset: "stage_b_v2"
+  train_mode: "full_mix"
+  extra_pools:
+    nl2sh_alfa: 150

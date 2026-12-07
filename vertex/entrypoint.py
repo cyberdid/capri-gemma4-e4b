@@ -76,6 +76,7 @@ from train.train_sft_qlora import (
 )
 
 DEFAULT_VERTEX_GPU_TYPE = "A100"
+ALLOWED_VERTEX_AR_FIXED_STEPS: frozenset[int] = frozenset({16, 100})
 DEFAULT_AR_TRIAL_DEADLINE_SEC = 3600.0
 MAX_LEDGER_CAS_RETRIES = 12
 ALLOWED_CAPRI_GCS_BUCKETS: frozenset[str] = frozenset({"capri-vertex-0673870453"})
@@ -490,9 +491,10 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     # GPU & locked AR profile verification (fail-closed in live GPU mode)
     expected_gpu = normalize_gpu_type(args.expected_gpu_type)
     if not args.dry_run:
-        if int(args.fixed_steps) != int(DEFAULT_FIXED_STEPS):
+        if int(args.fixed_steps) not in ALLOWED_VERTEX_AR_FIXED_STEPS:
             raise ValueError(
-                f"Vertex live AR profile locked to fixed_steps={DEFAULT_FIXED_STEPS}, got {args.fixed_steps}"
+                f"Vertex live AR profile locked to fixed_steps=16 (subset_512) or fixed_steps=100 (full_mix), "
+                f"got {args.fixed_steps}"
             )
         expected_splits = (REPO_ROOT / PINNED_DEV_V2_MANIFEST_REL).resolve()
         passed_splits = Path(str(args.splits_manifest))
@@ -543,6 +545,12 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         if locked_gpu and locked_gpu != gpu_type:
             raise RuntimeError(
                 f"cross_gpu_round_mixing: round {args.round_id!r} reserved for {locked_gpu!r}, worker detected {gpu_type!r}"
+            )
+        locked_steps = lock_obj.get("fixed_steps")
+        if locked_steps is not None and int(locked_steps) != int(args.fixed_steps):
+            raise RuntimeError(
+                f"round_fixed_steps_mismatch: round {args.round_id!r} locked to fixed_steps={locked_steps}, "
+                f"worker passed {args.fixed_steps}"
             )
 
     local_ledger = work_dir / "vertex_ledger.jsonl"
@@ -617,16 +625,58 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     attempt_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     attempt_id = f"{args.round_id}_{recipe.recipe_id}_{attempt_ts}_{os.getpid()}"
 
-    # Download Stage B data and verify exact SHA-256 against Stage B manifest
+    # Download Stage B data (v1 or v2 per recipe) and verify exact SHA-256 against committed manifest!
     data_dir = work_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     train_local = data_dir / "train.jsonl"
     val_local = data_dir / "val.jsonl"
-    for fname, dst in (("train.jsonl", train_local), ("val.jsonl", val_local)):
-        uri = f"{data_gcs_root}/data/stage_B/final/{fname}"
-        _gcloud_cp(uri, str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
-    stage_c_driver.verify_stage_b_dataset_hashes(Path(args.stage_b_manifest), train_local, val_local)
-    _log(f"Stage B SHA-256 verified for {recipe.recipe_id}.")
+    rec_data = getattr(recipe, "data", None)
+    base_ds = str(getattr(rec_data, "base_dataset", "stage_b_v1") or "stage_b_v1")
+    train_mode = str(getattr(rec_data, "train_mode", "subset_512") or "subset_512")
+    if not args.dry_run:
+        expected_steps = 100 if train_mode == "full_mix" else int(DEFAULT_FIXED_STEPS)
+        if int(args.fixed_steps) != expected_steps:
+            raise ValueError(
+                f"Vertex live AR profile locked to fixed_steps={expected_steps} for train_mode={train_mode!r}, "
+                f"got {args.fixed_steps}"
+            )
+    if base_ds == "stage_b_v2":
+        _gcloud_cp(f"{data_gcs_root}/data/stage_B_v2/final/train.jsonl", str(train_local), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+        _gcloud_cp(f"{data_gcs_root}/data/stage_B/final/val.jsonl", str(val_local), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+        stage_c_driver.verify_stage_b_dataset_hashes(
+            REPO_ROOT / "manifests" / "stage_B_v2_manifest.json", train_local, val_local
+        )
+    else:
+        for fname, dst in (("train.jsonl", train_local), ("val.jsonl", val_local)):
+            uri = f"{data_gcs_root}/data/stage_B/final/{fname}"
+            _gcloud_cp(uri, str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+        stage_c_driver.verify_stage_b_dataset_hashes(Path(args.stage_b_manifest), train_local, val_local)
+    _log(f"Stage B ({base_ds}) SHA-256 verified for {recipe.recipe_id}.")
+
+    # Download & SHA-256-verify recipe-requested open pools (fail-closed against committed manifest!)
+    open_pools_local_dir: Path | None = None
+    extra_pools = dict(getattr(rec_data, "extra_pools", {}) or {})
+    if extra_pools:
+        open_pools_mf_path = REPO_ROOT / "manifests" / "open_pools_r2_manifest.json"
+        if not open_pools_mf_path.is_file():
+            raise FileNotFoundError(f"Missing committed open pools manifest: {open_pools_mf_path}")
+        open_pools_mf = json.loads(open_pools_mf_path.read_text(encoding="utf-8"))
+        pools_meta = open_pools_mf.get("pools") or {}
+        open_pools_local_dir = work_dir / "open_pools"
+        open_pools_local_dir.mkdir(parents=True, exist_ok=True)
+        for pool_name in sorted(extra_pools):
+            pmeta = pools_meta.get(pool_name)
+            if not isinstance(pmeta, dict) or len(str(pmeta.get("sha256") or "")) != 64:
+                raise ValueError(f"Open pool {pool_name!r} missing verified SHA-256 in {open_pools_mf_path}")
+            pool_uri = f"{data_gcs_root}/data/open_pools/{pool_name}.jsonl"
+            pool_dst = open_pools_local_dir / f"{pool_name}.jsonl"
+            _gcloud_cp(pool_uri, str(pool_dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+            got_pool_sha = _sha256_file(pool_dst)
+            if got_pool_sha != str(pmeta["sha256"]):
+                raise ValueError(
+                    f"Open pool {pool_name!r} SHA-256 mismatch: expected {pmeta['sha256']}, got {got_pool_sha}"
+                )
+        _log(f"Open pools SHA-256 verified for {recipe.recipe_id}: {sorted(extra_pools)}")
 
     # Resolve & verify pinned HF snapshot in real GPU mode
     base_model_arg = args.base_model
@@ -695,6 +745,8 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
         "--eval-batch-size",
         "2",
     ]
+    if open_pools_local_dir is not None:
+        cmd.extend(["--open-pools-dir", str(open_pools_local_dir)])
     if args.skip_code_manifest:
         cmd.append("--skip-code-manifest")
     if args.dry_run:

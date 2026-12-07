@@ -62,6 +62,8 @@ TRACKED_CODE_FILES: tuple[str, ...] = (
     "contracts/b12_persona_prompt.txt",
     "contracts/b12_runtime_profile.json",
     "manifests/stage_B_manifest.json",
+    "manifests/stage_B_v2_manifest.json",
+    "manifests/open_pools_r2_manifest.json",
 )
 
 
