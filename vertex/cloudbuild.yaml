@@ -1,15 +1,27 @@
 # Cloud Build specification for Capri Gemma 4 E4B Vertex AI trainer image.
 # PREPARED ONLY — DO NOT SUBMIT WITHOUT OWNER/GATE APPROVAL.
 #
-# Usage (after Artifact Registry repo `capri` is created in us-central1):
+# Usage (Artifact Registry repo `capri` in us-central1, GCS logs bucket):
 #   gcloud builds submit \
 #     --project=gen-lang-client-0673870453 \
 #     --region=us-central1 \
 #     --config=vertex/cloudbuild.yaml \
-#     --substitutions=_IMAGE_TAG=$(git rev-parse --short HEAD) \
+#     --substitutions=_IMAGE_TAG=$(git rev-parse --short HEAD),_SOURCE_SHA=$(git rev-parse HEAD) \
 #     .
 
+logsBucket: "gs://capri-vertex-0673870453/cloudbuild-logs"
+
 steps:
+  - name: "gcr.io/cloud-builders/docker"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        if [[ ! "${_SOURCE_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo "ERROR: _SOURCE_SHA must be a 40-char hex git SHA (pass --substitutions=_SOURCE_SHA=$$(git rev-parse HEAD)); got '${_SOURCE_SHA}'" >&2
+          exit 1
+        fi
+
   - name: "gcr.io/cloud-builders/docker"
     args:
       - "build"
@@ -17,6 +29,8 @@ steps:
       - "vertex/Dockerfile"
       - "--build-arg"
       - "BASE_IMAGE=${_BASE_IMAGE}"
+      - "--build-arg"
+      - "SOURCE_GIT_SHA=${_SOURCE_SHA}"
       - "-t"
       - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE_NAME}:${_IMAGE_TAG}"
       - "."
@@ -29,8 +43,9 @@ substitutions:
   _REPO: "capri"
   _IMAGE_NAME: "capri-trainer"
   _IMAGE_TAG: "latest"
+  _SOURCE_SHA: ""
   _BASE_IMAGE: "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56"
 
 options:
   machineType: "E2_HIGHCPU_8"
-  logging: "CLOUD_LOGGING_ONLY"
+  logging: "GCS_ONLY"

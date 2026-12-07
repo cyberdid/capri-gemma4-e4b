@@ -222,23 +222,38 @@ def package_colab_bundle(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build/verify Capri autoresearch code manifest & Colab bundle.")
     parser.add_argument("--manifest-out", type=Path, default=DEFAULT_CODE_MANIFEST)
+    parser.add_argument("--repo-root", type=Path, default=PROJECT_ROOT)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--package-bundle-dir", type=Path, default=None)
     parser.add_argument("--git-ref", default="HEAD")
+    parser.add_argument(
+        "--stamp-git-commit",
+        default="",
+        help="Verify tracked files and stamp exact 40-char git_commit into manifest (for .git-less Cloud Build images).",
+    )
     args = parser.parse_args(argv)
+    repo_root = Path(args.repo_root).resolve()
 
     if args.verify:
-        info = verify_code_manifest(PROJECT_ROOT, manifest_path=args.manifest_out)
+        info = verify_code_manifest(repo_root, manifest_path=args.manifest_out)
         print(json.dumps(info, indent=2))
         return 0
 
     if args.package_bundle_dir is not None:
-        verify_code_manifest(PROJECT_ROOT, manifest_path=args.manifest_out)
-        bundle = package_colab_bundle(args.package_bundle_dir, repo_root=PROJECT_ROOT, git_ref=args.git_ref)
+        verify_code_manifest(repo_root, manifest_path=args.manifest_out)
+        bundle = package_colab_bundle(args.package_bundle_dir, repo_root=repo_root, git_ref=args.git_ref)
         print(json.dumps(bundle, indent=2))
         return 0
 
-    manifest = build_code_manifest_dict(PROJECT_ROOT)
+    stamp_sha = str(args.stamp_git_commit or "").strip().lower()
+    if stamp_sha:
+        if len(stamp_sha) != 40 or not all(c in "0123456789abcdef" for c in stamp_sha):
+            raise ValueError(f"--stamp-git-commit must be a 40-char lowercase hex SHA, got {args.stamp_git_commit!r}")
+        verify_code_manifest(repo_root, manifest_path=args.manifest_out)
+        manifest = build_code_manifest_dict(repo_root, git_commit=stamp_sha)
+    else:
+        manifest = build_code_manifest_dict(repo_root)
+
     args.manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
         json.dumps(

@@ -65,42 +65,18 @@ RUN python3 -m pip install --no-cache-dir \
       "pyyaml==6.0.4" \
       "packaging==26.4"
 
-# Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (fail-closed)
-RUN python3 -m pip check && python3 - <<'PY'
-import importlib.metadata as md
-import os
-import torch
+# Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (no heredoc for Docker 20.10 / Cloud Build compatibility)
+COPY vertex/verify_image.py /tmp/verify_image.py
+RUN python3 -m pip check && python3 /tmp/verify_image.py && rm -f /tmp/verify_image.py
 
-exp_torch = os.environ.get("EXPECTED_TORCH_BUILD", "2.14.1+cu126")
-exp_cuda = os.environ.get("EXPECTED_CUDA_VERSION", "12.6")
-assert torch.__version__ == exp_torch, f"Unexpected torch build string: {torch.__version__!r} (expected {exp_torch!r})"
-assert str(getattr(torch.version, "cuda", "")) == exp_cuda, (
-    f"Unexpected torch.version.cuda: {getattr(torch.version, 'cuda', None)!r} (expected {exp_cuda!r})"
-)
-expected = {
-    "transformers": "5.19.0",
-    "huggingface-hub": "2.5.0",
-    "peft": "0.22.0",
-    "trl": "1.19.0",
-    "accelerate": "1.16.0",
-    "datasets": "5.2.0",
-    "tokenizers": "0.23.3",
-    "safetensors": "0.8.0",
-    "sentencepiece": "0.2.3",
-    "bitsandbytes": "0.50.2",
-    "pyyaml": "6.0.4",
-    "packaging": "26.4",
-}
-for pkg, exp_ver in expected.items():
-    got = md.version(pkg)
-    assert got == exp_ver, f"Pinned package mismatch for {pkg}: expected {exp_ver}, got {got}"
-print(f"[DOCKER_BUILD_OK] pip check clean; torch={torch.__version__} cuda={torch.version.cuda}; {len(expected)} pinned ML packages verified.")
-PY
+ARG SOURCE_GIT_SHA=""
+ENV CAPRI_SOURCE_GIT_SHA="${SOURCE_GIT_SHA}"
 
 WORKDIR /workspace/capri-gemma4-e4b
 COPY . /workspace/capri-gemma4-e4b
 
-# Verify immutable code manifest inside built image
-RUN python3 -c "from pathlib import Path; from ar.build_code_manifest import verify_code_manifest; print(verify_code_manifest(Path('/workspace/capri-gemma4-e4b')))"
+# Stamp exact source commit SHA into image code_manifest.json when provided and verify all 27 file hashes
+RUN if [ -n "${SOURCE_GIT_SHA}" ]; then python3 -m ar.build_code_manifest --manifest-out /workspace/capri-gemma4-e4b/ar/code_manifest.json --repo-root /workspace/capri-gemma4-e4b --stamp-git-commit "${SOURCE_GIT_SHA}"; fi \
+    && python3 -c "from pathlib import Path; from ar.build_code_manifest import verify_code_manifest; print(verify_code_manifest(Path('/workspace/capri-gemma4-e4b')))"
 
 ENTRYPOINT ["python3", "-m", "vertex.entrypoint"]

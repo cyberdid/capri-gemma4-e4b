@@ -226,7 +226,7 @@ def _find_committed_trial_row(
         if (
             str(row.get("round_id") or "") == round_id
             and str(row.get("recipe_id") or "") == recipe_id
-            and str(row.get("status") or "") in ("OK", "DISQUALIFIED", "INCOMPLETE")
+            and str(row.get("status") or "") in ("OK", "DISQUALIFIED")
         ):
             return dict(row)
     return None
@@ -342,7 +342,7 @@ def append_ledger_entry_cas(
         )
         if already is not None and (
             (trial_key and str(already.get("trial_key") or "") == trial_key)
-            or (str(already.get("status") or "") == "OK")
+            or (str(already.get("status") or "") in ("OK", "DISQUALIFIED"))
         ):
             _log(
                 f"Idempotent ledger match for trial_key={trial_key or recipe_id} "
@@ -504,7 +504,7 @@ def run_vertex_ar_trial(args: argparse.Namespace) -> int:
     )
     if committed is not None and (
         str(committed.get("trial_key") or "") == trial_key
-        or str(committed.get("status") or "") in ("OK", "DISQUALIFIED", "INCOMPLETE")
+        or str(committed.get("status") or "") in ("OK", "DISQUALIFIED")
     ):
         _log(
             f"Reconciling already-committed ledger row for round={args.round_id} recipe={recipe.recipe_id} "

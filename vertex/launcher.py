@@ -35,6 +35,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -80,6 +82,7 @@ DEFAULT_GCLOUD_TIMEOUT_SEC = 45.0
 DEFAULT_AR_TRIAL_STARTUP_BUFFER_SEC = 300
 DEFAULT_PENDING_TIMEOUT_SEC = 600.0
 DEFAULT_INTENT_EXPIRY_GRACE_SEC = 600.0
+DEFAULT_HEARTBEAT_TTL_SEC = 180.0
 MAX_REGISTRY_CAS_RETRIES = 12
 DEFAULT_SMOKE_DEADLINE_SEC = 1200.0
 DEFAULT_SMOKE_MAX_PREEMPTIONS = 0
@@ -291,6 +294,28 @@ def compute_job_actual_cost_usd(
 # ---------------------------------------------------------------------------
 
 
+def _default_read_gcs_with_gen(uri: str) -> tuple[str, str | None]:
+    gen = str(get_gcs_object_generation(uri, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC))
+    if gen == "0":
+        return "0", None
+    raw = _gcloud_cat(f"{uri}#{gen}", timeout=DEFAULT_GCLOUD_TIMEOUT_SEC)
+    return gen, raw
+
+
+def _write_heartbeat_json(uri: str, payload: dict[str, Any]) -> None:
+    validate_capri_gcs_uri(uri)
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(payload, tf, indent=2)
+        tmp_path = tf.name
+    try:
+        _gcloud_cp(tmp_path, uri, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 class SubmissionRegistry:
     """Append-only event log of Capri Vertex AI CustomJob intents, creations, and terminal states."""
 
@@ -301,6 +326,7 @@ class SubmissionRegistry:
         gcs_uri: str = "",
         get_gcs_gen_fn: Callable[[str], str] | None = None,
         read_gcs_text_fn: Callable[[str], str | None] | None = None,
+        read_gcs_with_gen_fn: Callable[[str], tuple[str, str | None]] | None = None,
         upload_gcs_cas_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.local_path = Path(local_path)
@@ -309,11 +335,21 @@ class SubmissionRegistry:
             validate_capri_gcs_uri(self.gcs_uri)
         self._get_gcs_gen = get_gcs_gen_fn or (lambda u: get_gcs_object_generation(u, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC))
         self._read_gcs_text = read_gcs_text_fn or (lambda u: _gcloud_cat(u, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC))
+        if read_gcs_with_gen_fn is not None:
+            self._read_gcs_with_gen = read_gcs_with_gen_fn
+        elif get_gcs_gen_fn is not None or read_gcs_text_fn is not None:
+            self._read_gcs_with_gen = lambda u: (
+                str(self._get_gcs_gen(u)),
+                self._read_gcs_text(u),
+            )
+        else:
+            self._read_gcs_with_gen = _default_read_gcs_with_gen
         self._upload_gcs_cas = upload_gcs_cas_fn or _gcloud_cp
         self.events: list[dict[str, Any]] = []
         self.intents: dict[str, dict[str, Any]] = {}
         self.entries: dict[str, dict[str, Any]] = {}
         self.terminal_rounds: dict[str, dict[str, Any]] = {}
+        self._pending_states_by_rn: dict[str, list[dict[str, Any]]] = {}
         self.load()
 
     def _apply_event(self, ev: dict[str, Any]) -> None:
@@ -321,6 +357,7 @@ class SubmissionRegistry:
         req_id = str(ev.get("request_id") or "")
         rn = str(ev.get("resource_name") or "")
         if ev_type == "INTENT" and req_id:
+            prev_it = self.intents.get(req_id) or {}
             self.intents[req_id] = {
                 "request_id": req_id,
                 "project": ev["project"],
@@ -338,14 +375,17 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(ev.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
                 "launcher_pid": int(ev.get("launcher_pid") or 0),
                 "launcher_host": str(ev.get("launcher_host") or ""),
-                "resolved_resource_name": None,
-                "terminal": False,
+                "heartbeat_gcs_uri": str(ev.get("heartbeat_gcs_uri") or ""),
+                "heartbeat_ttl_sec": float(ev.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC),
+                "resolved_resource_name": prev_it.get("resolved_resource_name"),
+                "terminal": bool(prev_it.get("terminal", False)),
                 "created_utc": ev.get("timestamp_utc", ""),
             }
         elif ev_type == "CREATED" and rn:
             if req_id and req_id in self.intents:
                 self.intents[req_id]["resolved_resource_name"] = rn
                 self.intents[req_id]["terminal"] = True
+            prev_ent = self.entries.get(rn) or {}
             self.entries[rn] = {
                 "resource_name": rn,
                 "request_id": req_id,
@@ -364,15 +404,26 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(ev.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
                 "launcher_pid": int(ev.get("launcher_pid") or 0),
                 "launcher_host": str(ev.get("launcher_host") or ""),
-                "state": "JOB_STATE_QUEUED",
-                "terminal": False,
-                "billed_usd": None,
+                "heartbeat_gcs_uri": str(ev.get("heartbeat_gcs_uri") or ""),
+                "heartbeat_ttl_sec": float(ev.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC),
+                "state": prev_ent.get("state", "JOB_STATE_QUEUED"),
+                "terminal": bool(prev_ent.get("terminal", False)),
+                "billed_usd": prev_ent.get("billed_usd"),
                 "created_utc": ev.get("timestamp_utc", ""),
             }
+            if prev_ent.get("start_time"):
+                self.entries[rn]["start_time"] = prev_ent["start_time"]
+            if prev_ent.get("end_time"):
+                self.entries[rn]["end_time"] = prev_ent["end_time"]
+            for pending_st in self._pending_states_by_rn.pop(rn, ()):
+                self._apply_event(pending_st)
         elif ev_type == "CREATE_NOT_FOUND" and req_id and req_id in self.intents:
             self.intents[req_id]["terminal"] = True
             self.intents[req_id]["resolved_resource_name"] = "NOT_FOUND"
-        elif ev_type == "STATE" and rn and rn in self.entries:
+        elif ev_type == "STATE" and rn:
+            if rn not in self.entries:
+                self._pending_states_by_rn.setdefault(rn, []).append(ev)
+                return
             ent = self.entries[rn]
             st = str(ev.get("state") or ent["state"])
             ent["state"] = st
@@ -396,62 +447,71 @@ class SubmissionRegistry:
                     "timestamp_utc": ev.get("timestamp_utc", ""),
                 }
 
-    def load(self) -> None:
-        self.events.clear()
+    def _replay_events_list(self, ordered_events: Sequence[dict[str, Any]]) -> None:
+        self.events = []
         self.intents.clear()
         self.entries.clear()
         self.terminal_rounds.clear()
-        if not self.local_path.is_file():
-            return
-        for raw in self.local_path.read_text(encoding="utf-8").splitlines():
-            s = raw.strip()
-            if not s:
+        self._pending_states_by_rn.clear()
+        seen: set[str] = set()
+        for ev in ordered_events:
+            if not isinstance(ev, dict):
                 continue
-            ev = json.loads(s)
-            if isinstance(ev, dict):
-                self.events.append(ev)
-                self._apply_event(ev)
+            eid = str(ev.get("event_id") or "")
+            if eid:
+                if eid in seen:
+                    continue
+                seen.add(eid)
+            self.events.append(ev)
+            self._apply_event(ev)
+
+    def load(self) -> None:
+        parsed: list[dict[str, Any]] = []
+        if self.local_path.is_file():
+            for raw in self.local_path.read_text(encoding="utf-8").splitlines():
+                s = raw.strip()
+                if not s:
+                    continue
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    parsed.append(ev)
+        self._replay_events_list(parsed)
 
     def _merge_remote_events_text(self, raw: str) -> bool:
         if not raw or not raw.strip():
             return False
-        known_ids = {str(e.get("event_id") or "") for e in self.events}
-        merged_new: list[dict[str, Any]] = []
+        remote_events: list[dict[str, Any]] = []
+        remote_ids: set[str] = set()
         for line in raw.splitlines():
             s = line.strip()
             if not s:
                 continue
             ev = json.loads(s)
             if isinstance(ev, dict):
+                remote_events.append(ev)
                 eid = str(ev.get("event_id") or "")
-                if eid and eid not in known_ids:
-                    known_ids.add(eid)
-                    merged_new.append(ev)
-        if not merged_new:
+                if eid:
+                    remote_ids.add(eid)
+        if not remote_events:
             return False
-        # Preserve remote ordering ahead of purely local uncommitted events?
-        # Replaying union sorted/merged ensures no concurrent event is ever lost!
-        local_only = [e for e in self.events if str(e.get("event_id") or "") not in {str(x.get("event_id") or "") for x in merged_new}]
-        self.events = []
-        self.intents.clear()
-        self.entries.clear()
-        self.terminal_rounds.clear()
-        seen: set[str] = set()
-        for ev in merged_new + local_only:
-            eid = str(ev.get("event_id") or "")
-            if eid and eid in seen:
-                continue
-            if eid:
-                seen.add(eid)
-            self.events.append(ev)
-            self._apply_event(ev)
+        local_unseen = [
+            e for e in self.events
+            if str(e.get("event_id") or "") not in remote_ids
+        ]
+        merged = remote_events + local_unseen
+        changed = [e.get("event_id") for e in merged] != [e.get("event_id") for e in self.events]
+        if not changed:
+            return False
+        self._replay_events_list(merged)
         return True
 
     def sync_from_gcs(self, *, read_text_fn: Callable[[str], str | None] | None = None) -> None:
         if not self.gcs_uri:
             return
-        reader = read_text_fn or self._read_gcs_text
-        raw = reader(self.gcs_uri)
+        if read_text_fn is not None:
+            raw = read_text_fn(self.gcs_uri)
+        else:
+            _gen, raw = self._read_gcs_with_gen(self.gcs_uri)
         if not raw or not raw.strip():
             return
         if self._merge_remote_events_text(raw):
@@ -469,12 +529,11 @@ class SubmissionRegistry:
         last_exc: Exception | None = None
         for attempt in range(MAX_REGISTRY_CAS_RETRIES):
             try:
-                gen = str(self._get_gcs_gen(self.gcs_uri))
-                if gen != "0":
-                    raw = self._read_gcs_text(self.gcs_uri)
-                    if raw:
-                        if self._merge_remote_events_text(raw):
-                            self._write_all_events_local()
+                gen_raw, raw = self._read_gcs_with_gen(self.gcs_uri)
+                gen = str(gen_raw)
+                if gen != "0" and raw:
+                    if self._merge_remote_events_text(raw):
+                        self._write_all_events_local()
                 with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
                     tf.write("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.events))
                     tmp_path = tf.name
@@ -542,6 +601,8 @@ class SubmissionRegistry:
         attempt_num: int = 1,
         launcher_pid: int | None = None,
         launcher_host: str | None = None,
+        heartbeat_gcs_uri: str = "",
+        heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
     ) -> None:
         assert_approved_project(project)
         sa = validate_worker_service_account(service_account)
@@ -567,6 +628,8 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(spot_usd_per_hour),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
+                "heartbeat_gcs_uri": str(heartbeat_gcs_uri or ""),
+                "heartbeat_ttl_sec": float(heartbeat_ttl_sec),
             },
             require_gcs_sync=bool(self.gcs_uri),
         )
@@ -591,6 +654,8 @@ class SubmissionRegistry:
         spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
         launcher_pid: int | None = None,
         launcher_host: str | None = None,
+        heartbeat_gcs_uri: str = "",
+        heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
     ) -> None:
         assert_approved_project(project)
         sa = validate_worker_service_account(service_account)
@@ -621,6 +686,8 @@ class SubmissionRegistry:
                 "spot_usd_per_hour": float(spot_usd_per_hour),
                 "launcher_pid": os.getpid() if launcher_pid is None else int(launcher_pid),
                 "launcher_host": socket.gethostname() if launcher_host is None else str(launcher_host),
+                "heartbeat_gcs_uri": str(heartbeat_gcs_uri or ""),
+                "heartbeat_ttl_sec": float(heartbeat_ttl_sec),
             },
             require_gcs_sync=bool(self.gcs_uri),
         )
@@ -699,6 +766,13 @@ class SubmissionRegistry:
                 labels=dict(ent.get("labels") or {}),
             )
         )
+        req_id = str(ent.get("request_id") or "")
+        if req_id and req_id in self.intents:
+            if str(self.intents[req_id].get("display_name") or "") != str(ent.get("display_name") or ""):
+                raise ValueError(
+                    f"Refusing Vertex RPC on job {resource_name!r}: displayName {ent.get('display_name')!r} "
+                    f"mismatches registered INTENT {self.intents[req_id].get('display_name')!r}."
+                )
         return ent
 
     def list_active_entries(self) -> list[dict[str, Any]]:
@@ -790,17 +864,19 @@ def verify_smoke_passed_for_image(
         raise RuntimeError(
             f"Invalid/incomplete A100 smoke verification record at {smoke_uri}: {rec!r}"
         )
-    if "losses" in rec:
-        losses = rec["losses"]
-        if not isinstance(losses, list) or not losses or any(
-            not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(float(x))
-            for x in losses
-        ):
-            raise RuntimeError(f"Smoke verification record has non-finite losses at {smoke_uri}: {rec!r}")
-    if "max_weight_delta" in rec:
-        wd = rec["max_weight_delta"]
-        if not isinstance(wd, (int, float)) or isinstance(wd, bool) or not math.isfinite(float(wd)) or float(wd) <= 0.0:
-            raise RuntimeError(f"Smoke verification record has non-finite/non-positive weight delta at {smoke_uri}: {rec!r}")
+    losses = rec.get("losses")
+    if not isinstance(losses, list) or len(losses) < 2 or any(
+        not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(float(x))
+        for x in losses
+    ):
+        raise RuntimeError(
+            f"Smoke verification record requires >=2 finite training losses at {smoke_uri}: {rec!r}"
+        )
+    wd = rec.get("max_weight_delta")
+    if not isinstance(wd, (int, float)) or isinstance(wd, bool) or not math.isfinite(float(wd)) or float(wd) <= 0.0:
+        raise RuntimeError(
+            f"Smoke verification record requires finite positive max_weight_delta at {smoke_uri}: {rec!r}"
+        )
     return rec
 
 
@@ -1214,14 +1290,23 @@ def _require_server_filtered_capri_match(
     handle: VertexJobHandle,
     project: str,
     reg_ent: dict[str, Any],
+    registry: SubmissionRegistry | None = None,
     list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Query Vertex with server-side filter (labels.project=capri & capri_request_id) and require exact match."""
+    """Query Vertex List API with server-side filter (labels.project=capri & capri_request_id) and require exact match."""
     req_id = str(reg_ent.get("request_id") or "").strip()
     if not req_id:
         raise ValueError(
             f"Refusing Vertex RPC on {handle.resource_name!r}: missing registered capri_request_id."
         )
+    expected_dn = str(reg_ent["display_name"])
+    if registry is not None and req_id in registry.intents:
+        intent_dn = str(registry.intents[req_id].get("display_name") or "")
+        if not intent_dn or intent_dn != expected_dn:
+            raise ValueError(
+                f"Refusing Vertex RPC on {handle.resource_name!r}: entry displayName {expected_dn!r} "
+                f"mismatches INTENT displayName {intent_dn!r}."
+            )
     lister = list_by_request_id_fn or _list_capri_jobs_by_request_id
     matches = lister(project=project, region=handle.region, request_id=req_id)
     for item in matches:
@@ -1231,15 +1316,37 @@ def _require_server_filtered_capri_match(
             item,
             expected_resource_name=handle.resource_name,
             region=handle.region,
-            expected_display_name=str(reg_ent["display_name"]),
+            expected_display_name=expected_dn,
             expected_request_id=req_id,
             expected_service_account=str(reg_ent.get("service_account") or ""),
         )
         return item
     raise ValueError(
         f"Refusing Vertex RPC on {handle.resource_name!r}: no server-filtered match for "
-        f"labels.project=capri AND labels.capri_request_id={req_id!r} with matching displayName."
+        f"labels.project=capri AND labels.capri_request_id={req_id!r} with matching INTENT displayName."
     )
+
+
+def _get_gcp_access_token() -> str:
+    try:
+        import google.auth
+        import google.auth.transport.requests
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds.refresh(google.auth.transport.requests.Request())
+        if getattr(creds, "token", None):
+            return str(creds.token)
+    except Exception:
+        pass
+    res = subprocess.run(
+        ["gcloud", "auth", "print-access-token"],
+        capture_output=True,
+        text=True,
+        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError(f"Failed obtaining keyless GCP access token: {res.stderr.strip()}")
+    return res.stdout.strip()
 
 
 def _list_capri_jobs_by_request_id(
@@ -1248,33 +1355,35 @@ def _list_capri_jobs_by_request_id(
     region: str,
     request_id: str,
 ) -> list[dict[str, Any]]:
+    """Query Vertex AI List REST API directly with server-side ``filter`` on both Capri labels."""
     assert_approved_project(project)
     filt = f'labels.project="capri" AND labels.capri_request_id="{request_id}"'
-    res = subprocess.run(
-        [
-            "gcloud",
-            "ai",
-            "custom-jobs",
-            "list",
-            f"--project={project}",
-            f"--region={region}",
-            f"--filter={filt}",
-            "--format=json",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"gcloud ai custom-jobs list reconcile failed: {res.stderr.strip()}")
-    items = json.loads(res.stdout or "[]")
-    if not isinstance(items, list):
-        return []
+    token = _get_gcp_access_token()
     verified: list[dict[str, Any]] = []
-    for item in items:
-        if isinstance(item, dict) and str((item.get("labels") or {}).get("capri_request_id") or "") == request_id:
-            _verify_api_payload_is_capri(item, expected_resource_name=str(item.get("name") or ""), region=region)
-            verified.append(item)
+    page_token = ""
+    while True:
+        params = {"filter": filt, "pageSize": "50"}
+        if page_token:
+            params["pageToken"] = page_token
+        qs = urllib.parse.urlencode(params)
+        url = f"https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/customJobs?{qs}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}, method="GET")
+        with urllib.request.urlopen(req, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC) as resp:
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+        if not isinstance(payload, dict):
+            break
+        for item in payload.get("customJobs") or []:
+            if isinstance(item, dict) and str((item.get("labels") or {}).get("capri_request_id") or "") == request_id:
+                _verify_api_payload_is_capri(
+                    item,
+                    expected_resource_name=str(item.get("name") or ""),
+                    region=region,
+                    expected_request_id=request_id,
+                )
+                verified.append(item)
+        page_token = str(payload.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
     return verified
 
 
@@ -1285,7 +1394,7 @@ def reconcile_pending_intents(
     now_utc_fn: Callable[[], float] | None = None,
     intent_expiry_grace_sec: float = DEFAULT_INTENT_EXPIRY_GRACE_SEC,
 ) -> dict[str, int]:
-    """Reconcile ambiguous ``INTENT`` records; keep unresolved intents open until found or server timeout + grace."""
+    """Reconcile ambiguous ``INTENT`` records without adopting mismatched displayName; keep unresolved intents open."""
     lister = list_by_request_id_fn or _list_capri_jobs_by_request_id
     now_ts = (now_utc_fn or time.time)()
     reconciled_created = 0
@@ -1295,21 +1404,40 @@ def reconcile_pending_intents(
         req_id = str(it["request_id"])
         proj = str(it["project"])
         reg_name = str(it["region"])
+        intent_dn = str(it["display_name"])
         try:
             matches = lister(project=proj, region=reg_name, request_id=req_id)
         except Exception:
-            # Keep intent open across transient RPC errors!
             still_pending += 1
             continue
-        if matches:
-            obj = matches[0]
-            rn = _validate_resource_name(str(obj["name"]), region=reg_name)
+
+        matched_obj: dict[str, Any] | None = None
+        for obj in matches:
+            try:
+                rn = _validate_resource_name(str(obj.get("name") or ""), region=reg_name)
+                if str(obj.get("displayName") or "") != intent_dn:
+                    continue
+                _verify_api_payload_is_capri(
+                    obj,
+                    expected_resource_name=rn,
+                    region=reg_name,
+                    expected_display_name=intent_dn,
+                    expected_request_id=req_id,
+                    expected_service_account=str(it.get("service_account") or ""),
+                )
+                matched_obj = obj
+                break
+            except Exception:
+                continue
+
+        if matched_obj is not None:
+            rn = _validate_resource_name(str(matched_obj["name"]), region=reg_name)
             registry.record_submission(
                 resource_name=rn,
                 project=proj,
                 region=reg_name,
-                display_name=str(obj.get("displayName") or it["display_name"]),
-                labels={str(k): str(v) for k, v in (obj.get("labels") or it["labels"]).items()},
+                display_name=intent_dn,
+                labels={str(k): str(v) for k, v in (matched_obj.get("labels") or it["labels"]).items()},
                 mode=str(it.get("mode") or ""),
                 service_account=str(it.get("service_account") or ""),
                 request_id=req_id,
@@ -1320,8 +1448,13 @@ def reconcile_pending_intents(
                 reserved_usd=float(it.get("reserved_usd") or 0.0),
                 max_runtime_sec=int(it.get("max_runtime_sec") or 0),
                 spot_usd_per_hour=float(it.get("spot_usd_per_hour") or DEFAULT_SPOT_A100_USD_PER_HOUR),
+                heartbeat_gcs_uri=str(it.get("heartbeat_gcs_uri") or ""),
+                heartbeat_ttl_sec=float(it.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC),
             )
             reconciled_created += 1
+        elif matches:
+            # Matches returned, none matched intent displayName/attributes -> keep open / reject adoption!
+            still_pending += 1
         else:
             created_ts = _parse_iso_utc(it.get("created_utc"))
             max_rt = max(0, int(it.get("max_runtime_sec") or 0))
@@ -1355,6 +1488,8 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         raise ValueError("Job spec missing capri_request_id")
 
     sched_timeout_sec = int(spec.get("sched_timeout_sec") or 0)
+    hb_uri = str(spec.get("heartbeat_gcs_uri") or "")
+    hb_ttl = float(spec.get("heartbeat_ttl_sec") or DEFAULT_HEARTBEAT_TTL_SEC)
     # 1. Persist INTENT BEFORE calling gcloud create!
     registry.record_intent(
         request_id=request_id,
@@ -1370,6 +1505,8 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         recipe_id=str(spec.get("recipe_id") or ""),
         trial_key=str(spec.get("trial_key") or ""),
         attempt_num=int(spec.get("attempt_num") or 1),
+        heartbeat_gcs_uri=hb_uri,
+        heartbeat_ttl_sec=hb_ttl,
     )
 
     labels_arg = ",".join(f"{k}={v}" for k, v in sorted(spec["labels"].items()))
@@ -1447,6 +1584,8 @@ def gcloud_create_custom_job(spec: dict[str, Any], *, registry: SubmissionRegist
         attempt_num=int(spec.get("attempt_num") or 1),
         reserved_usd=float(spec.get("estimated_max_cost_usd") or 0.0),
         max_runtime_sec=sched_timeout_sec,
+        heartbeat_gcs_uri=hb_uri,
+        heartbeat_ttl_sec=hb_ttl,
     )
     return api_handle
 
@@ -1465,6 +1604,7 @@ def gcloud_describe_custom_job(
         handle=handle,
         project=project,
         reg_ent=reg_ent,
+        registry=registry,
         list_by_request_id_fn=list_by_request_id_fn,
     )
     res = subprocess.run(
@@ -1527,6 +1667,7 @@ def gcloud_cancel_custom_job(
         handle=handle,
         project=project,
         reg_ent=reg_ent,
+        registry=registry,
         list_by_request_id_fn=list_by_request_id_fn,
     )
 
@@ -1674,15 +1815,34 @@ def run_cleanup(
     describe_fn: Callable[[VertexJobHandle], dict[str, Any]] | None = None,
     cancel_fn: Callable[[VertexJobHandle], None] | None = None,
     list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
+    now_utc_fn: Callable[[], float] | None = None,
+    intent_expiry_grace_sec: float = DEFAULT_INTENT_EXPIRY_GRACE_SEC,
     poll_interval_sec: float = 5.0,
     wait_timeout_sec: float = 60.0,
 ) -> dict[str, Any]:
     assert_approved_project(project)
     registry.sync_from_gcs()
-    reconcile_pending_intents(registry=registry, list_by_request_id_fn=list_by_request_id_fn)
+    reconcile_pending_intents(
+        registry=registry,
+        list_by_request_id_fn=list_by_request_id_fn,
+        now_utc_fn=now_utc_fn,
+        intent_expiry_grace_sec=intent_expiry_grace_sec,
+    )
 
-    _describe = describe_fn or (lambda h: gcloud_describe_custom_job(h, project=project, registry=registry))
-    _cancel = cancel_fn or (lambda h: gcloud_cancel_custom_job(h, project=project, registry=registry, describe_fn=_describe))
+    _describe = describe_fn or (
+        lambda h: gcloud_describe_custom_job(
+            h, project=project, registry=registry, list_by_request_id_fn=list_by_request_id_fn
+        )
+    )
+    _cancel = cancel_fn or (
+        lambda h: gcloud_cancel_custom_job(
+            h,
+            project=project,
+            registry=registry,
+            describe_fn=_describe,
+            list_by_request_id_fn=list_by_request_id_fn,
+        )
+    )
 
     active_entries = registry.list_active_entries()
     pending_handles: list[VertexJobHandle] = []
@@ -1743,12 +1903,22 @@ def run_cleanup(
                 still_running.append(h)
         pending_handles = still_running
 
+    reconcile_pending_intents(
+        registry=registry,
+        list_by_request_id_fn=list_by_request_id_fn,
+        now_utc_fn=now_utc_fn,
+        intent_expiry_grace_sec=intent_expiry_grace_sec,
+    )
+    still_non_terminal = [h.resource_name for h in pending_handles]
+    unresolved_intents = [str(it["request_id"]) for it in registry.list_pending_intents()]
+    clean_status = "CLEAN" if (not still_non_terminal and not unresolved_intents) else "PENDING_CLEANUP"
     return {
-        "status": "CLEAN",
+        "status": clean_status,
         "cancelled_count": len(cancelled),
         "cancelled": cancelled,
         "already_terminal": already_terminal,
-        "still_non_terminal": [h.resource_name for h in pending_handles],
+        "still_non_terminal": still_non_terminal,
+        "unresolved_intents": unresolved_intents,
     }
 
 
@@ -1761,6 +1931,7 @@ def run_watchdog(
     allow_lower_spot_rate: bool = False,
     pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
     intent_expiry_grace_sec: float = DEFAULT_INTENT_EXPIRY_GRACE_SEC,
+    heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
     watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC,
     max_runtime_sec_override: float = 0.0,
     max_iterations: int = 0,
@@ -1773,6 +1944,7 @@ def run_watchdog(
     list_by_request_id_fn: Callable[..., list[dict[str, Any]]] | None = None,
     now_utc_fn: Callable[[], float] | None = None,
     is_launcher_alive_fn: Callable[[dict[str, Any]], bool] | None = None,
+    read_heartbeat_fn: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Independent watchdog daemon polling Capri jobs and cancelling stuck PENDING, runtime-hung, and orphaned jobs.
 
@@ -1786,10 +1958,23 @@ def run_watchdog(
     _validate_positive_float("pending_timeout_sec", pending_timeout_sec)
     _validate_positive_float("watchdog_interval_sec", watchdog_interval_sec)
 
-    _describe = describe_fn or (lambda h: gcloud_describe_custom_job(h, project=project, registry=registry))
-    _cancel = cancel_fn or (lambda h: gcloud_cancel_custom_job(h, project=project, registry=registry, describe_fn=_describe))
+    _describe = describe_fn or (
+        lambda h: gcloud_describe_custom_job(
+            h, project=project, registry=registry, list_by_request_id_fn=list_by_request_id_fn
+        )
+    )
+    _cancel = cancel_fn or (
+        lambda h: gcloud_cancel_custom_job(
+            h,
+            project=project,
+            registry=registry,
+            describe_fn=_describe,
+            list_by_request_id_fn=list_by_request_id_fn,
+        )
+    )
     _now_utc = now_utc_fn or time.time
     _sleep = sleep_fn or time.sleep
+    _read_hb = read_heartbeat_fn or gcloud_read_json_uri
 
     cancelled_total: list[str] = []
     cancel_reasons: dict[str, str] = {}
@@ -1807,18 +1992,35 @@ def run_watchdog(
         prev_int = signal.signal(signal.SIGINT, _on_stop_sig)
         prev_term = signal.signal(signal.SIGTERM, _on_stop_sig)
 
-    def _is_launcher_alive(ent: dict[str, Any], term_rec: dict[str, Any] | None) -> bool:
+    def _dead_launcher_reason(
+        ent: dict[str, Any], term_rec: dict[str, Any] | None, now_ts: float
+    ) -> str | None:
         if is_launcher_alive_fn is not None:
-            return bool(is_launcher_alive_fn(ent))
-        if term_rec is None:
-            return True
-        if term_rec.get("launcher_exited", True):
-            return False
-        pid = int(ent.get("launcher_pid") or term_rec.get("launcher_pid") or 0)
-        host = str(ent.get("launcher_host") or term_rec.get("launcher_host") or "")
-        if pid > 0 and host == local_host:
-            return _is_local_pid_alive(pid)
-        return True
+            return None if bool(is_launcher_alive_fn(ent)) else "orphaned_after_round_terminal"
+        if term_rec is not None and term_rec.get("launcher_exited", True):
+            return "orphaned_after_round_terminal"
+        hb_uri = str(ent.get("heartbeat_gcs_uri") or "").strip()
+        if hb_uri:
+            hb_ttl = float(ent.get("heartbeat_ttl_sec") or heartbeat_ttl_sec)
+            hb = _read_hb(hb_uri)
+            if isinstance(hb, dict):
+                if str(hb.get("status") or "").upper() in ("EXITED", "DEAD", "TERMINAL"):
+                    return "dead_launcher_heartbeat"
+                hb_ts = _parse_iso_utc(hb.get("timestamp_utc"))
+                if hb_ts is not None and (now_ts - hb_ts) > hb_ttl:
+                    return "dead_launcher_heartbeat"
+                return None
+            created_ts = _parse_iso_utc(ent.get("created_utc"))
+            if created_ts is not None and (now_ts - created_ts) > hb_ttl:
+                return "dead_launcher_heartbeat"
+            return None
+        pid = int(ent.get("launcher_pid") or (term_rec.get("launcher_pid") if term_rec else 0) or 0)
+        host = str(ent.get("launcher_host") or (term_rec.get("launcher_host") if term_rec else "") or "")
+        created_ts = _parse_iso_utc(ent.get("created_utc"))
+        if pid > 0 and host == local_host and created_ts is not None and (now_ts - created_ts) > heartbeat_ttl_sec:
+            if not _is_local_pid_alive(pid):
+                return "dead_launcher_pid"
+        return None
 
     def _round_finished_cleanly() -> bool:
         if registry.list_active_entries() or registry.list_pending_intents():
@@ -1911,12 +2113,11 @@ def run_watchdog(
                         if limit_sec > 0.0 and elapsed_sec >= limit_sec:
                             cancel_reason = "max_runtime_exceeded"
 
-                    # 3. Orphaned after round reached terminal state without live launcher
+                    # 3. Orphaned / dead launcher (via terminal round OR independent heartbeat / PID check!)
                     if cancel_reason is None:
                         rid = str(ent.get("round_id") or "")
                         term_rec = registry.terminal_rounds.get(rid) if rid else None
-                        if term_rec is not None and not _is_launcher_alive(ent, term_rec):
-                            cancel_reason = "orphaned_after_round_terminal"
+                        cancel_reason = _dead_launcher_reason(ent, term_rec, now_ts)
 
                     if cancel_reason is not None:
                         to_cancel.append((h, cancel_reason))
@@ -2072,6 +2273,8 @@ def run_ar_round_orchestrator(
     describe_fn: Callable[[VertexJobHandle], dict[str, Any]] | None = None,
     cancel_fn: Callable[[VertexJobHandle], None] | None = None,
     read_status_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    write_heartbeat_fn: Callable[[str, dict[str, Any]], None] | None = None,
+    heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
 ) -> dict[str, Any]:
     assert_approved_project(project)
     sa = validate_worker_service_account(service_account)
@@ -2178,8 +2381,33 @@ def run_ar_round_orchestrator(
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
 
     final_status = "DONE"
+    hb_uri = f"{gcs_root.rstrip('/')}/vertex_registry/heartbeats/{round_id}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+    eff_hb_ttl = max(float(heartbeat_ttl_sec), float(poll_interval_sec) * 3.0)
+    _hb_writer = write_heartbeat_fn or (_write_heartbeat_json if create_fn is None else None)
+
+    def _emit_hb(hb_status: str) -> None:
+        if _hb_writer is None:
+            return
+        try:
+            _hb_writer(
+                hb_uri,
+                {
+                    "round_id": round_id,
+                    "mode": "ar-round",
+                    "status": hb_status,
+                    "host": socket.gethostname(),
+                    "pid": os.getpid(),
+                    "heartbeat_ttl_sec": eff_hb_ttl,
+                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
+            )
+        except Exception:
+            pass
+
+    _emit_hb("ALIVE")
     try:
         while pending_queue or active:
+            _emit_hb("ALIVE")
             if interrupted["flag"]:
                 _abort_active()
                 final_status = "INTERRUPTED"
@@ -2228,6 +2456,8 @@ def run_ar_round_orchestrator(
                     baseline_replica_recipe_id=baseline_replica_recipe_id,
                     noise_replica_pairs=noise_replica_pairs,
                 )
+                spec["heartbeat_gcs_uri"] = hb_uri if _hb_writer is not None else ""
+                spec["heartbeat_ttl_sec"] = eff_hb_ttl
                 worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
 
                 item["attempts"] += 1
@@ -2379,6 +2609,7 @@ def run_ar_round_orchestrator(
             )
         except Exception:
             pass
+        _emit_hb("EXITED")
 
     return {
         "status": final_status,
@@ -2422,6 +2653,8 @@ def run_single_job_orchestrator(
     create_fn: Callable[[dict[str, Any]], VertexJobHandle] | None = None,
     describe_fn: Callable[[VertexJobHandle], dict[str, Any]] | None = None,
     cancel_fn: Callable[[VertexJobHandle], None] | None = None,
+    write_heartbeat_fn: Callable[[str, dict[str, Any]], None] | None = None,
+    heartbeat_ttl_sec: float = DEFAULT_HEARTBEAT_TTL_SEC,
 ) -> dict[str, Any]:
     assert_approved_project(project)
     validate_worker_service_account(service_account)
@@ -2450,9 +2683,33 @@ def run_single_job_orchestrator(
     reg_idx = 0
     eff_round_id = round_id or mode
     final_status = "FAILED"
+    hb_uri = f"{gcs_root.rstrip('/')}/vertex_registry/heartbeats/{eff_round_id}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+    eff_hb_ttl = max(float(heartbeat_ttl_sec), float(poll_interval_sec) * 3.0)
+    _hb_writer = write_heartbeat_fn or (_write_heartbeat_json if create_fn is None else None)
 
+    def _emit_single_hb(hb_status: str) -> None:
+        if _hb_writer is None:
+            return
+        try:
+            _hb_writer(
+                hb_uri,
+                {
+                    "round_id": eff_round_id,
+                    "mode": mode,
+                    "status": hb_status,
+                    "host": socket.gethostname(),
+                    "pid": os.getpid(),
+                    "heartbeat_ttl_sec": eff_hb_ttl,
+                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
+            )
+        except Exception:
+            pass
+
+    _emit_single_hb("ALIVE")
     try:
         for attempt in range(1, max_preemptions + 2):
+            _emit_single_hb("ALIVE")
             if (time.monotonic() - t_start) >= round_deadline_sec:
                 final_status = "ROUND_DEADLINE_EXCEEDED"
                 return {
@@ -2465,6 +2722,8 @@ def run_single_job_orchestrator(
                 }
             spec = build_spec_fn(region_list[reg_idx % len(region_list)], attempt)
             eff_round_id = round_id or str(spec.get("round_id") or spec.get("run_name") or mode)
+            spec["heartbeat_gcs_uri"] = hb_uri if _hb_writer is not None else ""
+            spec["heartbeat_ttl_sec"] = eff_hb_ttl
             worst_case_usd = _worst_case_cost_usd(spec["sched_timeout_sec"], rate)
 
             handle = _create(spec)
@@ -2567,6 +2826,7 @@ def run_single_job_orchestrator(
             )
         except Exception:
             pass
+        _emit_single_hb("EXITED")
 
 
 # ---------------------------------------------------------------------------
@@ -2752,7 +3012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         out = run_cleanup(project=args.project, registry=reg)
         print(json.dumps(out, indent=2))
-        return 0 if not out["still_non_terminal"] else 1
+        return 0 if out.get("status") == "CLEAN" else 1
 
     rate = validate_spot_rate(args.spot_usd_per_hour, allow_lower_spot_rate=args.allow_lower_spot_rate)
     if args.budget_usd is not None:
