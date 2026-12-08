@@ -1564,3 +1564,12 @@ def test_18_b3b_finding6_ollama_startup_failure_uploads_log_and_independent_work
     assert any("/attempts/" in u and u.endswith("/logs/ollama_serve.log") for u in uploaded), uploaded
     assert len(worker_upload_attempts) == 3, f"Expected all 3 worker.log destinations attempted independently, got {worker_upload_attempts}"
     assert any("/attempts/" in u and u.endswith("/logs/worker.log") for u in uploaded), uploaded
+
+
+def test_gcloud_write_json_uri_exists_and_delegates(monkeypatch):
+    """Regression: run_stage_b3_synth_orchestrator defaulted to an undefined gcloud_write_json_uri (NameError live)."""
+    import vertex.launcher as L
+    calls = []
+    monkeypatch.setattr(L, "_write_heartbeat_json", lambda uri, payload: calls.append((uri, payload)))
+    L.gcloud_write_json_uri("gs://capri-vertex-0673870453/capri-gemma4-e4b/data/stage_B3/runs/x/run_summary.json", {"status": "DONE"})
+    assert calls and calls[0][1] == {"status": "DONE"}

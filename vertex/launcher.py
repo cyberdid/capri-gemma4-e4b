@@ -2305,6 +2305,11 @@ def gcloud_read_json_uri(uri: str) -> dict[str, Any] | None:
         return None
 
 
+def gcloud_write_json_uri(uri: str, payload: dict[str, Any]) -> None:
+    """Write a JSON object to a Capri-bucket GCS URI (same allowlist + upload path as heartbeats)."""
+    _write_heartbeat_json(uri, payload)
+
+
 def _default_read_gcs_text(uri: str) -> str:
     validate_capri_gcs_uri(uri)
     raw = _gcloud_cat(uri, timeout=DEFAULT_GCLOUD_TIMEOUT_SEC)
