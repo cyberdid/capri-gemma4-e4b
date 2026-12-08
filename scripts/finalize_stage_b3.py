@@ -45,8 +45,8 @@ from capri_ft.dataset_mixer import (
     compute_user_turn_hash,
     mix_datasets,
 )
-from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard
-from capri_ft.stage_b3 import STAGE_B3_POOL_SHARDS, STAGE_B3_SHARDS
+from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, resolve_default_evals_root
+from capri_ft.stage_b3 import STAGE_B3_POOL_SHARDS, STAGE_B3_SHARDS, STAGE_B3_TEACHER_DIGEST
 from capri_ft.validate import DEFAULT_MAX_TOKENS, validate_sft_example
 
 DEFAULT_GCS_ROOT = os.environ.get(
@@ -96,12 +96,49 @@ def _build_v1_dedup_sets(paths: Sequence[Path]) -> tuple[set[str], set[str], set
     seen_skel: set[str] = set()
     for p in paths:
         if not p.is_file():
-            continue
+            raise FileNotFoundError(f"Required frozen Stage B v1 file is missing: {p}")
         for rec in _load_jsonl(p):
             seen_u.add(compute_user_turn_hash(rec))
             seen_last_u.add(compute_last_user_prompt_hash(rec))
             seen_skel.add(_compute_reply_skeleton_hash(assistant_reply_skeleton(rec)))
     return seen_u, seen_last_u, seen_skel
+
+
+def _verify_frozen_v1_inputs(
+    *,
+    v1_manifest_path: Path,
+    v1_capri_regated: Path,
+    v1_train_jsonl: Path,
+    v1_val_jsonl: Path,
+) -> dict[str, str]:
+    """Fail-closed SHA-256 verification of all frozen Stage B v1 inputs against stage_B_manifest.json."""
+    mp = Path(v1_manifest_path)
+    if not mp.is_file():
+        raise FileNotFoundError(f"Frozen Stage B v1 manifest not found: {mp}")
+    mf = json.loads(mp.read_text(encoding="utf-8"))
+    files_map = mf.get("files") if isinstance(mf, dict) else None
+    if not isinstance(files_map, dict):
+        raise ValueError(f"Invalid Stage B v1 manifest (missing 'files'): {mp}")
+
+    verified: dict[str, str] = {}
+    for key, fpath in (
+        ("stage_B_regated.jsonl", Path(v1_capri_regated)),
+        ("train.jsonl", Path(v1_train_jsonl)),
+        ("val.jsonl", Path(v1_val_jsonl)),
+    ):
+        if not fpath.is_file():
+            raise FileNotFoundError(f"Required frozen Stage B v1 input missing: {fpath}")
+        entry = files_map.get(key)
+        exp_sha = str(entry.get("sha256") if isinstance(entry, dict) else (entry or "")).strip().lower()
+        if len(exp_sha) != 64:
+            raise ValueError(f"Stage B v1 manifest missing valid 64-hex SHA-256 for {key!r}: {mp}")
+        got_sha = _sha256_file(fpath)
+        if got_sha != exp_sha:
+            raise ValueError(
+                f"Frozen Stage B v1 {key!r} SHA-256 mismatch: expected {exp_sha}, got {got_sha} ({fpath})"
+            )
+        verified[key] = got_sha
+    return verified
 
 
 def finalize_stage_b3(
@@ -110,10 +147,13 @@ def finalize_stage_b3(
     manifest_out: Path = REPO_ROOT / "manifests" / "stage_B3_manifest.json",
     gcs_stage_b3: str = f"{DEFAULT_GCS_ROOT}/data/stage_B3",
     local_shards_dir: Path | None = None,
+    v1_manifest_path: Path = REPO_ROOT / "manifests" / "stage_B_manifest.json",
     v1_capri_regated: Path = REPO_ROOT / "work" / "stage_B_final" / "stage_B_regated.jsonl",
     v1_train_jsonl: Path = REPO_ROOT / "work" / "stage_B_final" / "mixed" / "train.jsonl",
     v1_val_jsonl: Path = REPO_ROOT / "work" / "stage_B_final" / "mixed" / "val.jsonl",
     expected_v1_val_sha256: str = FROZEN_V1_VAL_SHA256,
+    expected_run_id: str | None = None,
+    expected_teacher_digest: str = STAGE_B3_TEACHER_DIGEST,
     open_jsonl: Path | None = None,
     max_open_ratio: float = 0.15,
     open_cap: int | None = None,
@@ -122,11 +162,11 @@ def finalize_stage_b3(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     max_per_reply_skeleton: int = DEFAULT_MAX_PER_REPLY_SKELETON,
     max_per_last_user_prompt: int = DEFAULT_MAX_PER_LAST_USER_PROMPT,
-    evals_root: Path = DEFAULT_EVALS_ROOT,
+    evals_root: Path | None = None,
     use_leakage_guard: bool = True,
     skip_gcs_upload: bool = False,
 ) -> dict[str, Any]:
-    """Merge Stage B3 shards, dedup vs Stage B v1, emit vx_round3 pools & locked-val v3 candidate mix."""
+    """Merge Stage B3 shards (fail-closed shard_status + v1 hash checks + global dedup) -> vx_round3 pools & v3 mix."""
     work_dir = Path(work_dir)
     shards_dir = Path(local_shards_dir) if local_shards_dir is not None else (work_dir / "shards")
     pools_dir = work_dir / "pools"
@@ -134,34 +174,80 @@ def finalize_stage_b3(
     pools_dir.mkdir(parents=True, exist_ok=True)
     mixed_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Pull shard regated outputs from GCS when local_shards_dir is not supplied
+    # 0. Verify ALL frozen Stage B v1 inputs exist & match manifests/stage_B_manifest.json (fail-closed!)
+    v1_verified_hashes = _verify_frozen_v1_inputs(
+        v1_manifest_path=Path(v1_manifest_path),
+        v1_capri_regated=Path(v1_capri_regated),
+        v1_train_jsonl=Path(v1_train_jsonl),
+        v1_val_jsonl=Path(v1_val_jsonl),
+    )
+
+    # 1. Pull shard regated outputs + shard_status.json from GCS when local_shards_dir is not supplied
     if local_shards_dir is None:
         base_uri = gcs_stage_b3.rstrip("/")
         for shard_id in STAGE_B3_SHARDS:
             sd = shards_dir / shard_id
             sd.mkdir(parents=True, exist_ok=True)
-            for fname in ("regated.jsonl", "regate_report.json"):
+            for fname in ("regated.jsonl", "regate_report.json", "shard_status.json"):
                 _gcs_cp(f"{base_uri}/shards/{shard_id}/{fname}", str(sd / fname))
 
-    guard = LeakageGuard.from_b12_evals(Path(evals_root)) if use_leakage_guard else None
+    eff_evals = Path(evals_root) if evals_root is not None else resolve_default_evals_root()
+    guard = LeakageGuard.from_b12_evals(eff_evals) if use_leakage_guard else None
     v1_seen_u, v1_seen_last_u, v1_seen_skel = _build_v1_dedup_sets(
         [Path(v1_train_jsonl), Path(v1_val_jsonl), Path(v1_capri_regated)]
     )
 
-    # 2. Validate & deduplicate all 4 shards against Stage B v1 (train+val) + cross-shard
+    # 2. Verify all 4 shard_status.json files belong to the SAME completed run_id & exact hashes, then globally dedup!
     seen_u = set(v1_seen_u)
-    seen_last_u_counts: Counter[tuple[str, str]] = Counter()
-    seen_skel_counts: Counter[tuple[str, str]] = Counter()
+    # GLOBAL caps across all 4 merged shards (NOT keyed per subtype!)
+    seen_last_u_counts: Counter[str] = Counter()
+    seen_skel_counts: Counter[str] = Counter()
     dedup_drops: Counter[str] = Counter()
     shard_rows: dict[str, list[dict[str, Any]]] = {}
     shard_summaries: dict[str, dict[str, Any]] = {}
+    shared_run_id: str | None = expected_run_id.strip() if expected_run_id else None
 
     for shard_id, expected_subtypes in STAGE_B3_SHARDS.items():
         sd = shards_dir / shard_id
         reg_path = sd / "regated.jsonl"
+        st_path = sd / "shard_status.json"
+        if not st_path.is_file():
+            raise FileNotFoundError(f"Missing shard_status.json for shard {shard_id!r}: {st_path}")
         if not reg_path.is_file():
-            raise FileNotFoundError(f"Missing regated shard output: {reg_path}")
+            raise FileNotFoundError(f"Missing regated shard output for shard {shard_id!r}: {reg_path}")
+
+        sh_st = json.loads(st_path.read_text(encoding="utf-8"))
+        if not isinstance(sh_st, dict) or str(sh_st.get("status") or "") != "OK":
+            raise ValueError(f"Shard {shard_id!r} status is not OK: {sh_st!r}")
+        if str(sh_st.get("shard_id") or "") != shard_id:
+            raise ValueError(f"Shard {shard_id!r} shard_status.json shard_id mismatch: {sh_st.get('shard_id')!r}")
+        sh_run_id = str(sh_st.get("run_id") or "").strip()
+        if not sh_run_id:
+            raise ValueError(f"Shard {shard_id!r} shard_status.json missing non-empty run_id")
+        if shared_run_id is None:
+            shared_run_id = sh_run_id
+        elif sh_run_id != shared_run_id:
+            raise ValueError(
+                f"Shard {shard_id!r} run_id mismatch: got {sh_run_id!r}, expected shared run_id {shared_run_id!r}"
+            )
+        if expected_teacher_digest and str(sh_st.get("teacher_digest") or "") != expected_teacher_digest:
+            raise ValueError(
+                f"Shard {shard_id!r} teacher_digest mismatch: expected {expected_teacher_digest!r}, "
+                f"got {sh_st.get('teacher_digest')!r}"
+            )
+        exp_reg_sha = str(sh_st.get("regated_sha256") or "").strip().lower()
+        got_reg_sha = _sha256_file(reg_path)
+        if len(exp_reg_sha) != 64 or got_reg_sha != exp_reg_sha:
+            raise ValueError(
+                f"Shard {shard_id!r} regated.jsonl SHA-256 mismatch: expected {exp_reg_sha}, got {got_reg_sha}"
+            )
+
         raw_rows = _load_jsonl(reg_path)
+        if "regate_kept" in sh_st and int(sh_st["regate_kept"]) != len(raw_rows):
+            raise ValueError(
+                f"Shard {shard_id!r} row count mismatch: shard_status regate_kept={sh_st['regate_kept']} "
+                f"vs regated.jsonl lines={len(raw_rows)}"
+            )
         kept: list[dict[str, Any]] = []
         for rec in raw_rows:
             st = str(rec.get("subtype") or "")
@@ -183,10 +269,10 @@ def finalize_stage_b3(
             if skel_h in v1_seen_skel:
                 dedup_drops["duplicate_v1_reply_skeleton"] += 1
                 continue
-            if max_per_last_user_prompt > 0 and seen_last_u_counts[(st, last_u_h)] >= max_per_last_user_prompt:
+            if max_per_last_user_prompt > 0 and seen_last_u_counts[last_u_h] >= max_per_last_user_prompt:
                 dedup_drops["duplicate_b3_last_user_prompt"] += 1
                 continue
-            if max_per_reply_skeleton > 0 and seen_skel_counts[(st, skel_h)] >= max_per_reply_skeleton:
+            if max_per_reply_skeleton > 0 and seen_skel_counts[skel_h] >= max_per_reply_skeleton:
                 dedup_drops["duplicate_b3_reply_skeleton"] += 1
                 continue
             vr = validate_sft_example(rec, max_tokens=max_tokens, strict_b12_tools=True, allow_terminal_tool_call=False)
@@ -194,14 +280,18 @@ def finalize_stage_b3(
                 dedup_drops["validation_failed"] += 1
                 continue
             seen_u.add(u_h)
-            seen_last_u_counts[(st, last_u_h)] += 1
-            seen_skel_counts[(st, skel_h)] += 1
+            seen_last_u_counts[last_u_h] += 1
+            seen_skel_counts[skel_h] += 1
             tagged = dict(rec)
             tagged["stage_b3_shard"] = shard_id
             kept.append(tagged)
 
         shard_rows[shard_id] = kept
         shard_summaries[shard_id] = {
+            "run_id": sh_run_id,
+            "attempt_id": sh_st.get("attempt_id"),
+            "teacher_digest": sh_st.get("teacher_digest"),
+            "regated_sha256": got_reg_sha,
             "input": len(raw_rows),
             "kept": len(kept),
             "subtypes": dict(sorted(Counter(str(r.get("subtype") or "") for r in kept).items())),
@@ -242,7 +332,7 @@ def finalize_stage_b3(
         val_ratio=val_ratio,
         max_tokens=max_tokens,
         seed=seed,
-        evals_root=evals_root,
+        evals_root=eff_evals,
         use_leakage_guard=use_leakage_guard,
         max_per_reply_skeleton=max_per_reply_skeleton,
         max_per_last_user_prompt=max_per_last_user_prompt,
@@ -276,7 +366,10 @@ def finalize_stage_b3(
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "stage": "stage_B3_final",
+        "run_id": shared_run_id,
+        "teacher_digest": expected_teacher_digest,
         "seed": seed,
+        "v1_input_sha256": v1_verified_hashes,
         "val_byte_identical_to_v1": True,
         "v1_val_sha256": actual_val_sha,
         "replay_enabled": open_jsonl is not None,
@@ -320,9 +413,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--manifest-out", type=Path, default=REPO_ROOT / "manifests" / "stage_B3_manifest.json")
     p.add_argument("--gcs-stage-b3", default=f"{DEFAULT_GCS_ROOT}/data/stage_B3")
     p.add_argument("--local-shards-dir", type=Path, default=None)
+    p.add_argument("--v1-manifest", type=Path, default=REPO_ROOT / "manifests" / "stage_B_manifest.json")
     p.add_argument("--v1-capri-regated", type=Path, default=REPO_ROOT / "work" / "stage_B_final" / "stage_B_regated.jsonl")
     p.add_argument("--v1-train-jsonl", type=Path, default=REPO_ROOT / "work" / "stage_B_final" / "mixed" / "train.jsonl")
     p.add_argument("--v1-val-jsonl", type=Path, default=REPO_ROOT / "work" / "stage_B_final" / "mixed" / "val.jsonl")
+    p.add_argument("--expected-run-id", default=None, help="Optional expected Stage B3 synth run_id binding all 4 shards.")
     p.add_argument("--open", dest="open_jsonl", type=Path, default=None, help="Optional open replay JSONL (omitted by default = 0% replay).")
     p.add_argument("--max-open-ratio", type=float, default=0.15)
     p.add_argument("--open-cap", type=int, default=None)
@@ -340,9 +435,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest_out=args.manifest_out,
         gcs_stage_b3=args.gcs_stage_b3,
         local_shards_dir=args.local_shards_dir,
+        v1_manifest_path=args.v1_manifest,
         v1_capri_regated=args.v1_capri_regated,
         v1_train_jsonl=args.v1_train_jsonl,
         v1_val_jsonl=args.v1_val_jsonl,
+        expected_run_id=args.expected_run_id,
         open_jsonl=args.open_jsonl,
         max_open_ratio=args.max_open_ratio,
         open_cap=args.open_cap,

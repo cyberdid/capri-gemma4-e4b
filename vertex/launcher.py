@@ -1188,6 +1188,7 @@ def build_stage_b3_synth_job_spec(
     gcs_root: str,
     shard_id: str,
     stage_b3_gcs: str = "",
+    run_id: str = "",
     service_account: str = "",
     attempt_num: int = 1,
     teacher_model: str = "gemma4:26b",
@@ -1218,6 +1219,7 @@ def build_stage_b3_synth_job_spec(
     _validate_positive_float("shard_deadline_sec", shard_deadline_sec)
     rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
 
+    eff_run_id = str(run_id or "").strip() or f"b3_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     request_id = f"req-{uuid.uuid4().hex[:16]}"
     shard_slug = sanitize_label_value(shard_id)
     display_name = sanitize_capri_display_name(f"capri-b3-synth-{shard_slug}-a{int(attempt_num)}")
@@ -1225,6 +1227,7 @@ def build_stage_b3_synth_job_spec(
         "project": "capri",
         "mode": "stage-b3-synth",
         "capri_shard": shard_slug,
+        "capri_run_id": sanitize_label_value(eff_run_id),
         "gpu": "a100-spot",
         "capri_attempt": str(int(attempt_num)),
         "capri_request_id": request_id,
@@ -1239,6 +1242,10 @@ def build_stage_b3_synth_job_spec(
         b3_gcs,
         "--synth-shard",
         shard_id,
+        "--synth-run-id",
+        eff_run_id,
+        "--vertex-request-id",
+        request_id,
         "--teacher-model",
         str(teacher_model),
         "--temperature",
@@ -1270,6 +1277,8 @@ def build_stage_b3_synth_job_spec(
         {"name": "CAPRI_VERTEX_REGION", "value": region},
         {"name": "CAPRI_IMAGE_URI", "value": str(image_uri).strip()},
         {"name": "CAPRI_IMAGE_DIGEST", "value": dig_val},
+        {"name": "CAPRI_SYNTH_RUN_ID", "value": eff_run_id},
+        {"name": "CAPRI_VERTEX_REQUEST_ID", "value": request_id},
     ]
 
     sched_timeout_sec = int(math.ceil(float(shard_deadline_sec) + 300.0))
@@ -1307,8 +1316,10 @@ def build_stage_b3_synth_job_spec(
         "displayName": display_name,
         "request_id": request_id,
         "mode": "stage-b3-synth",
-        "round_id": "stage_b3_synth",
+        "round_id": eff_run_id,
+        "run_id": eff_run_id,
         "shard_id": shard_id,
+        "image_digest": dig_val,
         "service_account": sa,
         "attempt_num": int(attempt_num),
         "labels": labels,
@@ -1325,6 +1336,7 @@ def build_stage_b3_synth_round_specs(
     image_uri: str,
     gcs_root: str,
     stage_b3_gcs: str = "",
+    run_id: str = "",
     shards: Sequence[str] | None = None,
     service_account: str = "",
     teacher_model: str = "gemma4:26b",
@@ -1343,6 +1355,7 @@ def build_stage_b3_synth_round_specs(
 
     region_list = _validate_regions(regions)
     shard_ids = list(shards) if shards else list(STAGE_B3_SHARDS.keys())
+    eff_run_id = str(run_id or "").strip() or f"b3_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     return [
         build_stage_b3_synth_job_spec(
             project=project,
@@ -1351,6 +1364,7 @@ def build_stage_b3_synth_round_specs(
             gcs_root=gcs_root,
             shard_id=sid,
             stage_b3_gcs=stage_b3_gcs,
+            run_id=eff_run_id,
             service_account=service_account,
             attempt_num=1,
             teacher_model=teacher_model,
@@ -1366,6 +1380,277 @@ def build_stage_b3_synth_round_specs(
         )
         for idx, sid in enumerate(shard_ids)
     ]
+
+
+def _validate_completed_synth_shard_status(
+    shard_status: dict[str, Any] | None,
+    *,
+    shard_id: str,
+    run_id: str,
+    expected_request_id: str,
+    expected_image_digest: str,
+    expected_teacher_digest: str,
+) -> tuple[bool, str]:
+    """Fail-closed validation preventing a terminal synth job from inheriting stale/unverified shard_status."""
+    if not isinstance(shard_status, dict):
+        return False, "missing_shard_status"
+    if str(shard_status.get("status") or "") != "OK":
+        return False, f"status={shard_status.get('status')!r}"
+    if str(shard_status.get("shard_id") or "") != shard_id:
+        return False, f"shard_id_mismatch={shard_status.get('shard_id')!r}"
+    if str(shard_status.get("run_id") or "") != run_id:
+        return False, f"stale_run_id={shard_status.get('run_id')!r}!=expected={run_id!r}"
+    if expected_request_id and str(shard_status.get("request_id") or "") != expected_request_id:
+        return False, f"stale_request_id={shard_status.get('request_id')!r}!=expected={expected_request_id!r}"
+    if not str(shard_status.get("attempt_id") or "").strip():
+        return False, "missing_attempt_id"
+    if expected_image_digest and str(shard_status.get("image_digest") or "") != expected_image_digest:
+        return False, f"image_digest_mismatch={shard_status.get('image_digest')!r}"
+    if expected_teacher_digest and str(shard_status.get("teacher_digest") or "") != expected_teacher_digest:
+        return False, f"teacher_digest_mismatch={shard_status.get('teacher_digest')!r}"
+    reg_sha = str(shard_status.get("regated_sha256") or "").strip().lower()
+    if len(reg_sha) != 64 or any(c not in "0123456789abcdef" for c in reg_sha):
+        return False, f"invalid_regated_sha256={reg_sha!r}"
+    kept = shard_status.get("regate_kept")
+    if not isinstance(kept, int) or isinstance(kept, bool) or kept <= 0:
+        return False, f"invalid_regate_kept={kept!r}"
+    return True, "OK"
+
+
+def run_stage_b3_synth_orchestrator(
+    *,
+    project: str,
+    regions: Sequence[str],
+    image_uri: str,
+    gcs_root: str,
+    stage_b3_gcs: str = "",
+    shards: Sequence[str] | None = None,
+    run_id: str = "",
+    service_account: str = "",
+    teacher_model: str = "gemma4:26b",
+    temperature: float = 0.7,
+    reasoning_effort: str = "none",
+    concurrency: int = 4,
+    max_scenario_attempts: int = 3,
+    pool_profile: str = "stage_b3",
+    shard_deadline_sec: float = 5400.0,
+    round_deadline_sec: float = 14400.0,
+    pending_timeout_sec: float = DEFAULT_PENDING_TIMEOUT_SEC,
+    poll_interval_sec: float = 30.0,
+    max_preemptions: int = 3,
+    spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
+    allow_lower_spot_rate: bool = False,
+    data_gcs_root: str = "",
+    registry: SubmissionRegistry | None = None,
+    verify_smoke_fn: Callable[..., dict[str, Any]] | None = None,
+    create_fn: Callable[[dict[str, Any]], VertexJobHandle] | None = None,
+    describe_fn: Callable[[VertexJobHandle], dict[str, Any]] | None = None,
+    cancel_fn: Callable[[VertexJobHandle], None] | None = None,
+    read_shard_status_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    write_summary_fn: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Orchestrate 4 parallel Stage B3 synth shards with multi-region Spot failover & attempt-bound completion."""
+    from capri_ft.stage_b3 import STAGE_B3_SHARDS, STAGE_B3_TEACHER_DIGEST
+
+    assert_approved_project(project)
+    region_list = _validate_regions(regions)
+    validate_capri_gcs_uri(gcs_root)
+    b3_gcs = (stage_b3_gcs or f"{gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
+    validate_capri_gcs_uri(b3_gcs)
+
+    smoke_checker = verify_smoke_fn or verify_smoke_passed_for_image
+    smoke_checker(image_uri=image_uri, gcs_root=gcs_root)
+
+    m_dig = _IMAGE_DIGEST_RE.search(str(image_uri or "").strip())
+    expected_image_digest = f"sha256:{m_dig.group(1)}" if m_dig else ""
+    eff_run_id = str(run_id or "").strip() or f"b3_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    shard_ids = list(shards) if shards else list(STAGE_B3_SHARDS.keys())
+    for sid in shard_ids:
+        if sid not in STAGE_B3_SHARDS:
+            raise ValueError(f"Unknown Stage B3 shard {sid!r}")
+
+    reg = registry or SubmissionRegistry()
+    creator = create_fn or (lambda spec: gcloud_create_custom_job(spec, registry=reg))
+    describer = describe_fn or (lambda h: gcloud_describe_custom_job(h, project=project, registry=reg))
+    canceller = cancel_fn or (lambda h: gcloud_cancel_custom_job(h, project=project))
+    status_reader = read_shard_status_fn or (lambda sid: gcloud_read_json_uri(f"{b3_gcs}/shards/{sid}/shard_status.json"))
+    summary_writer = write_summary_fn or gcloud_write_json_uri
+
+    round_start = time.monotonic()
+    shard_state: dict[str, dict[str, Any]] = {}
+    attempts_history: list[dict[str, Any]] = []
+
+    def _submit_shard(sid: str, *, attempt_num: int, region_idx: int) -> None:
+        spec = build_stage_b3_synth_job_spec(
+            project=project,
+            region=region_list[region_idx % len(region_list)],
+            image_uri=image_uri,
+            gcs_root=gcs_root,
+            shard_id=sid,
+            stage_b3_gcs=b3_gcs,
+            run_id=eff_run_id,
+            service_account=service_account,
+            attempt_num=attempt_num,
+            teacher_model=teacher_model,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            concurrency=concurrency,
+            max_scenario_attempts=max_scenario_attempts,
+            pool_profile=pool_profile,
+            shard_deadline_sec=shard_deadline_sec,
+            spot_usd_per_hour=spot_usd_per_hour,
+            allow_lower_spot_rate=allow_lower_spot_rate,
+            data_gcs_root=data_gcs_root,
+        )
+        handle = creator(spec)
+        now = time.monotonic()
+        shard_state[sid] = {
+            "status": "ACTIVE",
+            "attempt_num": attempt_num,
+            "region_idx": region_idx % len(region_list),
+            "spec": spec,
+            "handle": handle,
+            "submitted_at": now,
+            "running_seen": False,
+        }
+        attempts_history.append(
+            {
+                "shard_id": sid,
+                "attempt_num": attempt_num,
+                "region": spec["region"],
+                "request_id": spec["request_id"],
+                "resource_name": handle.resource_name,
+            }
+        )
+
+    for idx, sid in enumerate(shard_ids):
+        _submit_shard(sid, attempt_num=1, region_idx=idx % len(region_list))
+
+    final_shards: dict[str, dict[str, Any]] = {}
+    while True:
+        active_sids = [sid for sid, st in shard_state.items() if st["status"] == "ACTIVE"]
+        if not active_sids:
+            break
+
+        now = time.monotonic()
+        if (now - round_start) > float(round_deadline_sec):
+            for sid in active_sids:
+                try:
+                    canceller(shard_state[sid]["handle"])
+                except Exception:
+                    pass
+                shard_state[sid]["status"] = "FAILED"
+                final_shards[sid] = {
+                    "status": "TIMEOUT",
+                    "shard_id": sid,
+                    "run_id": eff_run_id,
+                    "request_id": shard_state[sid]["spec"]["request_id"],
+                    "attempts": shard_state[sid]["attempt_num"],
+                }
+            break
+
+        for sid in active_sids:
+            entry = shard_state[sid]
+            handle = entry["handle"]
+            spec = entry["spec"]
+            desc = describer(handle)
+            vstate = str(desc.get("state") or "")
+
+            if vstate == "JOB_STATE_RUNNING":
+                entry["running_seen"] = True
+                continue
+
+            if vstate in _PENDING_STATES:
+                if (now - float(entry["submitted_at"])) >= float(pending_timeout_sec):
+                    try:
+                        canceller(handle)
+                    except Exception:
+                        pass
+                    retries_used = int(entry["attempt_num"]) - 1
+                    if retries_used < int(max_preemptions):
+                        _submit_shard(
+                            sid,
+                            attempt_num=int(entry["attempt_num"]) + 1,
+                            region_idx=int(entry["region_idx"]) + 1,
+                        )
+                    else:
+                        entry["status"] = "FAILED"
+                        final_shards[sid] = {
+                            "status": "FAILED",
+                            "reason": "pending_timeout_exhausted",
+                            "shard_id": sid,
+                            "run_id": eff_run_id,
+                            "request_id": spec["request_id"],
+                            "attempts": int(entry["attempt_num"]),
+                        }
+                continue
+
+            if vstate in _TERMINAL_STATES:
+                sh_st = status_reader(sid)
+                ok_st, reason_st = _validate_completed_synth_shard_status(
+                    sh_st,
+                    shard_id=sid,
+                    run_id=eff_run_id,
+                    expected_request_id=spec["request_id"],
+                    expected_image_digest=expected_image_digest,
+                    expected_teacher_digest=STAGE_B3_TEACHER_DIGEST,
+                )
+                if vstate == "JOB_STATE_SUCCEEDED" and ok_st and isinstance(sh_st, dict):
+                    entry["status"] = "DONE"
+                    final_shards[sid] = {
+                        "status": "OK",
+                        "vertex_state": vstate,
+                        "shard_id": sid,
+                        "run_id": eff_run_id,
+                        "request_id": spec["request_id"],
+                        "attempt_id": sh_st.get("attempt_id"),
+                        "attempts": int(entry["attempt_num"]),
+                        "region": spec["region"],
+                        "teacher_digest": sh_st.get("teacher_digest"),
+                        "regated_sha256": sh_st.get("regated_sha256"),
+                        "regate_kept": sh_st.get("regate_kept"),
+                        "shard_status": sh_st,
+                    }
+                else:
+                    retries_used = int(entry["attempt_num"]) - 1
+                    if retries_used < int(max_preemptions):
+                        _submit_shard(
+                            sid,
+                            attempt_num=int(entry["attempt_num"]) + 1,
+                            region_idx=int(entry["region_idx"]) + 1,
+                        )
+                    else:
+                        entry["status"] = "FAILED"
+                        final_shards[sid] = {
+                            "status": "FAILED",
+                            "vertex_state": vstate,
+                            "reason": reason_st,
+                            "shard_id": sid,
+                            "run_id": eff_run_id,
+                            "request_id": spec["request_id"],
+                            "attempts": int(entry["attempt_num"]),
+                            "shard_status": sh_st,
+                        }
+
+        if any(st["status"] == "ACTIVE" for st in shard_state.values()):
+            time.sleep(max(0.005, float(poll_interval_sec)))
+
+    all_ok = len(final_shards) == len(shard_ids) and all(
+        final_shards[sid].get("status") == "OK" for sid in shard_ids
+    )
+    summary: dict[str, Any] = {
+        "status": "DONE" if all_ok else "INCOMPLETE",
+        "run_id": eff_run_id,
+        "image_uri": image_uri,
+        "image_digest": expected_image_digest,
+        "teacher_model": teacher_model,
+        "teacher_digest": STAGE_B3_TEACHER_DIGEST,
+        "shards": final_shards,
+        "attempts_history": attempts_history,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    summary_writer(f"{b3_gcs}/runs/{eff_run_id}/run_summary.json", summary)
+    return summary
 
 
 def build_smoke_job_spec(
@@ -3450,6 +3735,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     # Stage B3 Synth args
     p.add_argument("--stage-b3-gcs", default="")
     p.add_argument("--synth-shards", default="", help="Optional comma-separated Stage B3 shard IDs (default: all 4).")
+    p.add_argument("--synth-run-id", default="", help="Optional explicit run_id binding all 4 Stage B3 synth shards.")
     p.add_argument("--teacher-model", default="gemma4:26b")
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--shard-deadline-sec", type=float, default=5400.0)
@@ -3625,12 +3911,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "stage-b3-synth":
         eff_image_uri = args.image_uri if args.dry_run else resolve_image_digest(args.image_uri)[0]
         shard_list = [s.strip() for s in str(args.synth_shards or "").split(",") if s.strip()] or None
+        eff_run_id = str(getattr(args, "synth_run_id", "") or "").strip() or f"b3_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
         jobs = build_stage_b3_synth_round_specs(
             project=args.project,
             regions=regions,
             image_uri=eff_image_uri,
             gcs_root=args.gcs_root,
             stage_b3_gcs=args.stage_b3_gcs,
+            run_id=eff_run_id,
             shards=shard_list,
             service_account=args.service_account,
             teacher_model=args.teacher_model,
@@ -3647,6 +3935,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     {
                         "dry_run": True,
                         "mode": "stage-b3-synth",
+                        "run_id": eff_run_id,
                         "project": args.project,
                         "service_account": args.service_account or "(project-default)",
                         "regions": regions,
@@ -3658,27 +3947,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
-        # Live parallel shard submission with preemption retry + resume
-        verify_smoke_passed_for_image(image_uri=eff_image_uri, gcs_root=args.gcs_root)
-        b3_gcs = (args.stage_b3_gcs or f"{args.gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
-        handles: dict[str, VertexJobHandle] = {}
-        for j in jobs:
-            h = gcloud_create_custom_job(j, registry=reg)
-            handles[j["shard_id"]] = h
-        results: dict[str, Any] = {}
-        while handles:
-            for sid, h in list(handles.items()):
-                desc = gcloud_describe_custom_job(h, project=args.project, registry=reg)
-                st = str(desc.get("state") or "")
-                if st in _TERMINAL_STATES:
-                    sh_st = gcloud_read_json_uri(f"{b3_gcs}/shards/{sid}/shard_status.json")
-                    results[sid] = {"vertex_state": st, "shard_status": sh_st}
-                    handles.pop(sid, None)
-            if handles:
-                time.sleep(max(5.0, float(args.poll_interval_sec)))
-        all_ok = all((r.get("shard_status") or {}).get("status") == "OK" for r in results.values())
-        print(json.dumps({"status": "DONE" if all_ok else "INCOMPLETE", "shards": results}, indent=2))
-        return 0 if all_ok else 1
+        summary = run_stage_b3_synth_orchestrator(
+            project=args.project,
+            regions=regions,
+            image_uri=eff_image_uri,
+            gcs_root=args.gcs_root,
+            stage_b3_gcs=args.stage_b3_gcs,
+            shards=shard_list,
+            run_id=eff_run_id,
+            service_account=args.service_account,
+            teacher_model=args.teacher_model,
+            temperature=args.temperature,
+            pool_profile=args.pool_profile,
+            shard_deadline_sec=args.shard_deadline_sec,
+            round_deadline_sec=max(float(args.round_deadline_sec), float(args.shard_deadline_sec) * 2.5),
+            pending_timeout_sec=args.pending_timeout_sec,
+            poll_interval_sec=args.poll_interval_sec,
+            max_preemptions=args.max_preemptions,
+            spot_usd_per_hour=rate,
+            allow_lower_spot_rate=args.allow_lower_spot_rate,
+            data_gcs_root=args.data_gcs_root,
+            registry=reg,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["status"] == "DONE" else 1
 
     if args.mode == "smoke":
         eff_deadline = min(float(args.smoke_deadline_sec), DEFAULT_SMOKE_DEADLINE_SEC)

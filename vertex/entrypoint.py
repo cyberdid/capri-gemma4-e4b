@@ -27,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import traceback
@@ -1852,17 +1853,200 @@ def run_vertex_smoke(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _safe_extract_tar_gz(archive_path: Path, dst_dir: Path) -> None:
+    """Safely extract a .tar.gz archive into dst_dir without path traversal."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dst = dst_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            target = (resolved_dst / member.name).resolve()
+            if resolved_dst not in target.parents and target != resolved_dst:
+                raise RuntimeError(f"Unsafe archive member path: {member.name!r}")
+        if sys.version_info >= (3, 12):
+            tf.extractall(resolved_dst, filter="data")
+        else:
+            tf.extractall(resolved_dst)
+
+
+def _merge_jsonl_by_scenario_id(src_paths: Sequence[Path], dst_path: Path) -> int:
+    """Merge JSONL files deduplicating by scenario id (latest non-empty valid JSON row wins)."""
+    ordered_ids: list[str] = []
+    by_id: dict[str, str] = {}
+    anonymous: list[str] = []
+    for p in src_paths:
+        if not p.is_file():
+            continue
+        for raw_ln in p.read_text(encoding="utf-8").splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            sid = str(obj.get("id") or obj.get("scenario_id") or "").strip()
+            canonical = json.dumps(obj, ensure_ascii=False)
+            if sid:
+                if sid not in by_id:
+                    ordered_ids.append(sid)
+                by_id[sid] = canonical
+            else:
+                anonymous.append(canonical)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    lines = [by_id[sid] for sid in ordered_ids] + anonymous
+    tmp_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    os.replace(tmp_path, dst_path)
+    return len(lines)
+
+
+def _normalize_digest(digest: str) -> str:
+    d = str(digest or "").strip().lower()
+    if not d:
+        return ""
+    return d if d.startswith("sha256:") else f"sha256:{d}"
+
+
+def provision_and_verify_synth_assets(
+    *,
+    work_dir: Path,
+    data_gcs_root: str,
+    stage_b3_gcs: str,
+    stage_b_manifest: Path,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Download & SHA-256-verify B-12 evals, smoke exclusions, v1 train/val, and E4B tokenizer BEFORE Ollama starts."""
+    from capri_ft.leakage import LeakageGuard, resolve_default_evals_root
+    from capri_ft.stage_b3 import (
+        B12_EVALS_ARCHIVE_NAME,
+        B12_EVALS_ARCHIVE_SHA256,
+        B12_EVALS_EXPECTED_SNIPPETS,
+        STAGE_B3_SMOKE_EXCLUDE_SHA256,
+        STAGE_B3_TOKENIZER_SHA256,
+        STAGE_B3_TOKENIZER_SUBDIR,
+    )
+    from capri_ft.validate import resolve_default_tokenizer_dir
+
+    assets_gcs = f"{stage_b3_gcs.rstrip('/')}/assets"
+    assets_dir = work_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Stage B v1 train + val
+    v1_dir = work_dir / "v1_exclude"
+    v1_dir.mkdir(parents=True, exist_ok=True)
+    v1_train = v1_dir / "train.jsonl"
+    v1_val = v1_dir / "val.jsonl"
+    _gcloud_cp(f"{data_gcs_root}/data/stage_B/final/train.jsonl", str(v1_train), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+    _gcloud_cp(f"{data_gcs_root}/data/stage_B/final/val.jsonl", str(v1_val), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+    _verify_v1_exclude_hashes_if_live(Path(stage_b_manifest), v1_train, v1_val, dry_run=dry_run)
+    exclude_paths: list[Path] = [v1_train, v1_val]
+
+    if dry_run:
+        evals_dir = resolve_default_evals_root()
+        tok_dir = resolve_default_tokenizer_dir()
+        smoke_local = REPO_ROOT / "data" / "open_smoke.jsonl"
+        if smoke_local.is_file():
+            exclude_paths.append(smoke_local)
+        os.environ["CAPRI_EVALS_ROOT"] = str(evals_dir)
+        os.environ["CAPRI_TOKENIZER_DIR"] = str(tok_dir)
+        os.environ["CAPRI_REQUIRE_TOKENIZER"] = "1"
+        return {
+            "evals_dir": evals_dir,
+            "tokenizer_dir": tok_dir,
+            "exclude_paths": exclude_paths,
+            "eval_snippets": B12_EVALS_EXPECTED_SNIPPETS,
+        }
+
+    # 2. Pinned B-12 evals index (commit 36d557d, exact SHA-256 & 472 snippets)
+    evals_archive = assets_dir / B12_EVALS_ARCHIVE_NAME
+    _gcloud_cp(f"{assets_gcs}/{B12_EVALS_ARCHIVE_NAME}", str(evals_archive), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+    got_evals_sha = _sha256_file(evals_archive)
+    if got_evals_sha != B12_EVALS_ARCHIVE_SHA256:
+        raise RuntimeError(
+            f"B-12 evals archive SHA-256 mismatch: expected {B12_EVALS_ARCHIVE_SHA256}, got {got_evals_sha}"
+        )
+    evals_dir = assets_dir / "b12_evals"
+    if evals_dir.exists():
+        shutil.rmtree(evals_dir)
+    _safe_extract_tar_gz(evals_archive, evals_dir)
+    guard = LeakageGuard.from_b12_evals(evals_dir)
+    n_snippets = int(guard.stats()["indexed_snippets"])
+    if n_snippets != B12_EVALS_EXPECTED_SNIPPETS:
+        raise RuntimeError(
+            f"B-12 evals LeakageGuard snippet count mismatch: expected {B12_EVALS_EXPECTED_SNIPPETS}, got {n_snippets}"
+        )
+
+    # 3. Smoke exclusion files (open_smoke.jsonl + smoke_v01 train/val, exact SHA-256s)
+    smoke_dir = assets_dir / "smoke_exclude"
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    for fname, exp_sha in STAGE_B3_SMOKE_EXCLUDE_SHA256.items():
+        dst = smoke_dir / fname
+        _gcloud_cp(f"{assets_gcs}/{fname}", str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+        got_sha = _sha256_file(dst)
+        if got_sha != exp_sha:
+            raise RuntimeError(
+                f"Smoke exclusion {fname!r} SHA-256 mismatch: expected {exp_sha}, got {got_sha}"
+            )
+        exclude_paths.append(dst)
+
+    # 4. Pinned Gemma 4 E4B tokenizer (revision 4ecc2ba, exact AR tokenizer SHA-256s)
+    tok_dir = assets_dir / STAGE_B3_TOKENIZER_SUBDIR
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    for fname, exp_sha in STAGE_B3_TOKENIZER_SHA256.items():
+        dst = tok_dir / fname
+        _gcloud_cp(f"{assets_gcs}/{STAGE_B3_TOKENIZER_SUBDIR}/{fname}", str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+        got_sha = _sha256_file(dst)
+        if got_sha != exp_sha:
+            raise RuntimeError(
+                f"Tokenizer asset {fname!r} SHA-256 mismatch: expected {exp_sha}, got {got_sha}"
+            )
+
+    os.environ["CAPRI_EVALS_ROOT"] = str(evals_dir)
+    os.environ["CAPRI_TOKENIZER_DIR"] = str(tok_dir)
+    os.environ["CAPRI_REQUIRE_TOKENIZER"] = "1"
+    _log(
+        f"Verified Stage B3 assets: evals_snippets={n_snippets}, "
+        f"exclude_files={len(exclude_paths)}, tokenizer={tok_dir}"
+    )
+    return {
+        "evals_dir": evals_dir,
+        "tokenizer_dir": tok_dir,
+        "exclude_paths": exclude_paths,
+        "eval_snippets": n_snippets,
+    }
+
+
 def ensure_ollama_server(
     work_dir: Path,
     *,
     teacher_model: str = "gemma4:26b",
+    expected_digest: str | None = None,
     ollama_port: int = 11434,
     num_parallel: int = 4,
+    num_ctx: int | None = None,
+    kv_cache_type: str | None = None,
     startup_timeout_sec: float = 120.0,
-) -> tuple[str, subprocess.Popen[str]]:
-    """Ensure pinned Ollama v0.33.3 is installed, launch `ollama serve`, and pull `teacher_model`."""
-    from capri_ft.stage_b3 import OLLAMA_LINUX_AMD64_URL, OLLAMA_V0333_SHA256, OLLAMA_VERSION
+) -> tuple[dict[str, Any], subprocess.Popen[str]]:
+    """Ensure pinned Ollama v0.33.3 is running with num_ctx=8192, kv_cache=q8_0, and exact teacher digest."""
+    from capri_ft.stage_b3 import (
+        OLLAMA_LINUX_AMD64_URL,
+        OLLAMA_V0333_SHA256,
+        OLLAMA_VERSION,
+        STAGE_B3_OLLAMA_KV_CACHE_TYPE,
+        STAGE_B3_OLLAMA_NUM_CTX,
+        STAGE_B3_TEACHER_DIGEST,
+    )
 
+    eff_expected_digest = _normalize_digest(
+        STAGE_B3_TEACHER_DIGEST if expected_digest is None else expected_digest
+    )
+    eff_num_ctx = int(STAGE_B3_OLLAMA_NUM_CTX if num_ctx is None else num_ctx)
+    eff_kv_cache = str(STAGE_B3_OLLAMA_KV_CACHE_TYPE if kv_cache_type is None else kv_cache_type)
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
     ollama_bin = shutil.which("ollama") or "/usr/local/bin/ollama"
     if not Path(ollama_bin).is_file():
         archive = work_dir / "ollama-linux-amd64.tar.zst"
@@ -1886,6 +2070,8 @@ def ensure_ollama_server(
     ollama_env = os.environ.copy()
     ollama_env["OLLAMA_HOST"] = f"127.0.0.1:{int(ollama_port)}"
     ollama_env["OLLAMA_NUM_PARALLEL"] = str(max(1, int(num_parallel)))
+    ollama_env["OLLAMA_CONTEXT_LENGTH"] = str(eff_num_ctx)
+    ollama_env["OLLAMA_KV_CACHE_TYPE"] = eff_kv_cache
     ollama_env["OLLAMA_FLASH_ATTENTION"] = "1"
     ollama_env["OLLAMA_MODELS"] = str(work_dir / "ollama_models")
     (work_dir / "ollama_models").mkdir(parents=True, exist_ok=True)
@@ -1900,20 +2086,36 @@ def ensure_ollama_server(
         start_new_session=True,
     )
 
+    def _stop_proc() -> None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            ollama_log.close()
+        except Exception:
+            pass
+
+    base_http = f"http://127.0.0.1:{int(ollama_port)}"
     deadline = time.monotonic() + float(startup_timeout_sec)
     ready = False
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            _stop_proc()
             raise RuntimeError(f"ollama serve exited prematurely with rc={proc.returncode}")
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{int(ollama_port)}/api/tags", timeout=3) as resp:
+            with urllib.request.urlopen(f"{base_http}/api/tags", timeout=3) as resp:
                 if resp.status == 200:
                     ready = True
                     break
         except Exception:
             time.sleep(1.0)
     if not ready:
-        proc.terminate()
+        _stop_proc()
         raise RuntimeError(f"ollama serve did not become ready on port {ollama_port} within {startup_timeout_sec}s")
 
     _log(f"Ollama ready ({ver_out}); pulling teacher model {teacher_model!r}...")
@@ -1925,10 +2127,89 @@ def ensure_ollama_server(
         timeout=1800,
     )
     if pull_res.returncode != 0:
-        proc.terminate()
+        _stop_proc()
         raise RuntimeError(f"ollama pull {teacher_model!r} failed (rc={pull_res.returncode}): {pull_res.stderr[-500:]}")
-    _log(f"Teacher model {teacher_model!r} pulled and ready.")
-    return ver_out, proc
+
+    # Verify exact teacher model digest via /api/tags
+    try:
+        with urllib.request.urlopen(f"{base_http}/api/tags", timeout=15) as resp:
+            tags_payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        _stop_proc()
+        raise RuntimeError(f"Failed querying Ollama /api/tags after pull: {exc}") from exc
+
+    matched_model: dict[str, Any] | None = None
+    for m in tags_payload.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        m_name = str(m.get("name") or "")
+        if m_name == teacher_model or m_name == f"{teacher_model}:latest":
+            matched_model = m
+            break
+    if matched_model is None:
+        _stop_proc()
+        raise RuntimeError(f"Pulled model {teacher_model!r} not found in Ollama /api/tags")
+
+    actual_digest = _normalize_digest(str(matched_model.get("digest") or ""))
+    if eff_expected_digest and actual_digest != eff_expected_digest:
+        _stop_proc()
+        raise RuntimeError(
+            f"Teacher model {teacher_model!r} digest mismatch: "
+            f"expected {eff_expected_digest}, got {actual_digest}"
+        )
+
+    # Probe load at num_ctx=8192 and verify effective runtime context_length via /api/ps
+    probe_body = json.dumps(
+        {
+            "model": teacher_model,
+            "prompt": "ok",
+            "stream": False,
+            "options": {"num_predict": 1, "num_ctx": eff_num_ctx},
+        }
+    ).encode("utf-8")
+    probe_req = urllib.request.Request(
+        f"{base_http}/api/generate",
+        data=probe_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(probe_req, timeout=180) as resp:
+            _ = resp.read()
+        with urllib.request.urlopen(f"{base_http}/api/ps", timeout=15) as resp:
+            ps_payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        _stop_proc()
+        raise RuntimeError(f"Failed verifying Ollama runtime context via /api/generate + /api/ps: {exc}") from exc
+
+    loaded_ctx = 0
+    for m in ps_payload.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        m_name = str(m.get("name") or "")
+        if m_name == teacher_model or m_name == f"{teacher_model}:latest":
+            loaded_ctx = int(m.get("context_length") or 0)
+            break
+    if loaded_ctx != eff_num_ctx:
+        _stop_proc()
+        raise RuntimeError(
+            f"Ollama runtime context_length mismatch for {teacher_model!r}: "
+            f"expected {eff_num_ctx}, got {loaded_ctx} (env OLLAMA_CONTEXT_LENGTH={eff_num_ctx})"
+        )
+
+    info = {
+        "ollama_version": ver_out,
+        "teacher_model": teacher_model,
+        "teacher_digest": actual_digest,
+        "num_ctx": loaded_ctx,
+        "kv_cache_type": eff_kv_cache,
+        "num_parallel": max(1, int(num_parallel)),
+    }
+    _log(
+        f"Teacher model {teacher_model!r} verified: digest={actual_digest} "
+        f"num_ctx={loaded_ctx} kv_cache={eff_kv_cache}"
+    )
+    return info, proc
 
 
 def _verify_v1_exclude_hashes_if_live(manifest_path: Path, train_local: Path, val_local: Path, *, dry_run: bool) -> None:
@@ -1944,6 +2225,7 @@ def _run_shard_regate(
     report_out: Path,
     manifest_path: Path,
     exclude_jsonl: Sequence[Path],
+    evals_root: Path | None = None,
     pool_profile: str,
 ) -> dict[str, Any]:
     import importlib.util
@@ -1961,6 +2243,7 @@ def _run_shard_regate(
         report_out=report_out,
         manifest_path=manifest_path,
         exclude_jsonl=exclude_jsonl,
+        evals_root=evals_root,
         use_leakage_guard=True,
         pool_profile=pool_profile,
     )
@@ -1969,7 +2252,16 @@ def _run_shard_regate(
 def run_vertex_synth(args: argparse.Namespace) -> int:
     """Run one Stage B3 open-teacher synthesis shard on Vertex Spot A100 using Ollama v0.33.3 + gemma4:26b."""
     import importlib.util
-    from capri_ft.stage_b3 import STAGE_B3_SHARDS, get_stage_b3_shard_seed
+    from capri_ft.stage_b3 import (
+        STAGE_B3_AUTO_STOP_MIN_ATTEMPTS,
+        STAGE_B3_AUTO_STOP_MIN_YIELD,
+        STAGE_B3_OLLAMA_KV_CACHE_TYPE,
+        STAGE_B3_OLLAMA_NUM_CTX,
+        STAGE_B3_SHARDS,
+        STAGE_B3_SUBTYPE_ZERO_STOP_ATTEMPTS,
+        STAGE_B3_TEACHER_DIGEST,
+        get_stage_b3_shard_seed,
+    )
 
     assert_keyless_adc_env()
     validate_capri_gcs_uri(args.gcs_root)
@@ -2003,19 +2295,26 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
     shard_work.mkdir(parents=True, exist_ok=True)
     shard_gcs = f"{stage_b3_gcs}/shards/{shard_id}"
     attempt_id = build_attempt_id("stage_b3", shard_id)
+    run_id = str(getattr(args, "synth_run_id", "") or os.environ.get("CAPRI_SYNTH_RUN_ID") or f"run_{attempt_id}").strip()
+    request_id = str(getattr(args, "vertex_request_id", "") or os.environ.get("CAPRI_VERTEX_REQUEST_ID") or "").strip()
+    image_digest = str(os.environ.get("CAPRI_IMAGE_DIGEST") or "").strip()
 
-    # 1. Fetch Stage B v1 train + val to guarantee zero prompt/skeleton overlap against v1
-    v1_dir = work_dir / "v1_exclude"
-    v1_dir.mkdir(parents=True, exist_ok=True)
-    v1_train = v1_dir / "train.jsonl"
-    v1_val = v1_dir / "val.jsonl"
-    _gcloud_cp(f"{data_gcs_root}/data/stage_B/final/train.jsonl", str(v1_train), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
-    _gcloud_cp(f"{data_gcs_root}/data/stage_B/final/val.jsonl", str(v1_val), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
-    _verify_v1_exclude_hashes_if_live(Path(args.stage_b_manifest), v1_train, v1_val, dry_run=bool(args.dry_run))
-    exclude_paths: list[Path] = [v1_train, v1_val]
-    smoke_local = REPO_ROOT / "data" / "open_smoke.jsonl"
-    if smoke_local.is_file():
-        exclude_paths.append(smoke_local)
+    attempt_gcs = f"{shard_gcs}/attempts/{attempt_id}"
+    attempt_logs_gcs = f"{attempt_gcs}/logs"
+    checkpoint_gcs = f"{shard_gcs}/runs/{run_id}/checkpoint"
+    setattr(args, "_synth_attempt_log_gcs_uri", f"{attempt_logs_gcs}/worker.log")
+
+    # 1. Provision & SHA-256-verify B-12 evals, smoke exclusions, v1 train/val, and E4B tokenizer BEFORE Ollama starts!
+    assets = provision_and_verify_synth_assets(
+        work_dir=work_dir,
+        data_gcs_root=data_gcs_root,
+        stage_b3_gcs=stage_b3_gcs,
+        stage_b_manifest=Path(args.stage_b_manifest),
+        dry_run=bool(args.dry_run),
+    )
+    evals_dir = Path(assets["evals_dir"])
+    tokenizer_dir = Path(assets["tokenizer_dir"])
+    exclude_paths: list[Path] = [Path(p) for p in assets["exclude_paths"]]
 
     # 2. Write shard quotas + deterministic run_manifest.json (for fail-closed regate replay!)
     quotas_path = shard_work / "quotas.json"
@@ -2029,6 +2328,7 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
         seed=shard_seed,
         subtype_counts=shard_counts,
         exclude_jsonl=exclude_paths,
+        evals_root=evals_dir,
         compact_ratio=0.0,
         max_per_last_user_prompt=2,
         pool_profile=pool_profile,
@@ -2042,33 +2342,78 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
     regated_path = shard_work / "regated.jsonl"
     regate_dropped_path = shard_work / "regate_dropped.jsonl"
     regate_report_path = shard_work / "regate_report.json"
+    synth_log_path = shard_work / "synth_subproc.log"
+    ollama_log_path = shard_work / "ollama_serve.log"
 
-    # Best-effort Spot resume: pull prior partial raw.jsonl / rejected.jsonl if present on GCS
+    # Best-effort Spot resume: pull prior checkpoint for THIS run_id and merge cleanly by scenario_id
     if not args.dry_run:
         for fname, dst in (("raw.jsonl", raw_path), ("rejected.jsonl", rejected_path)):
+            ckpt_tmp = shard_work / f"ckpt_pull_{fname}"
             try:
-                _gcloud_cp(f"{shard_gcs}/{fname}", str(dst), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
-                _log(f"Resumed prior {fname} from {shard_gcs}/{fname}")
+                _gcloud_cp(f"{checkpoint_gcs}/{fname}", str(ckpt_tmp), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+                if ckpt_tmp.is_file():
+                    n_resumed = _merge_jsonl_by_scenario_id([ckpt_tmp, dst], dst)
+                    ckpt_tmp.unlink(missing_ok=True)
+                    _log(f"Resumed {n_resumed} rows from checkpoint {checkpoint_gcs}/{fname}")
             except Exception:
-                pass
+                ckpt_tmp.unlink(missing_ok=True)
 
-    # 3. Start Ollama v0.33.3 + gemma4:26b
-    ollama_ver, ollama_proc = ensure_ollama_server(
+    # 3. Start Ollama v0.33.3 + gemma4:26b with verified digest, num_ctx=8192, kv_cache=q8_0
+    ollama_res, ollama_proc = ensure_ollama_server(
         work_dir=shard_work,
         teacher_model=str(args.teacher_model),
+        expected_digest=STAGE_B3_TEACHER_DIGEST,
         num_parallel=int(args.concurrency),
+        num_ctx=STAGE_B3_OLLAMA_NUM_CTX,
+        kv_cache_type=STAGE_B3_OLLAMA_KV_CACHE_TYPE,
     )
+    if isinstance(ollama_res, dict):
+        ollama_info = ollama_res
+    else:
+        # Backward-compat with test stubs returning (version_str, proc)
+        ollama_info = {
+            "ollama_version": str(ollama_res),
+            "teacher_model": str(args.teacher_model),
+            "teacher_digest": STAGE_B3_TEACHER_DIGEST,
+            "num_ctx": STAGE_B3_OLLAMA_NUM_CTX,
+            "kv_cache_type": STAGE_B3_OLLAMA_KV_CACHE_TYPE,
+        }
 
     abort_event = threading.Event()
+    stop_ckpt_event = threading.Event()
     preempted_flag = {"hit": False}
+
+    def _sync_checkpoint_snapshot() -> None:
+        for src_p in (raw_path, rejected_path, stats_path):
+            if not src_p.is_file() or src_p.stat().st_size == 0:
+                continue
+            snap = shard_work / f".snap_{src_p.name}"
+            try:
+                shutil.copy2(src_p, snap)
+                _gcloud_cp(str(snap), f"{checkpoint_gcs}/{src_p.name}", timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+            except Exception:
+                pass
+            finally:
+                snap.unlink(missing_ok=True)
+
+    def _ckpt_loop() -> None:
+        while not stop_ckpt_event.wait(timeout=60.0):
+            _sync_checkpoint_snapshot()
+
+    ckpt_thread: threading.Thread | None = None
+    if not args.dry_run:
+        ckpt_thread = threading.Thread(target=_ckpt_loop, name="b3-ckpt-sync", daemon=True)
+        ckpt_thread.start()
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         preempted_flag["hit"] = True
         abort_event.set()
-        _log("SIGTERM received during Stage B3 synth; saving partial outputs cleanly.")
+        _log("SIGTERM received during Stage B3 synth; flushing checkpoint cleanly.")
 
     prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     t0 = time.monotonic()
+    rc = 1
+    killed = False
     try:
         cmd = [
             sys.executable,
@@ -2096,6 +2441,8 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
             str(shard_seed),
             "--pool-profile",
             pool_profile,
+            "--evals-root",
+            str(evals_dir),
             "--out",
             str(raw_path),
             "--rejected-out",
@@ -2103,28 +2450,34 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
             "--stats-out",
             str(stats_path),
             "--auto-stop-min-attempts",
-            "120",
+            str(STAGE_B3_AUTO_STOP_MIN_ATTEMPTS),
             "--auto-stop-min-yield",
-            "0.45",
+            str(STAGE_B3_AUTO_STOP_MIN_YIELD),
             "--subtype-zero-stop-attempts",
-            "15",
+            str(STAGE_B3_SUBTYPE_ZERO_STOP_ATTEMPTS),
         ]
         for ep in exclude_paths:
             cmd.extend(["--exclude-jsonl", str(ep)])
 
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), str(REPO_ROOT / "src"), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
+        env["CAPRI_EVALS_ROOT"] = str(evals_dir)
+        env["CAPRI_TOKENIZER_DIR"] = str(tokenizer_dir)
+        env["CAPRI_REQUIRE_TOKENIZER"] = "1"
         compute_deadline = max(60.0, float(args.shard_deadline_sec) - 180.0)
         rc, killed = _run_cancellable_trial_subprocess(
             cmd,
             cwd=REPO_ROOT,
             env=env,
-            trial_log_path=shard_work / "synth_subproc.log",
+            trial_log_path=synth_log_path,
             timeout_sec=compute_deadline,
             abort_event=abort_event,
         )
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
+        stop_ckpt_event.set()
+        if ckpt_thread is not None:
+            ckpt_thread.join(timeout=5.0)
         if ollama_proc is not None:
             try:
                 ollama_proc.terminate()
@@ -2134,8 +2487,18 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
                     ollama_proc.kill()
                 except Exception:
                     pass
+        # Always push final checkpoint snapshot on exit/preemption
+        if not args.dry_run:
+            _sync_checkpoint_snapshot()
+        # Finding 7: ALWAYS upload synth_subproc.log & ollama_serve.log per attempt (even on error/preemption)
+        for log_p in (synth_log_path, ollama_log_path):
+            if log_p.is_file():
+                try:
+                    _gcloud_cp(str(log_p), f"{attempt_logs_gcs}/{log_p.name}", timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+                except Exception as log_exc:
+                    _log(f"[WARN] Failed uploading {log_p.name} to {attempt_logs_gcs}: {log_exc}")
 
-    # 4. Run offline CPU regate on shard raw output (CapriSandbox replay + LeakageGuard)
+    # 4. Run offline CPU regate on shard raw output (CapriSandbox replay + LeakageGuard + E4B tokenizer)
     regate_report: dict[str, Any] = {}
     if raw_path.is_file():
         regate_report = _run_shard_regate(
@@ -2145,36 +2508,64 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
             report_out=regate_report_path,
             manifest_path=run_manifest_path,
             exclude_jsonl=exclude_paths,
+            evals_root=evals_dir,
             pool_profile=pool_profile,
         )
 
-    # 5. Upload all shard artifacts + status to gs://.../data/stage_B3/shards/<shard_id>/
-    for p in (raw_path, rejected_path, stats_path, run_manifest_path, regated_path, regate_dropped_path, regate_report_path):
-        if p.is_file():
-            _gcloud_cp(str(p), f"{shard_gcs}/{p.name}", timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC)
-
+    # 5. Upload attempt-scoped outputs + latest shard outputs + hash-bound shard_status.json
     elapsed = round(time.monotonic() - t0, 2)
     status_str = "PREEMPTED" if (preempted_flag["hit"] or killed) else ("OK" if rc == 0 else "FAILED")
+    artifact_paths = (
+        raw_path,
+        rejected_path,
+        stats_path,
+        run_manifest_path,
+        regated_path,
+        regate_dropped_path,
+        regate_report_path,
+    )
+    for p in artifact_paths:
+        if p.is_file():
+            _gcloud_cp(str(p), f"{attempt_gcs}/{p.name}", timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC)
+            if status_str == "OK" or p in (raw_path, rejected_path, stats_path):
+                _gcloud_cp(str(p), f"{shard_gcs}/{p.name}", timeout=DEFAULT_FINAL_UPLOAD_TIMEOUT_SEC)
+
     shard_status = {
         "status": status_str,
         "shard_id": shard_id,
+        "run_id": run_id,
+        "request_id": request_id,
         "attempt_id": attempt_id,
+        "image_digest": image_digest,
         "seed": shard_seed,
         "pool_profile": pool_profile,
         "teacher_model": str(args.teacher_model),
+        "teacher_digest": str(ollama_info.get("teacher_digest") or ""),
+        "num_ctx": int(ollama_info.get("num_ctx") or 0),
+        "kv_cache_type": str(ollama_info.get("kv_cache_type") or ""),
         "temperature": float(args.temperature),
-        "ollama_version": ollama_ver,
+        "ollama_version": str(ollama_info.get("ollama_version") or ""),
         "gpu_name": gpu_name,
         "gpu_type": gpu_type,
         "blueprints_total": sum(shard_counts.values()),
         "regate_kept": int(regate_report.get("kept") or 0),
         "regate_dropped": int(regate_report.get("dropped") or 0),
+        "raw_sha256": _sha256_file(raw_path) if raw_path.is_file() else "",
+        "regated_sha256": _sha256_file(regated_path) if regated_path.is_file() else "",
+        "regate_report_sha256": _sha256_file(regate_report_path) if regate_report_path.is_file() else "",
+        "run_manifest_sha256": _sha256_file(run_manifest_path) if run_manifest_path.is_file() else "",
         "elapsed_sec": elapsed,
         "gcs_prefix": shard_gcs,
+        "attempt_gcs_prefix": attempt_gcs,
+        "checkpoint_gcs_prefix": checkpoint_gcs,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    _publish_json_gcs(shard_status, f"{attempt_gcs}/shard_status.json", work_dir=shard_work, name="attempt_shard_status.json")
     _publish_json_gcs(shard_status, f"{shard_gcs}/shard_status.json", work_dir=shard_work, name="shard_status.json")
-    _log(f"Stage B3 shard {shard_id!r} finished: status={status_str} regate_kept={shard_status['regate_kept']} elapsed={elapsed}s")
+    _log(
+        f"Stage B3 shard {shard_id!r} finished: status={status_str} run_id={run_id} "
+        f"regate_kept={shard_status['regate_kept']} elapsed={elapsed}s"
+    )
     return 0 if status_str == "OK" else 1
 
 
@@ -2211,6 +2602,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage-b3-gcs", default="")
     p.add_argument("--synth-shard", default="")
     p.add_argument("--synth-seed", type=int, default=0)
+    p.add_argument("--synth-run-id", default="")
+    p.add_argument("--vertex-request-id", default="")
     p.add_argument("--teacher-model", default="gemma4:26b")
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--reasoning-effort", default="none")
@@ -2263,15 +2656,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr = orig_stderr
             _ACTIVE_WORKER_LOG_FH = None
             log_fh.close()
+        attempt_log_uri = str(getattr(args, "_synth_attempt_log_gcs_uri", "") or "")
         if not args.dry_run:
             try:
                 _upload_worker_log_gcs(local_log_path, log_gcs_uri)
                 if args.mode == "synth" and getattr(args, "synth_shard", ""):
                     b3_root = (getattr(args, "stage_b3_gcs", "") or f"{args.gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
                     _upload_worker_log_gcs(local_log_path, f"{b3_root}/shards/{args.synth_shard}/worker.log")
+                    if attempt_log_uri:
+                        _upload_worker_log_gcs(local_log_path, attempt_log_uri)
             except Exception as upload_exc:
                 orig_stderr.write(f"[WARN] Failed uploading worker.log to {log_gcs_uri}: {upload_exc}\n")
                 orig_stderr.flush()
+        elif attempt_log_uri:
+            # In dry-run/unit-test mode, still exercise attempt-scoped worker.log upload when mocked
+            try:
+                _upload_worker_log_gcs(local_log_path, attempt_log_uri)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

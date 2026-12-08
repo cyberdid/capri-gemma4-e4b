@@ -540,6 +540,7 @@ def validate_sft_example(
     strict_b12_tools: bool = True,
     is_rejected: bool = False,
     allow_terminal_tool_call: bool = False,
+    require_tokenizer: bool = False,
 ) -> ValidationResult:
     """Validate one SFT trajectory record against B-12 protocol and Gemma 4 chat template."""
     errors: list[str] = []
@@ -571,15 +572,28 @@ def validate_sft_example(
     errors.extend(msg_errors)
     warnings.extend(msg_warnings)
 
-    # Resolve tokenizer directory for optional Gemma 4 Jinja rendering & token counting.
+    # Resolve tokenizer directory dynamically so CAPRI_TOKENIZER_DIR works after import.
+    must_have_tok = bool(require_tokenizer or os.environ.get("CAPRI_REQUIRE_TOKENIZER") == "1")
     resolved_tok_dir: Path | None = None
     if tokenizer_dir is not None:
-        resolved_tok_dir = Path(tokenizer_dir)
-        if not resolved_tok_dir.is_dir():
-            errors.append(f"tokenizer_dir does not exist: {resolved_tok_dir}")
-            resolved_tok_dir = None
-    elif DEFAULT_TOKENIZER_DIR.is_dir():
-        resolved_tok_dir = DEFAULT_TOKENIZER_DIR
+        cand = Path(tokenizer_dir)
+        if not cand.is_dir() or not (cand / "tokenizer.json").is_file() or not (cand / "chat_template.jinja").is_file():
+            errors.append(f"tokenizer_dir is missing or incomplete: {cand}")
+        else:
+            resolved_tok_dir = cand
+    else:
+        dyn_default = resolve_default_tokenizer_dir()
+        if (
+            dyn_default.is_dir()
+            and (dyn_default / "tokenizer.json").is_file()
+            and (dyn_default / "chat_template.jinja").is_file()
+        ):
+            resolved_tok_dir = dyn_default
+        elif must_have_tok:
+            errors.append(
+                f"Required Gemma 4 tokenizer assets not found (resolved={dyn_default}); "
+                "refusing silent skip of chat-template/token-length validation."
+            )
 
     if resolved_tok_dir is not None and isinstance(record.get("messages"), list) and record["messages"]:
         try:

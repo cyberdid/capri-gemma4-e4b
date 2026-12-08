@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import unicodedata
@@ -24,6 +25,14 @@ import yaml
 from capri_ft.contracts import EVIDENCE_HEADER
 
 DEFAULT_EVALS_ROOT = Path.home() / "Projects" / "B-12" / "evals"
+
+
+def resolve_default_evals_root() -> Path:
+    """Resolve B-12 evals root dynamically, honoring CAPRI_EVALS_ROOT when set."""
+    env_root = os.environ.get("CAPRI_EVALS_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    return DEFAULT_EVALS_ROOT
 SHINGLE_SIZE = 5
 DEFAULT_COSINE_THRESHOLD = 0.72
 MIN_EXACT_MATCH_CHARS = 12
@@ -411,9 +420,9 @@ class LeakageGuard:
         return re.compile(pattern, flags)
 
     @classmethod
-    def from_b12_evals(cls, evals_root: Path = DEFAULT_EVALS_ROOT) -> LeakageGuard:
+    def from_b12_evals(cls, evals_root: Path | None = None) -> LeakageGuard:
         """Build a LeakageGuard by indexing all B-12 Great Eval and Comprehensive scenarios."""
-        evals_root = Path(evals_root)
+        evals_root = Path(evals_root) if evals_root is not None else resolve_default_evals_root()
         cases_dir = evals_root / "cases"
         scenarios_dir = evals_root / "capri_comprehensive" / "scenarios"
 

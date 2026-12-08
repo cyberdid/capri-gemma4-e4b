@@ -26,7 +26,7 @@ from capri_ft.capri_synth import (
     verify_trajectory,
 )
 from capri_ft.validate import DEFAULT_MAX_TOKENS
-from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard
+from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, resolve_default_evals_root
 from capri_ft.teacher_gates import (
     SmokeOverlapIndex,
     compute_blueprint_fingerprint,
@@ -73,14 +73,15 @@ def build_run_manifest(
     seed: int,
     subtype_counts: dict[str, int],
     exclude_jsonl: Sequence[Path | str],
-    evals_root: Path = DEFAULT_EVALS_ROOT,
+    evals_root: Path | None = None,
     compact_ratio: float = 0.0,
     max_per_last_user_prompt: int = 2,
     excluded_scenario_ids: dict[str, str] | Sequence[str] = (),
     pool_profile: str = "default",
 ) -> dict[str, Any]:
     """Generate a git-safe SHA-256 blueprint & index manifest for deterministic regate binding."""
-    guard = LeakageGuard.from_b12_evals(Path(evals_root)) if Path(evals_root).exists() else None
+    eff_evals = Path(evals_root) if evals_root is not None else resolve_default_evals_root()
+    guard = LeakageGuard.from_b12_evals(eff_evals) if eff_evals.exists() else None
     smoke_index = SmokeOverlapIndex(exclude_jsonl)
     bps = generate_blueprints(
         0,
@@ -162,7 +163,7 @@ def regate_jsonl(
     per_subtype: int | None = None,
     subtype_counts: dict[str, int] | None = None,
     exclude_jsonl: Sequence[Path | str] = (),
-    evals_root: Path = DEFAULT_EVALS_ROOT,
+    evals_root: Path | None = None,
     use_leakage_guard: bool = True,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     max_per_last_user_prompt: int = 2,
@@ -207,7 +208,8 @@ def regate_jsonl(
         for sid in excluded_scenario_ids:
             manifest_excl.setdefault(str(sid), "explicit_excluded")
 
-    guard = LeakageGuard.from_b12_evals(Path(evals_root)) if use_leakage_guard else None
+    eff_evals = Path(evals_root) if evals_root is not None else resolve_default_evals_root()
+    guard = LeakageGuard.from_b12_evals(eff_evals) if use_leakage_guard else None
     smoke_index = SmokeOverlapIndex(exclude_jsonl)
 
     # Fail-closed verification of index & ordered-quota fingerprints against manifest

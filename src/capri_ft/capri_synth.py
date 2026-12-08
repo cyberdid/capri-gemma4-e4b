@@ -34,7 +34,7 @@ from typing import Any
 from uuid import UUID
 
 from capri_ft.contracts import load_b12_runtime_profile
-from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, normalize_text
+from capri_ft.leakage import DEFAULT_EVALS_ROOT, LeakageGuard, normalize_text, resolve_default_evals_root
 from capri_ft.prompts import (
     CONSENT_OFF,
     EVIDENCE_HEADER,
@@ -1137,10 +1137,10 @@ def _thinking_budget_for_model(model_name: str) -> int:
     return DEFAULT_PRO_THINKING_BUDGET
 
 
-@lru_cache(maxsize=2)
-def _get_cached_leakage_guard(evals_root_str: str | None = None) -> LeakageGuard | None:
+@lru_cache(maxsize=4)
+def _get_cached_leakage_guard(evals_root_str: str) -> LeakageGuard | None:
     """Lazily load and cache ``LeakageGuard`` against B-12 evals if present on disk."""
-    root = Path(evals_root_str) if evals_root_str else DEFAULT_EVALS_ROOT
+    root = Path(evals_root_str)
     if (root / "cases").is_dir() and (root / "capri_comprehensive" / "scenarios").is_dir():
         return LeakageGuard.from_b12_evals(root)
     return None
@@ -1149,12 +1149,14 @@ def _get_cached_leakage_guard(evals_root_str: str | None = None) -> LeakageGuard
 def _resolve_leakage_guard(
     enable_leakage_guard: bool,
     leakage_guard: LeakageGuard | None,
+    evals_root: str | Path | None = None,
 ) -> LeakageGuard | None:
     if not enable_leakage_guard:
         return None
     if leakage_guard is not None:
         return leakage_guard
-    return _get_cached_leakage_guard()
+    eff_root = Path(evals_root) if evals_root is not None else resolve_default_evals_root()
+    return _get_cached_leakage_guard(str(eff_root))
 
 
 def _allocate_pillar_counts(n: int) -> list[str]:
@@ -4742,6 +4744,8 @@ def _pool_profile_context(pool_profile: str):
     """Temporarily bind Stage B3 disjoint entity pools during blueprint generation (thread-safe)."""
     global _WORKSPACE_DIRS, _PROJECTS, _CITIES_UK, _CITY_UK_FORMS, _CITIES_EN
     global _EDITORS, _BROWSERS, _DATABASES, _SERVICES, _GUEST_PEOPLE_UK
+    global _SYNONYM_RETRY_SCENARIOS, _RETRY_ANAPHORIC_TURN2_UK, _RETRY_ANAPHORIC_TURN2_EN
+    global _CONSENT_OFF_PREFS
 
     prof = str(pool_profile or "default").strip().lower()
     if prof == "default":
@@ -4764,6 +4768,10 @@ def _pool_profile_context(pool_profile: str):
             _DATABASES,
             _SERVICES,
             _GUEST_PEOPLE_UK,
+            _SYNONYM_RETRY_SCENARIOS,
+            _RETRY_ANAPHORIC_TURN2_UK,
+            _RETRY_ANAPHORIC_TURN2_EN,
+            _CONSENT_OFF_PREFS,
         )
         try:
             _WORKSPACE_DIRS = _b3.STAGE_B3_WORKSPACE_DIRS
@@ -4776,6 +4784,10 @@ def _pool_profile_context(pool_profile: str):
             _DATABASES = _b3.STAGE_B3_DATABASES
             _SERVICES = _b3.STAGE_B3_SERVICES
             _GUEST_PEOPLE_UK = _b3.STAGE_B3_GUEST_PEOPLE_UK
+            _SYNONYM_RETRY_SCENARIOS = _b3.STAGE_B3_SYNONYM_RETRY_SCENARIOS
+            _RETRY_ANAPHORIC_TURN2_UK = _b3.STAGE_B3_RETRY_ANAPHORIC_TURN2_UK
+            _RETRY_ANAPHORIC_TURN2_EN = _b3.STAGE_B3_RETRY_ANAPHORIC_TURN2_EN
+            _CONSENT_OFF_PREFS = _b3.STAGE_B3_CONSENT_OFF_PREFS
             yield
         finally:
             (
@@ -4789,6 +4801,10 @@ def _pool_profile_context(pool_profile: str):
                 _DATABASES,
                 _SERVICES,
                 _GUEST_PEOPLE_UK,
+                _SYNONYM_RETRY_SCENARIOS,
+                _RETRY_ANAPHORIC_TURN2_UK,
+                _RETRY_ANAPHORIC_TURN2_EN,
+                _CONSENT_OFF_PREFS,
             ) = saved
 
 
@@ -4866,18 +4882,15 @@ def generate_blueprints(
             bp = builders[pillar](p_idx, rng, variant, sys_prompt)
             assert bp.subtype == st_name, f"Expected subtype {st_name}, got {bp.subtype}"
             if prof == "stage_b3":
-                from capri_ft.stage_b3 import apply_stage_b3_phrasing
+                from capri_ft.stage_b3 import localize_stage_b3_blueprint_prompts, strip_stage_b3_frame_prefix
 
                 if bp.scenario_id.startswith("capri-") and not bp.scenario_id.startswith("capri-b3-"):
                     bp.scenario_id = "capri-b3-" + bp.scenario_id[len("capri-") :]
                 elif not bp.scenario_id.startswith("capri-b3-"):
                     bp.scenario_id = f"capri-b3-{bp.scenario_id}"
-                bp.user_prompt = apply_stage_b3_phrasing(
-                    subtype=bp.subtype,
-                    language=bp.language,
-                    prompt_template=bp.user_prompt,
-                    slot=candidate_slot,
-                )
+                localize_stage_b3_blueprint_prompts(bp, candidate_slot)
+            else:
+                strip_stage_b3_frame_prefix = None  # type: ignore[assignment]
             if attach_runtime_context:
                 _attach_b12_runtime_context(bp, rng)
             rendered_hist = bp.rendered_history_messages(DEFAULT_VIRTUAL_HOME)
@@ -4905,9 +4918,20 @@ def generate_blueprints(
             ):
                 candidate_slot += step
                 continue
-            if smoke_index is not None and any(smoke_index.overlaps_text(ut) for ut in user_turns):
-                candidate_slot += step
-                continue
+            if smoke_index is not None:
+                overlap_found = False
+                for ut in user_turns:
+                    if smoke_index.overlaps_text(ut):
+                        overlap_found = True
+                        break
+                    if strip_stage_b3_frame_prefix is not None:
+                        bare_ut = strip_stage_b3_frame_prefix(ut)
+                        if bare_ut != ut and smoke_index.overlaps_text(bare_ut):
+                            overlap_found = True
+                            break
+                if overlap_found:
+                    candidate_slot += step
+                    continue
             if leakage_guard is not None:
                 # Preflight ALL user turns + formatted Evidence + raw evidence + canaries against B-12 evals
                 probe_msgs: list[dict[str, Any]] = [{"role": "user", "content": ut} for ut in user_turns]
@@ -6108,9 +6132,10 @@ def generate_deterministic_seed(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     enable_leakage_guard: bool = True,
     leakage_guard: LeakageGuard | None = None,
+    evals_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Generate ``n`` 100% sandbox-executed, schema-valid, zero-leakage baseline trajectories offline."""
-    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard)
+    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard, evals_root=evals_root)
     blueprints = generate_blueprints(
         n,
         seed=seed,
@@ -6445,6 +6470,7 @@ def run_vertex_teacher_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
     enable_leakage_guard: bool = True,
     leakage_guard: LeakageGuard | None = None,
+    evals_root: str | Path | None = None,
     client: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Run live Gemini teacher trajectories grounded in real ``CapriSandbox`` execution.
@@ -6461,7 +6487,7 @@ def run_vertex_teacher_loop(
 
         client = genai.Client(vertexai=True, project=project, location=location)
 
-    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard)
+    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard, evals_root=evals_root)
     blueprints = generate_blueprints(
         count,
         seed=seed,
@@ -6819,6 +6845,7 @@ def run_open_teacher_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
     enable_leakage_guard: bool = True,
     leakage_guard: LeakageGuard | None = None,
+    evals_root: str | Path | None = None,
     http_client: Any | None = None,
     pool_profile: str = "default",
 ) -> list[dict[str, Any]]:
@@ -6844,7 +6871,7 @@ def run_open_teacher_loop(
     if resolved_api_key:
         headers["Authorization"] = f"Bearer {resolved_api_key}"
 
-    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard)
+    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard, evals_root=evals_root)
     smoke_index = SmokeOverlapIndex(exclude_jsonl or ())
 
     # Mandatory fail-closed index verification (Gate A2 Fix #6)
@@ -7717,9 +7744,10 @@ def export_grpo_prompts(
     use_fixed_full: bool = False,
     enable_leakage_guard: bool = True,
     leakage_guard: LeakageGuard | None = None,
+    evals_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Export ``count`` GRPO prompt records with verifier metadata to ``out_path``."""
-    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard)
+    guard = _resolve_leakage_guard(enable_leakage_guard, leakage_guard, evals_root=evals_root)
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -7947,6 +7975,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="default",
         help="Entity/path/phrasing pool profile ('default' for v1 parity, 'stage_b3' for fresh Stage B3 scenarios).",
     )
+    parser.add_argument(
+        "--evals-root",
+        type=str,
+        default=None,
+        help="Explicit path to B-12 evals root for LeakageGuard (defaults to CAPRI_EVALS_ROOT or ~/Projects/B-12/evals).",
+    )
     return parser
 
 
@@ -8046,6 +8080,7 @@ def main(argv: list[str] | None = None) -> int:
             stats_out=args.stats_out,
             resume=not args.no_resume,
             enable_leakage_guard=enable_guard,
+            evals_root=args.evals_root,
             pool_profile=args.pool_profile,
         )
         run_status = "COMPLETED"

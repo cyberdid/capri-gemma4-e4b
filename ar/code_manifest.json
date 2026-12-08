@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "22bf803e7ab6f40c637e68d797fd7c141da709aa",
+  "git_commit": "b393f65cfde7c6810e03f9a481de2fb73eb5fdcd",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -21,15 +21,15 @@
     "ar/build_code_manifest.py": "d802202b20d98c24671563c8e895c8d862da2d45b7d494c87bbf84f490473e6d",
     "scripts/run_stage_C.sh": "682099553c5001afec98b6e785edb9f136e9869f453b8e04fbd2e1bc5840a209",
     "scripts/run_vertex.sh": "6aff4a9293b8fc701b10dddb080e257fba5286da23edf1048a6c74d5e29d2316",
-    "vertex/entrypoint.py": "51a6c4fb8bd150133958d44202e828f8f8e54cec4f08bc7b0f61cca25bdd8da2",
-    "vertex/launcher.py": "1ddafed44839a2b8b17d8a27e82c31587dcbb7308c2ff2c0b46662c2ac691531",
+    "vertex/entrypoint.py": "341429256df18a8c0a89b88d39998f8786446ef73a17477156fcade89a384915",
+    "vertex/launcher.py": "34031c79b63b94132cc812d2a6c8bf8ac989d3c51c2ec9c2bb0da157b3f46582",
     "train/train_sft_qlora.py": "9622021d2b09af01d1516ab1cdfc2f87af607d94b5f45522e00a6477f36c078e",
     "train/stage_c_driver.py": "67a96b5a8a2c651df6ec73d7eb642defbd1453d0ef60f659bf3e082f32dc6909",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
     "src/capri_ft/prompts.py": "3ceb08bb49532d9547456cd85a0c5a38cc6a1080ede761109ccf7155482cd201",
     "src/capri_ft/teacher_gates.py": "0790a9208d725020e574370c43c05bc3788367c01836deebb5ea4b91fc82fe12",
-    "src/capri_ft/validate.py": "52256d4be007eb78fcf1e7d61f738f448c65bf95b70f7e228d8a685fff41d8f7",
-    "src/capri_ft/leakage.py": "55c5c6ffb697c4240eacb1f09a5f2c8eb14f6790db2d991adebb8fd0fbd2055b",
+    "src/capri_ft/validate.py": "2096a20ebfae453cb404636d65c9a6ca8e5e99818aa7e4ab246ba2e908708b11",
+    "src/capri_ft/leakage.py": "b12e6021f13addba2ab814de4847ef12be99acd98d47d6163ce583df67d66775",
     "contracts/b12_tools.json": "913687efeece22478deeef9ce34f48fde30116e23c2980912c7cd5b05f9e9d76",
     "contracts/b12_runtime_strings.json": "f62376b2082d99eebe8b5d9e90db0173121ec872a368027377737ca5518bfa40",
     "contracts/b12_system_prompt.txt": "4d496346311032b11b0d8713416e25f9045f3382086c45088573490964e65624",
@@ -39,5 +39,5 @@
     "manifests/stage_B_v2_manifest.json": "ca16ce8372b85ef9bf7fbfb37f8e9f662b58a294fbf1c49eef10ada9301ac268",
     "manifests/open_pools_r2_manifest.json": "c225d2e949673b315e3588f12219aeddb52f04ec26db648dc20899ce6a848778"
   },
-  "generated_utc": "2026-12-08T08:39:33Z"
+  "generated_utc": "2026-12-08T09:14:13Z"
 }
