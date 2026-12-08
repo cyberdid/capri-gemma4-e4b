@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "21280fde4839d4d168b9d537760a8deadf82a8e7",
+  "git_commit": "aaf755f5db81f74a3634427f3d30f5103aa49c95",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -39,5 +39,5 @@
     "manifests/stage_B_v2_manifest.json": "ca16ce8372b85ef9bf7fbfb37f8e9f662b58a294fbf1c49eef10ada9301ac268",
     "manifests/open_pools_r2_manifest.json": "c225d2e949673b315e3588f12219aeddb52f04ec26db648dc20899ce6a848778"
   },
-  "generated_utc": "2026-12-08T17:37:04Z"
+  "generated_utc": "2026-12-08T18:30:00Z"
 }
