@@ -2057,6 +2057,10 @@ def provision_and_verify_synth_assets(
     }
 
 
+# gemma4:26b cold load on A100 takes ~105 s (llama-server start) before the first token; 180 s probe timed out live.
+OLLAMA_PROBE_TIMEOUT_SEC = 900
+
+
 def ensure_ollama_server(
     work_dir: Path,
     *,
@@ -2213,7 +2217,7 @@ def ensure_ollama_server(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(probe_req, timeout=180) as resp:
+        with urllib.request.urlopen(probe_req, timeout=OLLAMA_PROBE_TIMEOUT_SEC) as resp:
             _ = resp.read()
         with urllib.request.urlopen(f"{base_http}/api/ps", timeout=15) as resp:
             ps_payload = json.loads(resp.read().decode("utf-8"))

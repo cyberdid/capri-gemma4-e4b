@@ -1573,3 +1573,9 @@ def test_gcloud_write_json_uri_exists_and_delegates(monkeypatch):
     monkeypatch.setattr(L, "_write_heartbeat_json", lambda uri, payload: calls.append((uri, payload)))
     L.gcloud_write_json_uri("gs://capri-vertex-0673870453/capri-gemma4-e4b/data/stage_B3/runs/x/run_summary.json", {"status": "DONE"})
     assert calls and calls[0][1] == {"status": "DONE"}
+
+
+def test_ollama_probe_timeout_covers_cold_load():
+    """Regression: live A100 cold load of gemma4:26b takes ~105 s; a 180 s probe timed out on every shard."""
+    import vertex.entrypoint as E
+    assert E.OLLAMA_PROBE_TIMEOUT_SEC >= 600
