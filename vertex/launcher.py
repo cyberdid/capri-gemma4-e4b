@@ -1472,7 +1472,9 @@ def run_stage_b3_synth_orchestrator(
     reg = registry or SubmissionRegistry()
     creator = create_fn or (lambda spec: gcloud_create_custom_job(spec, registry=reg))
     describer = describe_fn or (lambda h: gcloud_describe_custom_job(h, project=project, registry=reg))
-    canceller = cancel_fn or (lambda h: gcloud_cancel_custom_job(h, project=project))
+    canceller = cancel_fn or (
+        lambda h: gcloud_cancel_custom_job(h, project=project, registry=reg, describe_fn=describer)
+    )
     status_reader = read_shard_status_fn or (lambda sid: gcloud_read_json_uri(f"{b3_gcs}/shards/{sid}/shard_status.json"))
     summary_writer = write_summary_fn or gcloud_write_json_uri
 
@@ -1512,6 +1514,7 @@ def run_stage_b3_synth_orchestrator(
             "handle": handle,
             "submitted_at": now,
             "running_seen": False,
+            "cancelling": False,
         }
         attempts_history.append(
             {
@@ -1534,11 +1537,14 @@ def run_stage_b3_synth_orchestrator(
 
         now = time.monotonic()
         if (now - round_start) > float(round_deadline_sec):
+            _wait_all_cancelled_terminal(
+                [shard_state[sid]["handle"] for sid in active_sids],
+                project=project,
+                registry=reg,
+                describe_fn=describer,
+                cancel_fn=canceller,
+            )
             for sid in active_sids:
-                try:
-                    canceller(shard_state[sid]["handle"])
-                except Exception:
-                    pass
                 shard_state[sid]["status"] = "FAILED"
                 final_shards[sid] = {
                     "status": "TIMEOUT",
@@ -1560,42 +1566,31 @@ def run_stage_b3_synth_orchestrator(
                 entry["running_seen"] = True
                 continue
 
-            if vstate in _PENDING_STATES:
-                if (now - float(entry["submitted_at"])) >= float(pending_timeout_sec):
-                    try:
-                        canceller(handle)
-                    except Exception:
-                        pass
-                    retries_used = int(entry["attempt_num"]) - 1
-                    if retries_used < int(max_preemptions):
-                        _submit_shard(
-                            sid,
-                            attempt_num=int(entry["attempt_num"]) + 1,
-                            region_idx=int(entry["region_idx"]) + 1,
-                        )
-                    else:
-                        entry["status"] = "FAILED"
-                        final_shards[sid] = {
-                            "status": "FAILED",
-                            "reason": "pending_timeout_exhausted",
-                            "shard_id": sid,
-                            "run_id": eff_run_id,
-                            "request_id": spec["request_id"],
-                            "attempts": int(entry["attempt_num"]),
-                        }
+            if vstate in _PENDING_STATES or vstate == "JOB_STATE_CANCELLING":
+                if entry["cancelling"]:
+                    # Wait until old job is confirmed terminal before launching any replacement!
+                    continue
+                if vstate in _PENDING_STATES and (now - float(entry["submitted_at"])) >= float(pending_timeout_sec):
+                    # Fail-loudly if cancel fails (never swallow TypeError/API errors or start duplicate jobs!)
+                    canceller(handle)
+                    entry["cancelling"] = True
                 continue
 
             if vstate in _TERMINAL_STATES:
-                sh_st = status_reader(sid)
-                ok_st, reason_st = _validate_completed_synth_shard_status(
-                    sh_st,
-                    shard_id=sid,
-                    run_id=eff_run_id,
-                    expected_request_id=spec["request_id"],
-                    expected_image_digest=expected_image_digest,
-                    expected_teacher_digest=STAGE_B3_TEACHER_DIGEST,
+                sh_st = None if entry["cancelling"] else status_reader(sid)
+                ok_st, reason_st = (
+                    (False, "pending_timeout_cancelled")
+                    if entry["cancelling"]
+                    else _validate_completed_synth_shard_status(
+                        sh_st,
+                        shard_id=sid,
+                        run_id=eff_run_id,
+                        expected_request_id=spec["request_id"],
+                        expected_image_digest=expected_image_digest,
+                        expected_teacher_digest=STAGE_B3_TEACHER_DIGEST,
+                    )
                 )
-                if vstate == "JOB_STATE_SUCCEEDED" and ok_st and isinstance(sh_st, dict):
+                if vstate == "JOB_STATE_SUCCEEDED" and not entry["cancelling"] and ok_st and isinstance(sh_st, dict):
                     entry["status"] = "DONE"
                     final_shards[sid] = {
                         "status": "OK",

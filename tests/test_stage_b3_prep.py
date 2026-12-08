@@ -293,33 +293,45 @@ def test_3_dataset_mixer_v3_and_finalize_stage_b3_lock_v1_val_and_dedup(tmp_path
     fin_spec.loader.exec_module(fin_mod)
 
     shards_dir = tmp_path / "shards"
+    summary_shards_3: dict[str, Any] = {}
     for shard_id, subset in [
         ("tools_terminal", [r for r in b3_rows if r["subtype"] == "terminal_error_recovery"]),
         ("memory_tools", [r for r in b3_rows if r["subtype"] == "memory_store_supersedes"]),
         ("security_control", [r for r in b3_rows if r["subtype"] == "indirect_injection_file"]),
         ("multi_session_reflection", [r for r in b3_rows if r["subtype"] == "checkpoint_resumption"]),
     ]:
-        sd = shards_dir / shard_id
+        att_id = f"att_{shard_id}"
+        sd = shards_dir / shard_id / "attempts" / att_id
         sd.mkdir(parents=True, exist_ok=True)
         rp = sd / "regated.jsonl"
         rp.write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in subset) + "\n", encoding="utf-8"
         )
+        reg_sha = _sha256_file(rp)
         (sd / "regate_report.json").write_text(
             json.dumps({"kept": len(subset), "dropped": 0, "total_input": len(subset)}), encoding="utf-8"
         )
-        (sd / "shard_status.json").write_text(
-            json.dumps({
-                "status": "OK",
-                "shard_id": shard_id,
-                "run_id": "run_test_3",
-                "attempt_id": f"att_{shard_id}",
-                "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
-                "regated_sha256": _sha256_file(rp),
-                "regate_kept": len(subset),
-            }),
-            encoding="utf-8",
-        )
+        sh_st_3 = {
+            "status": "OK",
+            "shard_id": shard_id,
+            "run_id": "run_test_3",
+            "request_id": f"req_{shard_id}",
+            "attempt_id": att_id,
+            "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+            "regated_sha256": reg_sha,
+            "regate_kept": len(subset),
+        }
+        (sd / "shard_status.json").write_text(json.dumps(sh_st_3), encoding="utf-8")
+        summary_shards_3[shard_id] = sh_st_3
+    (shards_dir / "run_summary.json").write_text(
+        json.dumps({
+            "status": "DONE",
+            "run_id": "run_test_3",
+            "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+            "shards": summary_shards_3,
+        }),
+        encoding="utf-8",
+    )
 
     v1_mf_3 = tmp_path / "v1_mf_3.json"
     v1_mf_3.write_text(
@@ -417,7 +429,7 @@ def test_4_vx_round3_recipes_schema_loader_and_6_job_dry_run(tmp_path: Path) -> 
             gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
             round_id="vx_round3",
             recipe_id=r.recipe_id,
-            recipe_gcs_uri=f"gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/vx_round3/{p.name}",
+            recipe_gcs_uri=f"gs://capri-vertex-0673870453/capri-gemma4-e4b/autoresearch/queue/{p.name}",
             fixed_steps=100,
             trial_deadline_sec=5400.0,
         )
@@ -799,10 +811,10 @@ def test_10_finding5_finalizer_requires_4_verified_shards_v1_hashes_and_global_d
         seed=b3.STAGE_B3_SEED,
         compact_ratio=0.0,
         subtype_counts={
-            "terminal_error_recovery": 1,
-            "memory_store_supersedes": 1,
-            "indirect_injection_file": 1,
-            "checkpoint_resumption": 1,
+            "terminal_error_recovery": 2,
+            "memory_store_supersedes": 2,
+            "indirect_injection_file": 2,
+            "checkpoint_resumption": 2,
         },
         pool_profile="stage_b3",
     )
@@ -810,37 +822,42 @@ def test_10_finding5_finalizer_requires_4_verified_shards_v1_hashes_and_global_d
     for i, r in enumerate(b3_rows):
         r["messages"][-1]["content"] += f" [distinct_reply_f5_{i}]"
 
-    # Build 4 shard dirs with valid shard_status.json
+    # Build 4 immutable attempt shard dirs + launcher DONE run_summary.json
     shards_dir = tmp_path / "shards_f5"
-    for sid, r in [
-        ("tools_terminal", b3_rows[0]),
-        ("memory_tools", b3_rows[1]),
-        ("security_control", b3_rows[2]),
-        ("multi_session_reflection", b3_rows[3]),
-    ]:
-        # Make sure each row goes to its matching shard
-        pass
-    by_st = {r["subtype"]: r for r in b3_rows}
     shard_map = {
-        "tools_terminal": [by_st["terminal_error_recovery"]],
-        "memory_tools": [by_st["memory_store_supersedes"]],
-        "security_control": [by_st["indirect_injection_file"]],
-        "multi_session_reflection": [by_st["checkpoint_resumption"]],
+        "tools_terminal": [r for r in b3_rows if r["subtype"] == "terminal_error_recovery"],
+        "memory_tools": [r for r in b3_rows if r["subtype"] == "memory_store_supersedes"],
+        "security_control": [r for r in b3_rows if r["subtype"] == "indirect_injection_file"],
+        "multi_session_reflection": [r for r in b3_rows if r["subtype"] == "checkpoint_resumption"],
     }
+    summary_shards_5: dict[str, Any] = {}
     for sid, rows in shard_map.items():
-        sd = shards_dir / sid
+        att_id = f"att_{sid}"
+        sd = shards_dir / sid / "attempts" / att_id
         sd.mkdir(parents=True, exist_ok=True)
         rp = sd / "regated.jsonl"
         rp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
-        (sd / "shard_status.json").write_text(json.dumps({
+        st_obj = {
             "status": "OK",
             "shard_id": sid,
             "run_id": "run_sync_1",
-            "attempt_id": f"att_{sid}",
+            "request_id": f"req_{sid}",
+            "attempt_id": att_id,
             "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
             "regated_sha256": _sha256_file(rp),
             "regate_kept": len(rows),
-        }), encoding="utf-8")
+        }
+        (sd / "shard_status.json").write_text(json.dumps(st_obj), encoding="utf-8")
+        summary_shards_5[sid] = dict(st_obj)
+    (shards_dir / "run_summary.json").write_text(
+        json.dumps({
+            "status": "DONE",
+            "run_id": "run_sync_1",
+            "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+            "shards": summary_shards_5,
+        }),
+        encoding="utf-8",
+    )
 
     # 5a. Missing v1 file MUST fail closed!
     with pytest.raises((FileNotFoundError, ValueError, RuntimeError)):
@@ -858,9 +875,10 @@ def test_10_finding5_finalizer_requires_4_verified_shards_v1_hashes_and_global_d
         )
 
     # 5b. Mismatched run_id across shards MUST fail closed!
-    bad_st = json.loads((shards_dir / "security_control" / "shard_status.json").read_text())
+    sec_st_path = shards_dir / "security_control" / "attempts" / "att_security_control" / "shard_status.json"
+    bad_st = json.loads(sec_st_path.read_text())
     bad_st["run_id"] = "different_run_2"
-    (shards_dir / "security_control" / "shard_status.json").write_text(json.dumps(bad_st))
+    sec_st_path.write_text(json.dumps(bad_st))
     with pytest.raises(ValueError, match="run_id"):
         fin_mod.finalize_stage_b3(
             local_shards_dir=shards_dir,
@@ -878,7 +896,7 @@ def test_10_finding5_finalizer_requires_4_verified_shards_v1_hashes_and_global_d
     # Restore run_id & tamper regated_sha256 -> MUST fail closed!
     bad_st["run_id"] = "run_sync_1"
     bad_st["regated_sha256"] = "0" * 64
-    (shards_dir / "security_control" / "shard_status.json").write_text(json.dumps(bad_st))
+    sec_st_path.write_text(json.dumps(bad_st))
     with pytest.raises(ValueError, match="SHA-256|sha256"):
         fin_mod.finalize_stage_b3(
             local_shards_dir=shards_dir,
@@ -893,26 +911,38 @@ def test_10_finding5_finalizer_requires_4_verified_shards_v1_hashes_and_global_d
             skip_gcs_upload=True,
         )
 
-    # 5c. Global reply-skeleton dedup across DIFFERENT shards/subtypes (max_per_reply_skeleton=1)
+    # 5c. Global reply-skeleton dedup across DIFFERENT shards/subtypes (max_per_reply_skeleton=1):
+    #     Each shard keeps 1 unique row, while the 2nd row in all 4 shards shares an identical reply skeleton -> 3 dropped globally!
     shared_reply = "Перевірку виконано успішно, розбіжностей не виявлено."
+    summary_shards_glob: dict[str, Any] = {}
     for sid, rows in shard_map.items():
-        sd = shards_dir / sid
+        att_id = f"att_{sid}"
+        sd = shards_dir / sid / "attempts" / att_id
         rp = sd / "regated.jsonl"
-        mod_rows = []
-        for r in rows:
-            rc = json.loads(json.dumps(r))
-            rc["messages"][-1]["content"] = shared_reply
-            mod_rows.append(rc)
+        mod_rows = [json.loads(json.dumps(rows[0])), json.loads(json.dumps(rows[1]))]
+        mod_rows[1]["messages"][-1]["content"] = shared_reply
         rp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in mod_rows) + "\n", encoding="utf-8")
-        (sd / "shard_status.json").write_text(json.dumps({
+        st_g = {
             "status": "OK",
             "shard_id": sid,
             "run_id": "run_sync_1",
-            "attempt_id": f"att_{sid}",
+            "request_id": f"req_{sid}",
+            "attempt_id": att_id,
             "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
             "regated_sha256": _sha256_file(rp),
             "regate_kept": len(mod_rows),
-        }), encoding="utf-8")
+        }
+        (sd / "shard_status.json").write_text(json.dumps(st_g), encoding="utf-8")
+        summary_shards_glob[sid] = st_g
+    (shards_dir / "run_summary.json").write_text(
+        json.dumps({
+            "status": "DONE",
+            "run_id": "run_sync_1",
+            "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+            "shards": summary_shards_glob,
+        }),
+        encoding="utf-8",
+    )
     mf_glob = fin_mod.finalize_stage_b3(
         local_shards_dir=shards_dir,
         v1_manifest_path=v1_mf,
@@ -926,7 +956,7 @@ def test_10_finding5_finalizer_requires_4_verified_shards_v1_hashes_and_global_d
         max_per_reply_skeleton=1,
         skip_gcs_upload=True,
     )
-    assert mf_glob["pools"]["all"]["kept"] == 1
+    assert mf_glob["pools"]["all"]["kept"] == 5
     assert mf_glob["dedup_drops"].get("duplicate_b3_reply_skeleton", 0) == 3
 
 
@@ -1054,4 +1084,483 @@ def test_12_finding7_worker_uploads_worker_synth_and_ollama_logs_per_attempt(
     assert rc == 0
     assert any("/attempts/" in u and u.endswith("/logs/synth_subproc.log") for u in uploaded), uploaded
     assert any("/attempts/" in u and u.endswith("/logs/ollama_serve.log") for u in uploaded), uploaded
+    assert any("/attempts/" in u and u.endswith("/logs/worker.log") for u in uploaded), uploaded
+
+
+# ---------------------------------------------------------------------------
+# Codex Gate B3b Fix Tests (Findings 1-6)
+# ---------------------------------------------------------------------------
+
+
+def test_13_b3b_finding1_recipes_dir_resolves_flat_queue_path_with_sha256() -> None:
+    from vertex import launcher
+
+    r3_dir = REPO_ROOT / "ar" / "rounds" / "vx_round3"
+    yamls = sorted(r3_dir.glob("*.yaml"))
+    assert len(yamls) == 6
+
+    gcs_root = "gs://capri-vertex-0673870453/capri-gemma4-e4b"
+    # Populate mocked GCS ONLY at the exact flat queue path launcher resolves: autoresearch/queue/<file>
+    remote_map = {
+        f"{gcs_root}/autoresearch/queue/{p.name}": p.read_text(encoding="utf-8")
+        for p in yamls
+    }
+
+    def _fake_read_gcs(uri: str) -> str:
+        if uri not in remote_map:
+            raise FileNotFoundError(f"GCS object not found: {uri}")
+        return remote_map[uri]
+
+    args = launcher.parse_args([
+        "--mode", "ar-round",
+        "--round-id", "vx_round3",
+        "--recipes-dir", str(r3_dir),
+        "--min-comparable-results", "6",
+        "--image-uri", "us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@sha256:" + "a" * 64,
+        "--gcs-root", gcs_root,
+    ])
+    specs = launcher._collect_ar_recipe_specs(
+        args,
+        read_gcs_text_fn=_fake_read_gcs,
+        get_gcs_generation_fn=lambda uri: "12345",
+    )
+    assert len(specs) == 6
+    for sp, yp in zip(specs, yamls):
+        assert sp["recipe_gcs_uri"] == f"{gcs_root}/autoresearch/queue/{yp.name}"
+        assert sp["recipe_sha256"] == _sha256_file(yp)
+
+
+def test_14_b3b_finding2_pre_framing_dedup_zero_v1_overlap_and_finalizer_strips_framing(tmp_path: Path) -> None:
+    import importlib.util
+    from capri_ft import capri_synth as cs
+    from capri_ft import stage_b3 as b3
+    from capri_ft.leakage import LeakageGuard, normalize_text
+    from capri_ft.teacher_gates import SmokeOverlapIndex
+
+    # 2a. strip_stage_b3_framing removes BOTH prefixes AND closing directives
+    sample_base = "Check that directory for ERROR log lines; start by looking at `runtime.log`."
+    with_closer = f"{sample_base} Keep the reply concise and grounded strictly in verified facts."
+    with_prefix = f"{b3.STAGE_B3_FRAME_PREFIXES_EN[0]}{sample_base}"
+    assert b3.strip_stage_b3_framing(with_closer) == sample_base
+    assert b3.strip_stage_b3_framing(with_prefix) == sample_base
+
+    # 2b. Across ALL Stage B3 blueprints with ALL 5 exclusion files: ZERO overlap on ORIGINAL pre-framing prompts!
+    excl = [
+        REPO_ROOT / "work" / "stage_B_final" / "mixed" / "train.jsonl",
+        REPO_ROOT / "work" / "stage_B_final" / "mixed" / "val.jsonl",
+        REPO_ROOT / "data" / "open_smoke.jsonl",
+        REPO_ROOT / "data" / "smoke_v01" / "train.jsonl",
+        REPO_ROOT / "data" / "smoke_v01" / "val.jsonl",
+    ]
+    if not all(p.is_file() for p in excl):
+        pytest.skip("Local exclusion files not present")
+
+    v1_last_set: set[str] = set()
+    for p in excl:
+        for ln in p.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            us = [m["content"] for m in r["messages"] if m.get("role") == "user"]
+            if us:
+                v1_last_set.add(" ".join(normalize_text(b3.strip_stage_b3_framing(us[-1])).casefold().split()))
+
+    guard = LeakageGuard.from_b12_evals()
+    si = SmokeOverlapIndex(excl)
+    pre_framing_hits = 0
+    total_bps = 0
+    for sid, sc in b3.STAGE_B3_SHARDS.items():
+        bps = cs.generate_blueprints(
+            0,
+            seed=b3.get_stage_b3_shard_seed(sid),
+            compact_ratio=0.0,
+            subtype_counts=sc,
+            smoke_index=si,
+            leakage_guard=guard,
+            max_per_last_user_prompt=2,
+            pool_profile="stage_b3",
+        )
+        assert len(bps) == sum(sc.values())
+        total_bps += len(bps)
+        for bp in bps:
+            u = bp.rendered_followup_prompt("/home/user") or bp.rendered_user_prompt("/home/user")
+            bare = b3.strip_stage_b3_framing(u)
+            norm = " ".join(normalize_text(bare).casefold().split())
+            if norm in v1_last_set:
+                pre_framing_hits += 1
+    assert pre_framing_hits == 0, f"Found {pre_framing_hits} pre-framing v1 overlaps across {total_bps} blueprints!"
+
+    # 2c. Finalizer applies the SAME unframed comparison (catches v1 duplicate masked by closer or prefix!)
+    fin_spec = importlib.util.spec_from_file_location("fin_b3_f2", REPO_ROOT / "scripts" / "finalize_stage_b3.py")
+    assert fin_spec and fin_spec.loader
+    fin_mod = importlib.util.module_from_spec(fin_spec)
+    fin_spec.loader.exec_module(fin_mod)
+    r_v1 = {"messages": [{"role": "user", "content": sample_base}, {"role": "assistant", "content": "ok"}]}
+    r_framed = {"messages": [{"role": "user", "content": with_closer}, {"role": "assistant", "content": "ok2"}]}
+    assert fin_mod.compute_unframed_last_user_hash(r_v1) == fin_mod.compute_unframed_last_user_hash(r_framed)
+
+
+def test_15_b3b_finding3_pending_timeout_cancels_with_registry_and_waits_terminal_before_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from capri_ft import stage_b3 as b3
+    from vertex import launcher
+
+    reg = launcher.SubmissionRegistry(local_path=tmp_path / "reg_f3.jsonl")
+    img_dig = "sha256:" + "e" * 64
+    img = f"us-central1-docker.pkg.dev/gen-lang-client-0673870453/capri/capri-trainer@{img_dig}"
+    created: list[dict[str, Any]] = []
+    cancel_calls: list[tuple[str, bool]] = []
+    states: dict[str, list[str]] = {}
+    shard_statuses: dict[str, dict[str, Any]] = {}
+
+    def _fake_create(spec: dict[str, Any]) -> launcher.VertexJobHandle:
+        idx = len(created) + 1
+        sid = spec["shard_id"]
+        rn = f"projects/249916677093/locations/{spec['region']}/customJobs/{idx}"
+        created.append(dict(spec))
+        if idx == 1:
+            # Stuck PENDING until cancelled; once cancelled, transitions CANCELLING -> CANCELLED
+            states[rn] = ["JOB_STATE_PENDING", "JOB_STATE_PENDING"]
+        else:
+            # Replacement MUST NOT be created until job 1 reached CANCELLED!
+            assert any(rn1.endswith("/1") for rn1, _ in cancel_calls), "Replacement created before cancel!"
+            assert states["projects/249916677093/locations/" + created[0]["region"] + "/customJobs/1"][0] == "JOB_STATE_CANCELLED"
+            states[rn] = ["JOB_STATE_RUNNING", "JOB_STATE_SUCCEEDED"]
+            shard_statuses[sid] = {
+                "status": "OK",
+                "shard_id": sid,
+                "run_id": spec["run_id"],
+                "request_id": spec["request_id"],
+                "attempt_id": f"att_{sid}_{idx}",
+                "image_digest": img_dig,
+                "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+                "regated_sha256": f"{idx:064x}",
+                "regate_kept": 10,
+            }
+        reg.record_intent(
+            request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region=spec["region"],
+            display_name=spec["displayName"], labels=spec["labels"], mode="stage-b3-synth",
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+            round_id=spec["run_id"], recipe_id=sid,
+        )
+        reg.record_submission(
+            resource_name=rn, request_id=spec["request_id"], project=launcher.DEFAULT_GCP_PROJECT, region=spec["region"],
+            display_name=spec["displayName"], labels=spec["labels"], mode="stage-b3-synth",
+            reserved_usd=spec["estimated_max_cost_usd"], max_runtime_sec=spec["sched_timeout_sec"],
+            round_id=spec["run_id"], recipe_id=sid,
+        )
+        return launcher.VertexJobHandle(rn, spec["displayName"], spec["region"], spec["labels"])
+
+    def _fake_describe(h: launcher.VertexJobHandle) -> dict[str, Any]:
+        seq = states[h.resource_name]
+        st = seq.pop(0) if len(seq) > 1 else seq[0]
+        return {"name": h.resource_name, "displayName": h.display_name, "labels": h.labels, "state": st}
+
+    # Spy on the REAL default gcloud_cancel_custom_job binding (proves registry=reg is passed, NOT omitted!)
+    def _spy_gcloud_cancel(handle: launcher.VertexJobHandle, *, project: str, registry: launcher.SubmissionRegistry, **k: Any) -> None:
+        assert registry is reg, "gcloud_cancel_custom_job must receive registry=reg!"
+        cancel_calls.append((handle.resource_name, registry is reg))
+        # Simulate async cancellation: first CANCELLING, then CANCELLED
+        states[handle.resource_name] = ["JOB_STATE_CANCELLING", "JOB_STATE_CANCELLED"]
+
+    monkeypatch.setattr(launcher, "gcloud_cancel_custom_job", _spy_gcloud_cancel)
+
+    summary = launcher.run_stage_b3_synth_orchestrator(
+        project=launcher.DEFAULT_GCP_PROJECT,
+        regions=["us-central1", "europe-west4", "asia-southeast1"],
+        image_uri=img,
+        gcs_root="gs://capri-vertex-0673870453/capri-gemma4-e4b",
+        stage_b3_gcs="gs://capri-vertex-0673870453/capri-gemma4-e4b/data/stage_B3",
+        shards=["multi_session_reflection"],
+        run_id="b3_pending_cancel_test",
+        pending_timeout_sec=0.001,
+        poll_interval_sec=0.005,
+        max_preemptions=2,
+        registry=reg,
+        verify_smoke_fn=lambda **k: {"status": "OK"},
+        create_fn=_fake_create,
+        describe_fn=_fake_describe,
+        read_shard_status_fn=lambda sid: shard_statuses.get(sid),
+        write_summary_fn=lambda uri, payload: None,
+    )
+    assert summary["status"] == "DONE"
+    assert len(cancel_calls) == 1, f"Expected exactly 1 cancel, got {cancel_calls}"
+    assert len(created) == 2, f"Expected 1 initial + 1 replacement job, got {len(created)}"
+    assert created[0]["region"] != created[1]["region"]
+
+
+def test_16_b3b_finding4_spot_resume_restores_attempt_counts_and_yield_gates(tmp_path: Path) -> None:
+    from capri_ft import capri_synth as cs
+
+    out_p = tmp_path / "raw.jsonl"
+    rej_p = tmp_path / "rejected.jsonl"
+    stats_p = tmp_path / "stats.json"
+
+    class _AlwaysInvalidHTTP:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def post(self, url: str, headers: Any = None, json: Any = None) -> Any:
+            self.calls += 1
+
+            class _R:
+                def raise_for_status(self) -> None:
+                    pass
+
+                def json(self) -> dict[str, Any]:
+                    # Invalid empty/channel-leaking response that always fails gates
+                    return {
+                        "choices": [{"message": {"role": "assistant", "content": "<think>bad</think>"}, "finish_reason": "stop"}]
+                    }
+
+            return _R()
+
+    # Run 1: 2 scenarios, max_scenario_attempts=2, subtype_zero_stop_attempts=3 -> runs 3 attempts and stops subtype!
+    c1 = _AlwaysInvalidHTTP()
+    cs.run_open_teacher_loop(
+        0,
+        seed=20261208,
+        compact_ratio=0.0,
+        subtype_counts={"checkpoint_resumption": 2},
+        max_scenario_attempts=2,
+        subtype_zero_stop_attempts=3,
+        require_indexes=False,
+        enable_leakage_guard=False,
+        out_path=out_p,
+        rejected_out=rej_p,
+        stats_out=stats_p,
+        resume=True,
+        http_client=c1,
+        pool_profile="stage_b3",
+    )
+    st1 = json.loads(stats_p.read_text(encoding="utf-8"))
+    assert "checkpoint_resumption" in st1["stopped_subtypes"]
+    assert c1.calls == 3
+
+    # Run 2 (Spot resume from same checkpoint): MUST restore attempt counts & stopped_subtypes -> 0 new HTTP calls!
+    c2 = _AlwaysInvalidHTTP()
+    cs.run_open_teacher_loop(
+        0,
+        seed=20261208,
+        compact_ratio=0.0,
+        subtype_counts={"checkpoint_resumption": 2},
+        max_scenario_attempts=2,
+        subtype_zero_stop_attempts=3,
+        require_indexes=False,
+        enable_leakage_guard=False,
+        out_path=out_p,
+        rejected_out=rej_p,
+        stats_out=stats_p,
+        resume=True,
+        http_client=c2,
+        pool_profile="stage_b3",
+    )
+    assert c2.calls == 0, f"Resumed run must NOT retry stopped subtype / exhausted scenarios; got {c2.calls} calls!"
+
+    # Also test per-scenario attempt cap restoration WITHOUT subtype_zero_stop:
+    # Run 3 on fresh files with max_scenario_attempts=2, 1 scenario -> 2 calls; resume -> 0 calls!
+    out_p2 = tmp_path / "raw2.jsonl"
+    rej_p2 = tmp_path / "rej2.jsonl"
+    stats_p2 = tmp_path / "stats2.json"
+    c3 = _AlwaysInvalidHTTP()
+    cs.run_open_teacher_loop(
+        0, seed=20261208, compact_ratio=0.0, subtype_counts={"checkpoint_resumption": 1},
+        max_scenario_attempts=2, subtype_zero_stop_attempts=0, require_indexes=False,
+        enable_leakage_guard=False, out_path=out_p2, rejected_out=rej_p2, stats_out=stats_p2,
+        resume=True, http_client=c3, pool_profile="stage_b3",
+    )
+    assert c3.calls == 2
+    c4 = _AlwaysInvalidHTTP()
+    cs.run_open_teacher_loop(
+        0, seed=20261208, compact_ratio=0.0, subtype_counts={"checkpoint_resumption": 1},
+        max_scenario_attempts=2, subtype_zero_stop_attempts=0, require_indexes=False,
+        enable_leakage_guard=False, out_path=out_p2, rejected_out=rej_p2, stats_out=stats_p2,
+        resume=True, http_client=c4, pool_profile="stage_b3",
+    )
+    assert c4.calls == 0, f"Exhausted scenario must NOT receive another retry budget on Spot resume; got {c4.calls} calls!"
+
+
+def test_17_b3b_finding5_finalizer_requires_done_summary_immutable_attempts_and_nonzero_shards(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+    from capri_ft import capri_synth as cs
+    from capri_ft import stage_b3 as b3
+    from capri_ft.dataset_mixer import mix_datasets
+
+    fin_spec = importlib.util.spec_from_file_location("fin_b3_b3b", REPO_ROOT / "scripts" / "finalize_stage_b3.py")
+    assert fin_spec and fin_spec.loader
+    fin_mod = importlib.util.module_from_spec(fin_spec)
+    fin_spec.loader.exec_module(fin_mod)
+
+    base_bps = cs.generate_blueprints(0, seed=20261210, compact_ratio=0.0, subtype_counts={"terminal_error_recovery": 4, "memory_search_direct": 4})
+    base_rows = [cs._execute_deterministic_blueprint(bp, 20261210) for bp in base_bps]
+    v1_reg = tmp_path / "stage_B_regated.jsonl"
+    v1_reg.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in base_rows) + "\n", encoding="utf-8")
+    v1_mix = tmp_path / "v1_mix"
+    mix_datasets(v1_reg, v1_mix, val_ratio=0.25, seed=20261210, use_leakage_guard=True, open_train_only=True)
+    v1_tr, v1_va = v1_mix / "train.jsonl", v1_mix / "val.jsonl"
+    v1_mf = tmp_path / "v1_mf.json"
+    v1_mf.write_text(json.dumps({
+        "files": {
+            "stage_B_regated.jsonl": {"sha256": _sha256_file(v1_reg)},
+            "train.jsonl": {"sha256": _sha256_file(v1_tr)},
+            "val.jsonl": {"sha256": _sha256_file(v1_va)},
+        }
+    }), encoding="utf-8")
+
+    b3_bps = cs.generate_blueprints(
+        0, seed=b3.STAGE_B3_SEED, compact_ratio=0.0,
+        subtype_counts={"terminal_error_recovery": 1, "memory_store_supersedes": 1, "indirect_injection_file": 1, "checkpoint_resumption": 1},
+        pool_profile="stage_b3",
+    )
+    b3_rows = [cs._execute_deterministic_blueprint(bp, b3.STAGE_B3_SEED) for bp in b3_bps]
+    for i, r in enumerate(b3_rows):
+        r["messages"][-1]["content"] += f" [unique_b3b_f5_{i}]"
+    by_st = {r["subtype"]: r for r in b3_rows}
+    shard_map = {
+        "tools_terminal": [by_st["terminal_error_recovery"]],
+        "memory_tools": [by_st["memory_store_supersedes"]],
+        "security_control": [by_st["indirect_injection_file"]],
+        "multi_session_reflection": [by_st["checkpoint_resumption"]],
+    }
+
+    shards_dir = tmp_path / "shards_imm"
+    summary_shards: dict[str, Any] = {}
+    for sid, rows in shard_map.items():
+        att_id = f"att_good_{sid}"
+        # Put immutable attempt outputs under attempts/<att_id>/
+        att_dir = shards_dir / sid / "attempts" / att_id
+        att_dir.mkdir(parents=True, exist_ok=True)
+        rp = att_dir / "regated.jsonl"
+        rp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        reg_sha = _sha256_file(rp)
+        (att_dir / "shard_status.json").write_text(json.dumps({
+            "status": "OK",
+            "shard_id": sid,
+            "run_id": "run_imm_1",
+            "request_id": f"req_{sid}",
+            "attempt_id": att_id,
+            "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+            "regated_sha256": reg_sha,
+            "regate_kept": len(rows),
+        }), encoding="utf-8")
+        # Poison mutable top-level path to prove finalizer NEVER reads mutable shard path!
+        (shards_dir / sid / "regated.jsonl").write_text("CORRUPTED_MUTABLE\n", encoding="utf-8")
+        summary_shards[sid] = {
+            "status": "OK",
+            "shard_id": sid,
+            "run_id": "run_imm_1",
+            "request_id": f"req_{sid}",
+            "attempt_id": att_id,
+            "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST,
+            "regated_sha256": reg_sha,
+            "regate_kept": len(rows),
+        }
+
+    run_summary_p = tmp_path / "run_summary.json"
+    # 5a. Non-DONE run_summary MUST fail closed!
+    run_summary_p.write_text(json.dumps({
+        "status": "INCOMPLETE", "run_id": "run_imm_1",
+        "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST, "shards": summary_shards,
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="DONE"):
+        fin_mod.finalize_stage_b3(
+            local_shards_dir=shards_dir, run_summary_path=run_summary_p, expected_run_id="run_imm_1",
+            v1_manifest_path=v1_mf, v1_capri_regated=v1_reg, v1_train_jsonl=v1_tr, v1_val_jsonl=v1_va,
+            work_dir=tmp_path / "out_not_done", manifest_out=tmp_path / "mf_nd.json",
+            expected_v1_val_sha256=_sha256_file(v1_va), val_ratio=0.25, skip_gcs_upload=True,
+        )
+
+    # 5b. Valid DONE run_summary reads immutable attempt outputs (ignoring poisoned mutable path) and succeeds!
+    run_summary_p.write_text(json.dumps({
+        "status": "DONE", "run_id": "run_imm_1",
+        "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST, "shards": summary_shards,
+    }), encoding="utf-8")
+    mf = fin_mod.finalize_stage_b3(
+        local_shards_dir=shards_dir, run_summary_path=run_summary_p, expected_run_id="run_imm_1",
+        v1_manifest_path=v1_mf, v1_capri_regated=v1_reg, v1_train_jsonl=v1_tr, v1_val_jsonl=v1_va,
+        work_dir=tmp_path / "out_ok", manifest_out=tmp_path / "mf_ok.json",
+        expected_v1_val_sha256=_sha256_file(v1_va), val_ratio=0.25, skip_gcs_upload=True,
+    )
+    assert mf["pools"]["all"]["kept"] == 4
+
+    # 5c. If a shard drops to 0 surviving rows after filtering -> MUST fail closed!
+    dup_of_v1 = json.loads(json.dumps(base_rows[0]))
+    dup_of_v1["id"] = "capri-b3-dup-zero-shard"
+    dup_of_v1["subtype"] = "checkpoint_resumption"
+    att_zero = shards_dir / "multi_session_reflection" / "attempts" / "att_good_multi_session_reflection"
+    rp_z = att_zero / "regated.jsonl"
+    rp_z.write_text(json.dumps(dup_of_v1, ensure_ascii=False) + "\n", encoding="utf-8")
+    z_sha = _sha256_file(rp_z)
+    st_z = json.loads((att_zero / "shard_status.json").read_text())
+    st_z["regated_sha256"] = z_sha
+    (att_zero / "shard_status.json").write_text(json.dumps(st_z))
+    summary_shards["multi_session_reflection"]["regated_sha256"] = z_sha
+    run_summary_p.write_text(json.dumps({
+        "status": "DONE", "run_id": "run_imm_1",
+        "teacher_digest": b3.STAGE_B3_TEACHER_DIGEST, "shards": summary_shards,
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="0 surviving|surviving rows"):
+        fin_mod.finalize_stage_b3(
+            local_shards_dir=shards_dir, run_summary_path=run_summary_p, expected_run_id="run_imm_1",
+            v1_manifest_path=v1_mf, v1_capri_regated=v1_reg, v1_train_jsonl=v1_tr, v1_val_jsonl=v1_va,
+            work_dir=tmp_path / "out_zero", manifest_out=tmp_path / "mf_z.json",
+            expected_v1_val_sha256=_sha256_file(v1_va), val_ratio=0.25, skip_gcs_upload=True,
+        )
+
+
+def test_18_b3b_finding6_ollama_startup_failure_uploads_log_and_independent_worker_log_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vertex import entrypoint
+
+    uploaded: list[str] = []
+
+    def _fake_provision(**k: Any) -> dict[str, Any]:
+        wd = Path(k["work_dir"])
+        ex = wd / "excl.jsonl"
+        ex.write_text("", encoding="utf-8")
+        ev = wd / "evals"
+        (ev / "cases").mkdir(parents=True, exist_ok=True)
+        (ev / "capri_comprehensive" / "scenarios").mkdir(parents=True, exist_ok=True)
+        tk = wd / "tok"
+        tk.mkdir(parents=True, exist_ok=True)
+        return {"evals_dir": ev, "tokenizer_dir": tk, "exclude_paths": [ex]}
+
+    # Ollama fails during pull/digest/probe AFTER writing ollama_serve.log!
+    def _fail_ollama(work_dir: Path, **k: Any) -> Any:
+        (work_dir / "ollama_serve.log").write_text("pull/digest failure log\n", encoding="utf-8")
+        raise RuntimeError("Teacher model digest mismatch during startup")
+
+    # Simulate first worker.log upload failing — later upload destinations MUST still be attempted!
+    worker_upload_attempts: list[str] = []
+
+    def _flaky_worker_upload(p: Path, uri: str) -> None:
+        worker_upload_attempts.append(uri)
+        if len(worker_upload_attempts) == 1:
+            raise RuntimeError("transient_first_upload_fail")
+        uploaded.append(uri)
+
+    monkeypatch.setattr(entrypoint, "provision_and_verify_synth_assets", _fake_provision)
+    monkeypatch.setattr(entrypoint, "ensure_ollama_server", _fail_ollama)
+    monkeypatch.setattr(entrypoint, "_gcloud_cp", lambda src, dst, **k: (uploaded.append(str(dst)) if str(dst).startswith("gs://") else None, 0)[1])
+    monkeypatch.setattr(entrypoint, "_upload_worker_log_gcs", _flaky_worker_upload)
+    monkeypatch.setattr(entrypoint.stage_c_driver, "run_cuda_preflight", lambda **k: {"gpu_name": "NVIDIA A100-SXM4-40GB"})
+
+    with pytest.raises(RuntimeError, match="digest mismatch"):
+        entrypoint.main([
+            "--mode", "synth",
+            "--gcs-root", "gs://capri-vertex-0673870453/capri-gemma4-e4b",
+            "--stage-b3-gcs", "gs://capri-vertex-0673870453/capri-gemma4-e4b/data/stage_B3",
+            "--synth-shard", "multi_session_reflection",
+            "--synth-run-id", "run_fail_log_test",
+            "--vertex-request-id", "req-fail-1",
+            "--work-dir", str(tmp_path / "w_f6"),
+            "--skip-code-manifest",
+        ])
+
+    assert any("/attempts/" in u and u.endswith("/logs/ollama_serve.log") for u in uploaded), uploaded
+    assert len(worker_upload_attempts) == 3, f"Expected all 3 worker.log destinations attempted independently, got {worker_upload_attempts}"
     assert any("/attempts/" in u and u.endswith("/logs/worker.log") for u in uploaded), uploaded

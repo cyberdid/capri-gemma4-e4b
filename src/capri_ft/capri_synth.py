@@ -4882,17 +4882,48 @@ def generate_blueprints(
             bp = builders[pillar](p_idx, rng, variant, sys_prompt)
             assert bp.subtype == st_name, f"Expected subtype {st_name}, got {bp.subtype}"
             if prof == "stage_b3":
-                from capri_ft.stage_b3 import localize_stage_b3_blueprint_prompts, strip_stage_b3_frame_prefix
+                from capri_ft.stage_b3 import localize_stage_b3_blueprint_prompts, strip_stage_b3_framing
 
                 if bp.scenario_id.startswith("capri-") and not bp.scenario_id.startswith("capri-b3-"):
                     bp.scenario_id = "capri-b3-" + bp.scenario_id[len("capri-") :]
                 elif not bp.scenario_id.startswith("capri-b3-"):
                     bp.scenario_id = f"capri-b3-{bp.scenario_id}"
-                localize_stage_b3_blueprint_prompts(bp, candidate_slot)
             else:
-                strip_stage_b3_frame_prefix = None  # type: ignore[assignment]
+                localize_stage_b3_blueprint_prompts = None  # type: ignore[assignment]
+                strip_stage_b3_framing = None  # type: ignore[assignment]
             if attach_runtime_context:
                 _attach_b12_runtime_context(bp, rng)
+
+            # Check ORIGINAL pre-framing rendered user turns against smoke_index BEFORE any framing!
+            orig_hist = bp.rendered_history_messages(DEFAULT_VIRTUAL_HOME)
+            orig_u = bp.rendered_user_prompt(DEFAULT_VIRTUAL_HOME)
+            orig_f = bp.rendered_followup_prompt(DEFAULT_VIRTUAL_HOME)
+            orig_user_turns = [
+                str(m.get("content", ""))
+                for m in orig_hist
+                if isinstance(m, dict) and m.get("role") == "user"
+            ] + [orig_u]
+            if orig_f is not None:
+                orig_user_turns.append(orig_f)
+
+            if smoke_index is not None:
+                orig_overlap = False
+                for ut in orig_user_turns:
+                    if smoke_index.overlaps_text(ut):
+                        orig_overlap = True
+                        break
+                    if strip_stage_b3_framing is not None:
+                        bare_ut = strip_stage_b3_framing(ut)
+                        if bare_ut != ut and smoke_index.overlaps_text(bare_ut):
+                            orig_overlap = True
+                            break
+                if orig_overlap:
+                    candidate_slot += step
+                    continue
+
+            if localize_stage_b3_blueprint_prompts is not None:
+                localize_stage_b3_blueprint_prompts(bp, candidate_slot)
+
             rendered_hist = bp.rendered_history_messages(DEFAULT_VIRTUAL_HOME)
             rendered_u = bp.rendered_user_prompt(DEFAULT_VIRTUAL_HOME)
             rendered_f = bp.rendered_followup_prompt(DEFAULT_VIRTUAL_HOME)
@@ -4924,8 +4955,8 @@ def generate_blueprints(
                     if smoke_index.overlaps_text(ut):
                         overlap_found = True
                         break
-                    if strip_stage_b3_frame_prefix is not None:
-                        bare_ut = strip_stage_b3_frame_prefix(ut)
+                    if strip_stage_b3_framing is not None:
+                        bare_ut = strip_stage_b3_framing(ut)
                         if bare_ut != ut and smoke_index.overlaps_text(bare_ut):
                             overlap_found = True
                             break
@@ -7018,6 +7049,7 @@ def run_open_teacher_loop(
     rejection_examples: dict[str, list[str]] = {}
     per_subtype_stats: dict[str, dict[str, Any]] = {}
     runtime_line_counts: Counter[str] = Counter()
+    scenario_attempts_used: dict[str, int] = {}
 
     def _ensure_st(st: str) -> dict[str, Any]:
         if st not in per_subtype_stats:
@@ -7203,6 +7235,100 @@ def run_open_teacher_loop(
             _check_auto_stops_locked(st)
             _flush_stats_locked("RUNNING")
 
+    # Restore per-scenario attempt counts AND yield-gate state from checkpoint on Spot resume!
+    if resume:
+        # 1. Restore accepted attempt counts from resumed trajectories
+        for rec in trajectories:
+            rid = str(rec.get("id") or "").strip()
+            if not rid or rid not in bp_by_id:
+                continue
+            st_name = str(rec.get("subtype") or bp_by_id[rid].subtype)
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+            try:
+                att_used = max(1, int(meta.get("attempts_used") or 1))
+            except (TypeError, ValueError):
+                att_used = 1
+            scenario_attempts_used[rid] = max(scenario_attempts_used.get(rid, 0), att_used)
+            stats_scenarios_attempted += 1
+            stats_total_attempts += att_used
+            stats_accepted += 1
+            if att_used == 1:
+                stats_first_try_accepted += 1
+            st_entry = _ensure_st(st_name)
+            st_entry["scenarios_attempted"] += 1
+            st_entry["total_attempts"] += att_used
+            st_entry["accepted"] += 1
+            if att_used == 1:
+                st_entry["first_try_accepted"] += 1
+            st_entry["rejected_attempts"] += max(0, att_used - 1)
+
+        # 2. Restore rejected attempts per (scenario_id, attempt) from checkpointed rejected.jsonl
+        if rejected_path is not None and rejected_path.is_file():
+            seen_rej_pairs: set[tuple[str, int]] = set()
+            rej_by_sid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for raw_rln in rejected_path.read_text(encoding="utf-8").splitlines():
+                s_rln = raw_rln.strip()
+                if not s_rln:
+                    continue
+                try:
+                    robj = json.loads(s_rln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(robj, dict):
+                    continue
+                rid = str(robj.get("id") or "").strip()
+                if not rid or rid not in bp_by_id:
+                    continue
+                try:
+                    r_att = int(robj.get("attempt") or 0)
+                except (TypeError, ValueError):
+                    r_att = 0
+                if r_att <= 0:
+                    continue
+                pair = (rid, r_att)
+                if pair in seen_rej_pairs:
+                    continue
+                seen_rej_pairs.add(pair)
+                rej_by_sid[rid].append(robj)
+
+            for rid, r_list in rej_by_sid.items():
+                if rid in seen_ids:
+                    # Already accounted for in accepted attempts_used above; avoid double counting
+                    continue
+                st_name = bp_by_id[rid].subtype
+                max_att = max(int(item.get("attempt") or 0) for item in r_list)
+                n_rej = len(r_list)
+                scenario_attempts_used[rid] = max(scenario_attempts_used.get(rid, 0), max_att, n_rej)
+                stats_scenarios_attempted += 1
+                stats_total_attempts += n_rej
+                st_entry = _ensure_st(st_name)
+                st_entry["scenarios_attempted"] += 1
+                st_entry["total_attempts"] += n_rej
+                st_entry["rejected_attempts"] += n_rej
+                for item in r_list:
+                    for r in item.get("reasons") or []:
+                        cat = _categorize_rejection_reason(str(r))
+                        rejection_reasons[cat] += 1
+                        st_entry["reasons"][cat] += 1
+
+        # 3. Restore prior stopped_subtypes / global stop reason from checkpointed stats.json if present
+        if stats_out is not None and Path(stats_out).is_file():
+            try:
+                prev_st = json.loads(Path(stats_out).read_text(encoding="utf-8"))
+                if isinstance(prev_st, dict):
+                    for s_name in prev_st.get("stopped_subtypes") or []:
+                        if isinstance(s_name, str) and s_name:
+                            stopped_subtypes.add(s_name)
+                    if prev_st.get("status") == "FAILED" and prev_st.get("auto_stop_reason"):
+                        auto_stop_reason = str(prev_st["auto_stop_reason"])
+                        global_stop_event.set()
+            except Exception:
+                pass
+
+        # 4. Re-evaluate yield / zero-stop gates on restored totals BEFORE issuing any new teacher call
+        for st_name in list(per_subtype_stats.keys()):
+            _check_auto_stops_locked(st_name)
+
     def _run_one(bp: ScenarioBlueprint) -> None:
         nonlocal stats_scenarios_attempted, stats_total_attempts, stats_first_try_accepted
         nonlocal stats_resumed, stats_collisions, stats_accepted, auto_stop_reason
@@ -7212,6 +7338,10 @@ def run_open_teacher_loop(
             if bp.subtype in stopped_subtypes:
                 return
             if bp.scenario_id in seen_ids:
+                stats_resumed += 1
+                return
+            prior_att = scenario_attempts_used.get(bp.scenario_id, 0)
+            if prior_att >= attempts_cap:
                 stats_resumed += 1
                 return
             if bp.scenario_id in in_flight_ids:
@@ -7224,11 +7354,12 @@ def run_open_teacher_loop(
                 global_stop_event.set()
                 return
             in_flight_ids.add(bp.scenario_id)
-            stats_scenarios_attempted += 1
-            _ensure_st(bp.subtype)["scenarios_attempted"] += 1
+            if prior_att == 0:
+                stats_scenarios_attempted += 1
+                _ensure_st(bp.subtype)["scenarios_attempted"] += 1
 
         try:
-            for attempt_idx in range(1, attempts_cap + 1):
+            for attempt_idx in range(prior_att + 1, attempts_cap + 1):
                 with lock:
                     if global_stop_event.is_set() or bp.subtype in stopped_subtypes:
                         return
@@ -7240,6 +7371,7 @@ def run_open_teacher_loop(
                         return
                     stats_total_attempts += 1
                     _ensure_st(bp.subtype)["total_attempts"] += 1
+                    scenario_attempts_used[bp.scenario_id] = attempt_idx
 
                 partial_messages: list[dict[str, Any]] = []
                 partial_tools: list[dict[str, Any]] = []

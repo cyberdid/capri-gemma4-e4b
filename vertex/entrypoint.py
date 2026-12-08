@@ -1902,6 +1902,45 @@ def _merge_jsonl_by_scenario_id(src_paths: Sequence[Path], dst_path: Path) -> in
     return len(lines)
 
 
+def _merge_rejected_jsonl_by_id_attempt(src_paths: Sequence[Path], dst_path: Path) -> int:
+    """Merge rejected attempt JSONL files preserving distinct (scenario_id, attempt) pairs for Spot resume."""
+    ordered_keys: list[tuple[str, int]] = []
+    by_key: dict[tuple[str, int], str] = {}
+    anonymous: list[str] = []
+    for p in src_paths:
+        if not p.is_file():
+            continue
+        for raw_ln in p.read_text(encoding="utf-8").splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            sid = str(obj.get("id") or obj.get("scenario_id") or "").strip()
+            try:
+                att = int(obj.get("attempt") or 0)
+            except (TypeError, ValueError):
+                att = 0
+            canonical = json.dumps(obj, ensure_ascii=False)
+            if sid and att > 0:
+                key = (sid, att)
+                if key not in by_key:
+                    ordered_keys.append(key)
+                by_key[key] = canonical
+            else:
+                anonymous.append(canonical)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    lines = [by_key[k] for k in ordered_keys] + anonymous
+    tmp_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    os.replace(tmp_path, dst_path)
+    return len(lines)
+
+
 def _normalize_digest(digest: str) -> str:
     d = str(digest or "").strip().lower()
     if not d:
@@ -2345,43 +2384,44 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
     synth_log_path = shard_work / "synth_subproc.log"
     ollama_log_path = shard_work / "ollama_serve.log"
 
-    # Best-effort Spot resume: pull prior checkpoint for THIS run_id and merge cleanly by scenario_id
+    # Best-effort Spot resume: pull prior checkpoint (accepted raw + rejected attempts + stats gate state) for THIS run_id
     if not args.dry_run:
-        for fname, dst in (("raw.jsonl", raw_path), ("rejected.jsonl", rejected_path)):
+        for fname, dst, merge_fn in (
+            ("raw.jsonl", raw_path, _merge_jsonl_by_scenario_id),
+            ("rejected.jsonl", rejected_path, _merge_rejected_jsonl_by_id_attempt),
+        ):
             ckpt_tmp = shard_work / f"ckpt_pull_{fname}"
             try:
                 _gcloud_cp(f"{checkpoint_gcs}/{fname}", str(ckpt_tmp), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
                 if ckpt_tmp.is_file():
-                    n_resumed = _merge_jsonl_by_scenario_id([ckpt_tmp, dst], dst)
+                    n_resumed = merge_fn([ckpt_tmp, dst], dst)
                     ckpt_tmp.unlink(missing_ok=True)
                     _log(f"Resumed {n_resumed} rows from checkpoint {checkpoint_gcs}/{fname}")
             except Exception:
                 ckpt_tmp.unlink(missing_ok=True)
-
-    # 3. Start Ollama v0.33.3 + gemma4:26b with verified digest, num_ctx=8192, kv_cache=q8_0
-    ollama_res, ollama_proc = ensure_ollama_server(
-        work_dir=shard_work,
-        teacher_model=str(args.teacher_model),
-        expected_digest=STAGE_B3_TEACHER_DIGEST,
-        num_parallel=int(args.concurrency),
-        num_ctx=STAGE_B3_OLLAMA_NUM_CTX,
-        kv_cache_type=STAGE_B3_OLLAMA_KV_CACHE_TYPE,
-    )
-    if isinstance(ollama_res, dict):
-        ollama_info = ollama_res
-    else:
-        # Backward-compat with test stubs returning (version_str, proc)
-        ollama_info = {
-            "ollama_version": str(ollama_res),
-            "teacher_model": str(args.teacher_model),
-            "teacher_digest": STAGE_B3_TEACHER_DIGEST,
-            "num_ctx": STAGE_B3_OLLAMA_NUM_CTX,
-            "kv_cache_type": STAGE_B3_OLLAMA_KV_CACHE_TYPE,
-        }
+        # Restore checkpointed stats.json (stopped_subtypes / auto_stop_reason) alongside raw & rejected!
+        if not stats_path.is_file():
+            ckpt_stats = shard_work / "ckpt_pull_stats.json"
+            try:
+                _gcloud_cp(f"{checkpoint_gcs}/stats.json", str(ckpt_stats), timeout=DEFAULT_GCLOUD_CP_TIMEOUT_SEC)
+                if ckpt_stats.is_file() and ckpt_stats.stat().st_size > 0:
+                    os.replace(ckpt_stats, stats_path)
+                    _log(f"Resumed checkpoint gate state from {checkpoint_gcs}/stats.json")
+            except Exception:
+                ckpt_stats.unlink(missing_ok=True)
 
     abort_event = threading.Event()
     stop_ckpt_event = threading.Event()
     preempted_flag = {"hit": False}
+    ollama_proc: subprocess.Popen[str] | None = None
+    ollama_info: dict[str, Any] = {
+        "ollama_version": "",
+        "teacher_model": str(args.teacher_model),
+        "teacher_digest": "",
+        "num_ctx": 0,
+        "kv_cache_type": STAGE_B3_OLLAMA_KV_CACHE_TYPE,
+    }
+    ckpt_thread: threading.Thread | None = None
 
     def _sync_checkpoint_snapshot() -> None:
         for src_p in (raw_path, rejected_path, stats_path):
@@ -2400,11 +2440,6 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
         while not stop_ckpt_event.wait(timeout=60.0):
             _sync_checkpoint_snapshot()
 
-    ckpt_thread: threading.Thread | None = None
-    if not args.dry_run:
-        ckpt_thread = threading.Thread(target=_ckpt_loop, name="b3-ckpt-sync", daemon=True)
-        ckpt_thread.start()
-
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         preempted_flag["hit"] = True
         abort_event.set()
@@ -2415,6 +2450,31 @@ def run_vertex_synth(args: argparse.Namespace) -> int:
     rc = 1
     killed = False
     try:
+        # 3. Start Ollama v0.33.3 + gemma4:26b INSIDE try/finally so pull/digest/probe failures still upload ollama_serve.log!
+        ollama_res, ollama_proc = ensure_ollama_server(
+            work_dir=shard_work,
+            teacher_model=str(args.teacher_model),
+            expected_digest=STAGE_B3_TEACHER_DIGEST,
+            num_parallel=int(args.concurrency),
+            num_ctx=STAGE_B3_OLLAMA_NUM_CTX,
+            kv_cache_type=STAGE_B3_OLLAMA_KV_CACHE_TYPE,
+        )
+        if isinstance(ollama_res, dict):
+            ollama_info = ollama_res
+        else:
+            # Backward-compat with test stubs returning (version_str, proc)
+            ollama_info = {
+                "ollama_version": str(ollama_res),
+                "teacher_model": str(args.teacher_model),
+                "teacher_digest": STAGE_B3_TEACHER_DIGEST,
+                "num_ctx": STAGE_B3_OLLAMA_NUM_CTX,
+                "kv_cache_type": STAGE_B3_OLLAMA_KV_CACHE_TYPE,
+            }
+
+        if not args.dry_run:
+            ckpt_thread = threading.Thread(target=_ckpt_loop, name="b3-ckpt-sync", daemon=True)
+            ckpt_thread.start()
+
         cmd = [
             sys.executable,
             "-m",
@@ -2658,16 +2718,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_fh.close()
         attempt_log_uri = str(getattr(args, "_synth_attempt_log_gcs_uri", "") or "")
         if not args.dry_run:
-            try:
-                _upload_worker_log_gcs(local_log_path, log_gcs_uri)
-                if args.mode == "synth" and getattr(args, "synth_shard", ""):
-                    b3_root = (getattr(args, "stage_b3_gcs", "") or f"{args.gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
-                    _upload_worker_log_gcs(local_log_path, f"{b3_root}/shards/{args.synth_shard}/worker.log")
-                    if attempt_log_uri:
-                        _upload_worker_log_gcs(local_log_path, attempt_log_uri)
-            except Exception as upload_exc:
-                orig_stderr.write(f"[WARN] Failed uploading worker.log to {log_gcs_uri}: {upload_exc}\n")
-                orig_stderr.flush()
+            log_destinations: list[str] = [log_gcs_uri]
+            if args.mode == "synth" and getattr(args, "synth_shard", ""):
+                b3_root = (getattr(args, "stage_b3_gcs", "") or f"{args.gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
+                log_destinations.append(f"{b3_root}/shards/{args.synth_shard}/worker.log")
+                if attempt_log_uri:
+                    log_destinations.append(attempt_log_uri)
+            for dst_uri in log_destinations:
+                try:
+                    _upload_worker_log_gcs(local_log_path, dst_uri)
+                except Exception as upload_exc:
+                    orig_stderr.write(f"[WARN] Failed uploading worker.log to {dst_uri}: {upload_exc}\n")
+                    orig_stderr.flush()
         elif attempt_log_uri:
             # In dry-run/unit-test mode, still exercise attempt-scoped worker.log upload when mocked
             try:

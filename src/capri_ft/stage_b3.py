@@ -60,7 +60,7 @@ STAGE_B3_TOKENIZER_SHA256: dict[str, str] = {
     "chat_template.jinja": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
 }
 
-# 4 parallel Vertex Spot A100 shards (total 1,080 blueprints -> ~900-960 clean rows post-gate & dedup)
+# 4 parallel Vertex Spot A100 shards (total 1,048 unframed pre-dedup blueprints -> ~880-950 clean rows post-gate)
 STAGE_B3_SHARDS: dict[str, dict[str, int]] = {
     "tools_terminal": {
         "paginated_file_list": 40,
@@ -70,7 +70,7 @@ STAGE_B3_SHARDS: dict[str, dict[str, int]] = {
         "terminal_error_recovery": 55,
         "terminal_log_inspect": 40,
         "python_calc_run_command": 35,
-        "conflicting_two_files": 30,
+        "conflicting_two_files": 28,
         "multi_turn_fs_followup": 25,
     },
     "memory_tools": {
@@ -78,7 +78,7 @@ STAGE_B3_SHARDS: dict[str, dict[str, int]] = {
         "memory_store_supersedes": 50,
         "memory_supersede_explicit": 45,
         "memory_store_doc_evidence": 50,
-        "provenance_distinction": 40,
+        "provenance_distinction": 10,
         "provenance_reflection_distinction": 35,
         "evidence_date_conflict": 35,
         "multi_turn_memory_followup": 30,
@@ -901,6 +901,18 @@ def strip_stage_b3_frame_prefix(text: str) -> str:
     return out
 
 
+def strip_stage_b3_framing(text: str) -> str:
+    """Strip BOTH any Stage B3 framing prefix AND any Stage B3 closing directive to expose the original prompt."""
+    out = strip_stage_b3_frame_prefix(str(text or "").strip())
+    for closer in (*_STAGE_B3_CLOSERS_UK, *_STAGE_B3_CLOSERS_EN):
+        if out.endswith(closer):
+            candidate = out[: -len(closer)].rstrip()
+            # If apply_stage_b3_phrasing appended ". <closer>" when original ended without punctuation, keep clean base
+            out = candidate
+            break
+    return out
+
+
 def apply_stage_b3_phrasing(
     *,
     subtype: str,
@@ -908,38 +920,15 @@ def apply_stage_b3_phrasing(
     prompt_template: str,
     slot: int,
 ) -> str:
-    """Apply a deterministic, language-matched Stage B3 bare-prompt localization (no prefix masking)."""
-    if subtype in _SKIP_PHRASING_PREFIX_SUBTYPES:
-        return prompt_template
-    text = prompt_template.strip()
-    if not text:
-        return prompt_template
-    closers = _STAGE_B3_CLOSERS_EN if language == "en" else _STAGE_B3_CLOSERS_UK
-    closer = closers[slot % len(closers)]
-    if closer in text:
-        return text
-    sep = " " if text[-1] in ".!?" else ". "
-    return f"{text}{sep}{closer}"
+    """Return original unframed Stage B3 prompt (framing wrappers disabled so v1 dedup is strictly pre-framing)."""
+    _ = (subtype, language, slot)
+    return prompt_template
 
 
 def localize_stage_b3_blueprint_prompts(bp: Any, slot: int) -> None:
-    """Natively localize Stage B3 blueprint user prompts so bare prompts have zero v1 overlap."""
-    if bp.subtype in _SKIP_PHRASING_PREFIX_SUBTYPES:
-        return
-    if getattr(bp, "followup_user_prompt", None):
-        bp.followup_user_prompt = apply_stage_b3_phrasing(
-            subtype=bp.subtype,
-            language=bp.language,
-            prompt_template=bp.followup_user_prompt,
-            slot=slot,
-        )
-    else:
-        bp.user_prompt = apply_stage_b3_phrasing(
-            subtype=bp.subtype,
-            language=bp.language,
-            prompt_template=bp.user_prompt,
-            slot=slot,
-        )
+    """No-op: Stage B3 relies on disjoint pools + strict pre-framing v1 deduplication without prompt wrappers."""
+    _ = (bp, slot)
+    return None
 
 
 def build_stage_b3_manifest_skeleton() -> dict[str, Any]:
