@@ -2181,21 +2181,29 @@ def gcloud_describe_custom_job(
         registry=registry,
         list_by_request_id_fn=list_by_request_id_fn,
     )
-    res = subprocess.run(
-        [
-            "gcloud",
-            "ai",
-            "custom-jobs",
-            "describe",
-            handle.resource_name,
-            f"--project={project}",
-            f"--region={handle.region}",
-            "--format=json",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=DEFAULT_GCLOUD_TIMEOUT_SEC,
-    )
+    res = None
+    for _attempt in range(3):
+        try:
+            res = subprocess.run(
+                [
+                    "gcloud",
+                    "ai",
+                    "custom-jobs",
+                    "describe",
+                    handle.resource_name,
+                    f"--project={project}",
+                    f"--region={handle.region}",
+                    "--format=json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=DEFAULT_GCLOUD_TIMEOUT_SEC * (_attempt + 1),
+            )
+            break
+        except subprocess.TimeoutExpired:
+            # Live 2026-12-08: a single slow describe crashed the synth orchestrator; retry, then fail as RuntimeError.
+            if _attempt == 2:
+                raise RuntimeError(f"gcloud ai custom-jobs describe timed out 3x for {handle.resource_name}")
     if res.returncode != 0:
         raise RuntimeError(f"gcloud ai custom-jobs describe failed: {res.stderr.strip()}")
     payload = json.loads(res.stdout)

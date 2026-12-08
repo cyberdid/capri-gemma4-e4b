@@ -31,6 +31,7 @@ PINNED_PACKAGES: dict[str, str] = {
     "bitsandbytes": "0.50.2",
     "pyyaml": "6.0.4",
     "packaging": "26.4",
+    "httpx": "0.29.0",
 }
 
 

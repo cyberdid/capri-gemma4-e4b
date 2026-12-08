@@ -77,7 +77,8 @@ RUN /opt/capri-venv/bin/python -m pip install --no-cache-dir \
       "sentencepiece==0.2.3" \
       "bitsandbytes==0.50.2" \
       "pyyaml==6.0.4" \
-      "packaging==26.4"
+      "packaging==26.4" \
+      "httpx==0.29.0"
 
 # Verify pip dependency graph consistency + exact torch CUDA build string + pinned packages (no heredoc for Docker 20.10 / Cloud Build compatibility).
 # Allowlist ONLY the single unused PyTorch base-image system-site-packages conflict (`spin 0.18` vs pinned `click 8.5.1`); any other conflict fails the build.

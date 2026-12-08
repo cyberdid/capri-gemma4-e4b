@@ -1579,3 +1579,10 @@ def test_ollama_probe_timeout_covers_cold_load():
     """Regression: live A100 cold load of gemma4:26b takes ~105 s; a 180 s probe timed out on every shard."""
     import vertex.entrypoint as E
     assert E.OLLAMA_PROBE_TIMEOUT_SEC >= 600
+
+
+def test_image_pins_httpx_for_open_teacher():
+    """Regression: live synth failed with ModuleNotFoundError: httpx (capri_synth open-teacher client)."""
+    from pathlib import Path
+    df = (Path(__file__).resolve().parents[1] / "vertex" / "Dockerfile").read_text()
+    assert '"httpx==0.29.0"' in df
