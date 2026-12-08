@@ -367,9 +367,10 @@ def _load_full_mix_train_rows(
     train_jsonl: Path,
     recipe: AutoresearchRecipe,
     open_pools_dir: Path | None,
+    stage_b3_pools_dir: Path | None = None,
     seed: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Load full base train mix + recipe-specified open pools (fail-closed on missing pool/short count/foreign cap)."""
+    """Load full base train mix + recipe-specified open/Stage B3 pools (fail-closed on missing pool/short count/foreign cap)."""
     base_rows = _load_jsonl(train_jsonl)
     combined = list(base_rows)
     pool_counts: dict[str, int] = {}
@@ -392,6 +393,25 @@ def _load_full_mix_train_rows(
         if pool_name in FOREIGN_TOOL_POOLS or any(bool(r.get("foreign_tools")) for r in selected):
             foreign_count += len(selected)
 
+    stage_b3_pool = getattr(recipe.data, "stage_b3_pool", None)
+    stage_b3_rows_count = 0
+    if stage_b3_pool:
+        if stage_b3_pools_dir is None:
+            raise ValueError(
+                f"Recipe requests stage_b3_pool={stage_b3_pool!r}, but --stage-b3-pools-dir was not provided"
+            )
+        b3_path = Path(stage_b3_pools_dir) / f"stage_b3_{stage_b3_pool}.jsonl"
+        if not b3_path.is_file():
+            raise FileNotFoundError(f"Required Stage B3 pool file missing: {b3_path}")
+        b3_rows = _load_jsonl(b3_path)
+        if not b3_rows:
+            raise ValueError(f"Stage B3 pool file is empty: {b3_path}")
+        for r in b3_rows:
+            if not r.get("pool"):
+                r["pool"] = f"stage_b3_{stage_b3_pool}"
+        combined.extend(b3_rows)
+        stage_b3_rows_count = len(b3_rows)
+
     total_n = len(combined)
     foreign_share = (foreign_count / float(total_n)) if total_n > 0 else 0.0
     if foreign_share > MAX_FOREIGN_TOOL_SHARE + 1e-9:
@@ -406,6 +426,8 @@ def _load_full_mix_train_rows(
         "base_dataset": recipe.data.base_dataset,
         "base_train_rows": len(base_rows),
         "extra_pool_counts": pool_counts,
+        "stage_b3_pool": stage_b3_pool,
+        "stage_b3_rows": stage_b3_rows_count,
         "total_train_rows": total_n,
         "foreign_tool_rows": foreign_count,
         "foreign_tool_share": round(foreign_share, 6),
@@ -426,6 +448,7 @@ def run_dry_run_trial(
     dry_run_pred_mode: str = "reference",
     skip_code_manifest: bool = False,
     open_pools_dir: Path | None = None,
+    stage_b3_pools_dir: Path | None = None,
 ) -> dict[str, Any]:
     import torch
     from datasets import Dataset
@@ -445,6 +468,7 @@ def run_dry_run_trial(
             train_jsonl=train_jsonl,
             recipe=recipe,
             open_pools_dir=open_pools_dir,
+            stage_b3_pools_dir=stage_b3_pools_dir,
             seed=train_seed,
         )
         split_info = materialize_and_verify_eval_splits(
@@ -817,6 +841,7 @@ def run_gpu_trial(
     stop_file: Path | None = None,
     skip_code_manifest: bool = False,
     open_pools_dir: Path | None = None,
+    stage_b3_pools_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a full QLoRA L4 autoresearch trial with fixed step horizon and pinned HF snapshot."""
     import peft
@@ -850,6 +875,7 @@ def run_gpu_trial(
             train_jsonl=train_jsonl,
             recipe=recipe,
             open_pools_dir=open_pools_dir,
+            stage_b3_pools_dir=stage_b3_pools_dir,
             seed=train_seed,
         )
         split_info = materialize_and_verify_eval_splits(
@@ -1354,6 +1380,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional directory containing provenance-verified open pool JSONL files for full_mix recipes.",
     )
     parser.add_argument(
+        "--stage-b3-pools-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing finalized Stage B3 Capri pool JSONL files for vx_round3 recipes.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Run complete CPU dry-run on tiny synthetic CausalLM + real PEFT/Trainer/score v2.",
@@ -1388,6 +1420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run_pred_mode=args.dry_run_pred_mode,
             skip_code_manifest=args.skip_code_manifest,
             open_pools_dir=args.open_pools_dir,
+            stage_b3_pools_dir=args.stage_b3_pools_dir,
         )
     else:
         res = run_gpu_trial(
@@ -1408,6 +1441,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stop_file=args.stop_file,
             skip_code_manifest=args.skip_code_manifest,
             open_pools_dir=args.open_pools_dir,
+            stage_b3_pools_dir=args.stage_b3_pools_dir,
         )
     m = res.get("metrics") or {}
     print(

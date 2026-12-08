@@ -46,12 +46,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       gnupg \
       procps \
       python3-venv \
+      zstd \
     && curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
          | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg \
     && echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
          > /etc/apt/sources.list.d/google-cloud-sdk.list \
     && apt-get update && apt-get install -y --no-install-recommends google-cloud-cli \
     && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/ollama/ollama/releases/download/v0.33.3/ollama-linux-amd64.tar.zst" -o /tmp/ollama-linux-amd64.tar.zst \
+    && echo "c13cea8f3389db4145f8a6cb88d1747242a48639d7c13e3bda7c1ebdc6eebb2f  /tmp/ollama-linux-amd64.tar.zst" | sha256sum -c - \
+    && tar --zstd -xf /tmp/ollama-linux-amd64.tar.zst -C /usr/local \
+    && rm -f /tmp/ollama-linux-amd64.tar.zst \
+    && /usr/local/bin/ollama --version \
     && /usr/bin/python3 -c "import sys, torch; print('base_python:', sys.executable, 'torch:', torch.__version__, 'cuda:', torch.version.cuda)" \
     && /usr/bin/python3 -m venv --system-site-packages /opt/capri-venv
 

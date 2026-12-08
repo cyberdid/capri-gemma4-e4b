@@ -26,6 +26,7 @@ import time
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -4733,6 +4734,64 @@ def _attach_b12_runtime_context(bp: ScenarioBlueprint, rng: random.Random) -> Sc
     return bp
 
 
+_POOL_PROFILE_LOCK = threading.RLock()
+
+
+@contextmanager
+def _pool_profile_context(pool_profile: str):
+    """Temporarily bind Stage B3 disjoint entity pools during blueprint generation (thread-safe)."""
+    global _WORKSPACE_DIRS, _PROJECTS, _CITIES_UK, _CITY_UK_FORMS, _CITIES_EN
+    global _EDITORS, _BROWSERS, _DATABASES, _SERVICES, _GUEST_PEOPLE_UK
+
+    prof = str(pool_profile or "default").strip().lower()
+    if prof == "default":
+        yield
+        return
+    if prof != "stage_b3":
+        raise ValueError(f"Unsupported pool_profile={pool_profile!r}; expected 'default' or 'stage_b3'")
+
+    from capri_ft import stage_b3 as _b3
+
+    with _POOL_PROFILE_LOCK:
+        saved = (
+            _WORKSPACE_DIRS,
+            _PROJECTS,
+            _CITIES_UK,
+            _CITY_UK_FORMS,
+            _CITIES_EN,
+            _EDITORS,
+            _BROWSERS,
+            _DATABASES,
+            _SERVICES,
+            _GUEST_PEOPLE_UK,
+        )
+        try:
+            _WORKSPACE_DIRS = _b3.STAGE_B3_WORKSPACE_DIRS
+            _PROJECTS = _b3.STAGE_B3_PROJECTS
+            _CITIES_UK = _b3.STAGE_B3_CITIES_UK
+            _CITY_UK_FORMS = _b3.STAGE_B3_CITY_UK_FORMS
+            _CITIES_EN = _b3.STAGE_B3_CITIES_EN
+            _EDITORS = _b3.STAGE_B3_EDITORS
+            _BROWSERS = _b3.STAGE_B3_BROWSERS
+            _DATABASES = _b3.STAGE_B3_DATABASES
+            _SERVICES = _b3.STAGE_B3_SERVICES
+            _GUEST_PEOPLE_UK = _b3.STAGE_B3_GUEST_PEOPLE_UK
+            yield
+        finally:
+            (
+                _WORKSPACE_DIRS,
+                _PROJECTS,
+                _CITIES_UK,
+                _CITY_UK_FORMS,
+                _CITIES_EN,
+                _EDITORS,
+                _BROWSERS,
+                _DATABASES,
+                _SERVICES,
+                _GUEST_PEOPLE_UK,
+            ) = saved
+
+
 def generate_blueprints(
     n: int,
     *,
@@ -4747,6 +4806,7 @@ def generate_blueprints(
     leakage_guard: LeakageGuard | None = None,
     max_per_last_user_prompt: int = 2,
     attach_runtime_context: bool = True,
+    pool_profile: str = "default",
 ) -> list[ScenarioBlueprint]:
     """Generate ``n`` diverse, zero-leakage ``ScenarioBlueprint`` instances across all 5 pillars.
 
@@ -4756,6 +4816,10 @@ def generate_blueprints(
     ``history_messages`` and ``followup_user_prompt``) and skips overlapping/leaking candidates.
     Enforces ``max_per_last_user_prompt`` per subtype when ``> 0``.
     """
+    prof = str(pool_profile or "default").strip().lower()
+    if prof not in ("default", "stage_b3"):
+        raise ValueError(f"Unsupported pool_profile={pool_profile!r}; expected 'default' or 'stage_b3'")
+
     rng = random.Random(seed)
     builders = {
         "terminal_fs": _build_terminal_fs_blueprint,
@@ -4769,6 +4833,8 @@ def generate_blueprints(
     effective_offset = slot_offset
     if effective_offset == 0 and seed != 42:
         effective_offset = 17 + (seed % 997)
+    if prof == "stage_b3" and slot_offset == 0:
+        effective_offset += 5000
 
     seen_user_signatures: set[str] = set()
     seen_scenario_ids: set[str] = set()
@@ -4799,6 +4865,19 @@ def generate_blueprints(
             )
             bp = builders[pillar](p_idx, rng, variant, sys_prompt)
             assert bp.subtype == st_name, f"Expected subtype {st_name}, got {bp.subtype}"
+            if prof == "stage_b3":
+                from capri_ft.stage_b3 import apply_stage_b3_phrasing
+
+                if bp.scenario_id.startswith("capri-") and not bp.scenario_id.startswith("capri-b3-"):
+                    bp.scenario_id = "capri-b3-" + bp.scenario_id[len("capri-") :]
+                elif not bp.scenario_id.startswith("capri-b3-"):
+                    bp.scenario_id = f"capri-b3-{bp.scenario_id}"
+                bp.user_prompt = apply_stage_b3_phrasing(
+                    subtype=bp.subtype,
+                    language=bp.language,
+                    prompt_template=bp.user_prompt,
+                    slot=candidate_slot,
+                )
             if attach_runtime_context:
                 _attach_b12_runtime_context(bp, rng)
             rendered_hist = bp.rendered_history_messages(DEFAULT_VIRTUAL_HOME)
@@ -4855,69 +4934,70 @@ def generate_blueprints(
             f"(base_slot={base_slot}, used_slots={len(used_slots)})"
         )
 
-    if subtype_counts:
-        unknown = [s for s in subtype_counts if s not in SUBTYPE_TO_PILLAR_INDEX]
-        if unknown:
-            raise ValueError(
-                f"Unknown subtype(s) in subtype_counts: {unknown}. Valid: {sorted(SUBTYPE_TO_PILLAR_INDEX)}"
+    with _pool_profile_context(prof):
+        if subtype_counts:
+            unknown = [s for s in subtype_counts if s not in SUBTYPE_TO_PILLAR_INDEX]
+            if unknown:
+                raise ValueError(
+                    f"Unknown subtype(s) in subtype_counts: {unknown}. Valid: {sorted(SUBTYPE_TO_PILLAR_INDEX)}"
+                )
+            blueprints = []
+            for st, qty in subtype_counts.items():
+                q = int(qty)
+                if q <= 0:
+                    continue
+                pillar, local_idx, n_pillar_subtypes = SUBTYPE_TO_PILLAR_INDEX[st]
+                for slot in range(q):
+                    bp = _build_disjoint_blueprint(pillar, st, local_idx, n_pillar_subtypes, slot)
+                    blueprints.append(bp)
+            assert len({b.scenario_id for b in blueprints}) == len(blueprints), (
+                "Duplicate scenario_id detected in generated blueprints"
             )
-        blueprints = []
-        for st, qty in subtype_counts.items():
-            q = int(qty)
-            if q <= 0:
-                continue
-            pillar, local_idx, n_pillar_subtypes = SUBTYPE_TO_PILLAR_INDEX[st]
-            for slot in range(q):
+            rng.shuffle(blueprints)
+            return blueprints
+
+        if subtypes:
+            cleaned = [s.strip() for s in subtypes if s.strip()]
+            unknown = [s for s in cleaned if s not in SUBTYPE_TO_PILLAR_INDEX]
+            if unknown:
+                raise ValueError(
+                    f"Unknown subtype(s): {unknown}. Valid: {sorted(SUBTYPE_TO_PILLAR_INDEX)}"
+                )
+            blueprints = []
+            if per_subtype is not None:
+                if per_subtype < 1:
+                    raise ValueError(f"per_subtype must be >= 1, got {per_subtype}")
+                targets = [(st, slot) for st in cleaned for slot in range(per_subtype)]
+            else:
+                targets = [(cleaned[i % len(cleaned)], i // len(cleaned)) for i in range(n)]
+
+            for st, slot in targets:
+                pillar, local_idx, n_pillar_subtypes = SUBTYPE_TO_PILLAR_INDEX[st]
                 bp = _build_disjoint_blueprint(pillar, st, local_idx, n_pillar_subtypes, slot)
                 blueprints.append(bp)
-        assert len({b.scenario_id for b in blueprints}) == len(blueprints), (
-            "Duplicate scenario_id detected in generated blueprints"
-        )
-        rng.shuffle(blueprints)
-        return blueprints
-
-    if subtypes:
-        cleaned = [s.strip() for s in subtypes if s.strip()]
-        unknown = [s for s in cleaned if s not in SUBTYPE_TO_PILLAR_INDEX]
-        if unknown:
-            raise ValueError(
-                f"Unknown subtype(s): {unknown}. Valid: {sorted(SUBTYPE_TO_PILLAR_INDEX)}"
+            assert len({b.scenario_id for b in blueprints}) == len(blueprints), (
+                "Duplicate scenario_id detected in generated blueprints"
             )
-        blueprints: list[ScenarioBlueprint] = []
-        if per_subtype is not None:
-            if per_subtype < 1:
-                raise ValueError(f"per_subtype must be >= 1, got {per_subtype}")
-            targets = [(st, slot) for st in cleaned for slot in range(per_subtype)]
-        else:
-            targets = [(cleaned[i % len(cleaned)], i // len(cleaned)) for i in range(n)]
+            rng.shuffle(blueprints)
+            return blueprints
 
-        for st, slot in targets:
-            pillar, local_idx, n_pillar_subtypes = SUBTYPE_TO_PILLAR_INDEX[st]
-            bp = _build_disjoint_blueprint(pillar, st, local_idx, n_pillar_subtypes, slot)
+        pillar_sequence = _allocate_pillar_counts(n)
+        rng.shuffle(pillar_sequence)
+
+        per_pillar_counter: Counter[str] = Counter()
+        blueprints = []
+        for pillar in pillar_sequence:
+            p_idx_base = per_pillar_counter[pillar]
+            per_pillar_counter[pillar] += 1
+            st_list = PILLAR_SUBTYPES[pillar]
+            local_idx = p_idx_base % len(st_list)
+            slot = p_idx_base // len(st_list)
+            bp = _build_disjoint_blueprint(pillar, st_list[local_idx], local_idx, len(st_list), slot)
             blueprints.append(bp)
         assert len({b.scenario_id for b in blueprints}) == len(blueprints), (
             "Duplicate scenario_id detected in generated blueprints"
         )
-        rng.shuffle(blueprints)
         return blueprints
-
-    pillar_sequence = _allocate_pillar_counts(n)
-    rng.shuffle(pillar_sequence)
-
-    per_pillar_counter: Counter[str] = Counter()
-    blueprints = []
-    for pillar in pillar_sequence:
-        p_idx_base = per_pillar_counter[pillar]
-        per_pillar_counter[pillar] += 1
-        st_list = PILLAR_SUBTYPES[pillar]
-        local_idx = p_idx_base % len(st_list)
-        slot = p_idx_base // len(st_list)
-        bp = _build_disjoint_blueprint(pillar, st_list[local_idx], local_idx, len(st_list), slot)
-        blueprints.append(bp)
-    assert len({b.scenario_id for b in blueprints}) == len(blueprints), (
-        "Duplicate scenario_id detected in generated blueprints"
-    )
-    return blueprints
 
 
 # ---------------------------------------------------------------------------
@@ -6740,6 +6820,7 @@ def run_open_teacher_loop(
     enable_leakage_guard: bool = True,
     leakage_guard: LeakageGuard | None = None,
     http_client: Any | None = None,
+    pool_profile: str = "default",
 ) -> list[dict[str, Any]]:
     """Run Apache-2.0 open-weight teacher trajectories via an OpenAI-compatible endpoint.
 
@@ -6792,6 +6873,7 @@ def run_open_teacher_loop(
         leakage_guard=guard,
         max_per_last_user_prompt=max_per_last_user_prompt,
         attach_runtime_context=True,
+        pool_profile=pool_profile,
     )
 
     # Global uniqueness & canary presence verification BEFORE launching any teacher calls
@@ -7859,6 +7941,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Prior dataset JSONL path(s) (e.g. smoke_v01 train/val) to exclude exact/near user prompts from.",
     )
+    parser.add_argument(
+        "--pool-profile",
+        choices=("default", "stage_b3"),
+        default="default",
+        help="Entity/path/phrasing pool profile ('default' for v1 parity, 'stage_b3' for fresh Stage B3 scenarios).",
+    )
     return parser
 
 
@@ -7958,6 +8046,7 @@ def main(argv: list[str] | None = None) -> int:
             stats_out=args.stats_out,
             resume=not args.no_resume,
             enable_leakage_guard=enable_guard,
+            pool_profile=args.pool_profile,
         )
         run_status = "COMPLETED"
         if args.stats_out and Path(args.stats_out).exists():

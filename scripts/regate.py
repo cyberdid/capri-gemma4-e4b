@@ -49,22 +49,22 @@ def compute_quotas_order_fingerprint(
     subtypes: Sequence[str] | None = None,
     per_subtype: int | None = None,
     count: int = 0,
+    pool_profile: str = "default",
 ) -> str:
     """Hash ordered quota keys + generation settings so any key permutation or seed drift fails closed."""
     ordered_counts = [[str(k), int(v)] for k, v in (subtype_counts or {}).items()]
-    payload = json.dumps(
-        {
-            "seed": int(seed),
-            "compact_ratio": float(compact_ratio),
-            "max_per_last_user_prompt": int(max_per_last_user_prompt),
-            "ordered_subtype_counts": ordered_counts,
-            "subtypes": list(subtypes) if subtypes else None,
-            "per_subtype": int(per_subtype) if per_subtype is not None else None,
-            "count": int(count),
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    data: dict[str, Any] = {
+        "seed": int(seed),
+        "compact_ratio": float(compact_ratio),
+        "max_per_last_user_prompt": int(max_per_last_user_prompt),
+        "ordered_subtype_counts": ordered_counts,
+        "subtypes": list(subtypes) if subtypes else None,
+        "per_subtype": int(per_subtype) if per_subtype is not None else None,
+        "count": int(count),
+    }
+    if str(pool_profile or "default") != "default":
+        data["pool_profile"] = str(pool_profile)
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -77,6 +77,7 @@ def build_run_manifest(
     compact_ratio: float = 0.0,
     max_per_last_user_prompt: int = 2,
     excluded_scenario_ids: dict[str, str] | Sequence[str] = (),
+    pool_profile: str = "default",
 ) -> dict[str, Any]:
     """Generate a git-safe SHA-256 blueprint & index manifest for deterministic regate binding."""
     guard = LeakageGuard.from_b12_evals(Path(evals_root)) if Path(evals_root).exists() else None
@@ -90,6 +91,7 @@ def build_run_manifest(
         leakage_guard=guard,
         max_per_last_user_prompt=max_per_last_user_prompt,
         attach_runtime_context=True,
+        pool_profile=pool_profile,
     )
     if isinstance(excluded_scenario_ids, dict):
         excl_map = {str(k): str(v) for k, v in sorted(excluded_scenario_ids.items())}
@@ -114,12 +116,14 @@ def build_run_manifest(
         "seed": int(seed),
         "compact_ratio": float(compact_ratio),
         "max_per_last_user_prompt": int(max_per_last_user_prompt),
+        "pool_profile": str(pool_profile),
         "ordered_subtype_counts": [[str(k), int(v)] for k, v in subtype_counts.items()],
         "quotas_order_sha256": compute_quotas_order_fingerprint(
             seed=seed,
             compact_ratio=compact_ratio,
             max_per_last_user_prompt=max_per_last_user_prompt,
             subtype_counts=subtype_counts,
+            pool_profile=pool_profile,
         ),
         "smoke_index_records": smoke_index.record_count,
         "smoke_index_sha256": compute_smoke_index_fingerprint(smoke_index),
@@ -164,6 +168,7 @@ def regate_jsonl(
     max_per_last_user_prompt: int = 2,
     manifest_path: Path | None = None,
     excluded_scenario_ids: Sequence[str] | dict[str, str] = (),
+    pool_profile: str = "default",
 ) -> dict[str, Any]:
     """Re-gate a saved trajectory JSONL file offline on CPU (fail-closed against manifest)."""
     input_path = Path(input_path)
@@ -187,6 +192,7 @@ def regate_jsonl(
             max_per_last_user_prompt = int(
                 manifest.get("max_per_last_user_prompt", max_per_last_user_prompt)
             )
+            pool_profile = str(manifest.get("pool_profile", pool_profile))
         raw_excl = manifest.get("excluded_scenario_ids") or {}
         if isinstance(raw_excl, dict):
             manifest_excl.update({str(k): str(v) for k, v in raw_excl.items()})
@@ -215,6 +221,7 @@ def regate_jsonl(
             subtypes=subtypes,
             per_subtype=per_subtype,
             count=count,
+            pool_profile=pool_profile,
         )
         if exp_q_hash and got_q_hash != exp_q_hash:
             raise ValueError(
@@ -254,6 +261,7 @@ def regate_jsonl(
             leakage_guard=guard,
             max_per_last_user_prompt=max_per_last_user_prompt,
             attach_runtime_context=True,
+            pool_profile=pool_profile,
         )
         bp_by_id = {bp.scenario_id: bp for bp in bps}
 
@@ -445,6 +453,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-leakage-guard", action="store_true")
     p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     p.add_argument("--max-per-last-user-prompt", type=int, default=2)
+    p.add_argument("--pool-profile", choices=("default", "stage_b3"), default="default")
     return p
 
 
@@ -477,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_leakage_guard=not args.no_leakage_guard,
         max_tokens=args.max_tokens,
         max_per_last_user_prompt=args.max_per_last_user_prompt,
+        pool_profile=args.pool_profile,
     )
     print(json.dumps(report, ensure_ascii=False))
     return 0

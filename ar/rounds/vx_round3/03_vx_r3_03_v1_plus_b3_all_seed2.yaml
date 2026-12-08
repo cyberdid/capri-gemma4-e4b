@@ -1,0 +1,24 @@
+schema_version: 1
+recipe_id: "vx_r3_03_v1_plus_b3_all_seed2"
+replica_of: "vx_r3_02_v1_plus_b3_all"
+description: "vx_round3 variant 03: seed2 noise-floor replica of vx_r3_02_v1_plus_b3_all (Stage B v1 + all Stage B3 rows, seed=1337)."
+hypothesis: "Confirms Stage B3 full-pool improvements exceed run-to-run seed variance."
+lora:
+  r: 32
+  alpha: 64
+  dropout: 0.0
+  target_modules: "all_linear"
+optimization:
+  lr: 0.0002
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  seed: 1337
+data:
+  max_seq_len: 6144
+  multiturn_weight: 1.0
+  subtype_weights: {}
+  base_dataset: "stage_b_v1"
+  train_mode: "full_mix"
+  extra_pools: {}
+  stage_b3_pool: "all"

@@ -117,13 +117,14 @@ DEFAULT_TRAIN_SEED = 42
 ALLOWED_BASE_DATASETS: frozenset[str] = frozenset({"stage_b_v1", "stage_b_v2"})
 ALLOWED_TRAIN_MODES: frozenset[str] = frozenset({"subset_512", "full_mix"})
 ALLOWED_EXTRA_POOLS: frozenset[str] = frozenset({"nemotron_tc", "when2call", "nl2sh_alfa", "human_replay_v2"})
+ALLOWED_STAGE_B3_POOLS: frozenset[str] = frozenset({"all", "tools_memory", "multisession_security"})
 FOREIGN_TOOL_POOLS: frozenset[str] = frozenset({"nemotron_tc", "when2call"})
 BASE_DATASET_TRAIN_COUNTS: dict[str, int] = {"stage_b_v1": 1715, "stage_b_v2": 1945}
 MAX_FOREIGN_TOOL_SHARE = 0.10
 _ALLOWED_LORA_KEYS = frozenset({"r", "alpha", "dropout", "target_modules"})
 _ALLOWED_OPT_KEYS = frozenset({"lr", "warmup_ratio", "lr_scheduler_type", "weight_decay", "seed"})
 _ALLOWED_DATA_KEYS = frozenset(
-    {"max_seq_len", "multiturn_weight", "subtype_weights", "base_dataset", "train_mode", "extra_pools"}
+    {"max_seq_len", "multiturn_weight", "subtype_weights", "base_dataset", "train_mode", "extra_pools", "stage_b3_pool"}
 )
 
 
@@ -160,6 +161,7 @@ class DataRecipe:
     base_dataset: str = "stage_b_v1"
     train_mode: str = "subset_512"
     extra_pools: dict[str, int] = field(default_factory=dict)
+    stage_b3_pool: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,8 @@ class AutoresearchRecipe:
             data_dict["train_mode"] = self.data.train_mode
         if self.data.extra_pools:
             data_dict["extra_pools"] = {k: int(v) for k, v in sorted(self.data.extra_pools.items())}
+        if self.data.stage_b3_pool is not None:
+            data_dict["stage_b3_pool"] = self.data.stage_b3_pool
         return {
             "schema_version": self.schema_version,
             "lora": {
@@ -402,6 +406,17 @@ def validate_recipe_dict(
                 f"exceeds 10% cap ({MAX_FOREIGN_TOOL_SHARE:.2f})"
             )
 
+    raw_b3_pool = data_raw.get("stage_b3_pool", None)
+    stage_b3_pool: str | None = None
+    if raw_b3_pool is not None:
+        stage_b3_pool = _require_str(raw_b3_pool, "data.stage_b3_pool", max_len=64)
+        if stage_b3_pool not in ALLOWED_STAGE_B3_POOLS:
+            raise RecipeValidationError(
+                f"data.stage_b3_pool: {stage_b3_pool!r} not in allowed {sorted(ALLOWED_STAGE_B3_POOLS)}"
+            )
+        if train_mode != "full_mix":
+            raise RecipeValidationError("data.stage_b3_pool requires data.train_mode='full_mix'")
+
     lora_obj = LoRARecipe(
         r=lora_r,
         alpha=lora_alpha,
@@ -422,6 +437,7 @@ def validate_recipe_dict(
         base_dataset=base_dataset,
         train_mode=train_mode,
         extra_pools=clean_extra_pools,
+        stage_b3_pool=stage_b3_pool,
     )
 
     provisional = AutoresearchRecipe(

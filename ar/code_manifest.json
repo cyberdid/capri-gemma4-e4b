@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "e66779d453d2f550918d75095a20284c300eab87",
+  "git_commit": "22bf803e7ab6f40c637e68d797fd7c141da709aa",
   "hf_model_id": "google/gemma-4-E4B-it",
   "hf_model_revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
   "tokenizer_sha256": {
@@ -10,19 +10,19 @@
   },
   "files": {
     "ar/__init__.py": "eb00b1b15715780090bbd85e95372658c06a913e568075ffa159458beefedb35",
-    "ar/recipe_schema.py": "bb4ccb49b0c092f56701aeb4ac30888041ccf75c36401bb861544a97c737ad35",
+    "ar/recipe_schema.py": "c48d5f003ff08ca29e52084c513b8f4690fad65fd98466b60008553ea43fb15f",
     "ar/splits.py": "59cc86d217e29526ff4c614d69ff4c280790e5142562b783035b965d187ed0ac",
     "ar/splits_manifest.json": "b29872c8d4a06582392b57fda755a4008ffc1f08bf5f9ac27c0f18392186d8df",
     "ar/splits_manifest_v2.json": "928684cfa0b3761b04dc1fb94671d921d5642a1ac0f0e3947f22888b586aab14",
     "ar/score.py": "d31d103c0ce5f7cfc313dda5e71d83a22266b543bae871bfa03a3012fabc6ddd",
-    "ar/run_trial.py": "497dcc4603c021b118063d5bc5308aee8c0ad644b94468ddc6fc7be4b4a04039",
+    "ar/run_trial.py": "b4e92f4d1610c88a547d9d917893b81f0d76b7cf194e91b8d5cc74dd3f588aa8",
     "ar/colab_queue_driver.py": "ef82930a80e1ba20a0deb683288624a278c2df51fcd5d067abbb5be4ae5368e0",
     "ar/run_autoresearch.sh": "b0dc9e6140d1df713ba2b637affdf5bd54248366202d5da7a5b4246c94860cc7",
     "ar/build_code_manifest.py": "d802202b20d98c24671563c8e895c8d862da2d45b7d494c87bbf84f490473e6d",
     "scripts/run_stage_C.sh": "682099553c5001afec98b6e785edb9f136e9869f453b8e04fbd2e1bc5840a209",
     "scripts/run_vertex.sh": "6aff4a9293b8fc701b10dddb080e257fba5286da23edf1048a6c74d5e29d2316",
-    "vertex/entrypoint.py": "33007c1e44fb251e24ebfe82e11c3597bc2232462aeb135e9fc85bc46415cbdf",
-    "vertex/launcher.py": "e11a0c458d6698cf94ef9ff2efb49947bf7fb8a0a865d96150526dc71932031c",
+    "vertex/entrypoint.py": "51a6c4fb8bd150133958d44202e828f8f8e54cec4f08bc7b0f61cca25bdd8da2",
+    "vertex/launcher.py": "1ddafed44839a2b8b17d8a27e82c31587dcbb7308c2ff2c0b46662c2ac691531",
     "train/train_sft_qlora.py": "9622021d2b09af01d1516ab1cdfc2f87af607d94b5f45522e00a6477f36c078e",
     "train/stage_c_driver.py": "67a96b5a8a2c651df6ec73d7eb642defbd1453d0ef60f659bf3e082f32dc6909",
     "src/capri_ft/contracts.py": "875a5025e032f2b7559962a7fd6a9e7c0a909a6a96526c790591e3cff0b11e4c",
@@ -39,5 +39,5 @@
     "manifests/stage_B_v2_manifest.json": "ca16ce8372b85ef9bf7fbfb37f8e9f662b58a294fbf1c49eef10ada9301ac268",
     "manifests/open_pools_r2_manifest.json": "c225d2e949673b315e3588f12219aeddb52f04ec26db648dc20899ce6a848778"
   },
-  "generated_utc": "2026-12-07T13:56:05Z"
+  "generated_utc": "2026-12-08T08:39:33Z"
 }

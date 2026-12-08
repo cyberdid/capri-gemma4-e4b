@@ -490,6 +490,8 @@ def _ingest_source(
     max_per_last_user_prompt: int,
     rejection_counts: Counter[str],
     leakage_records: list[dict[str, Any]],
+    forbidden_reply_skeleton_hashes: set[str] | None = None,
+    forbidden_last_user_hashes: set[str] | None = None,
 ) -> tuple[int, list[_PreparedRecord]]:
     """Read, deduplicate, leakage-check, validate, and skeleton-cap one JSONL source file."""
     input_count = 0
@@ -549,6 +551,9 @@ def _ingest_source(
             # 4. Fail-closed per-subtype last-user-prompt cap & assistant-reply skeleton deduplication (strictly before split).
             subtype_or_category = extract_subtype_or_category(record, origin=origin)
             last_u_hash = compute_last_user_prompt_hash(record)
+            if forbidden_last_user_hashes is not None and last_u_hash in forbidden_last_user_hashes:
+                rejection_counts["duplicate_base_last_user_prompt"] += 1
+                continue
             last_u_key = (origin, subtype_or_category, last_u_hash)
             if (
                 max_per_last_user_prompt > 0
@@ -559,6 +564,9 @@ def _ingest_source(
 
             skeleton = assistant_reply_skeleton(record)
             skeleton_hash = _compute_reply_skeleton_hash(skeleton)
+            if forbidden_reply_skeleton_hashes is not None and skeleton_hash in forbidden_reply_skeleton_hashes:
+                rejection_counts["duplicate_base_reply_skeleton"] += 1
+                continue
             skeleton_key = (origin, subtype_or_category, skeleton_hash)
             if (
                 max_per_reply_skeleton > 0
@@ -600,6 +608,7 @@ def mix_datasets(
     out_dir: Path,
     *,
     open_path: Path | None = None,
+    extra_capri_train_path: Path | None = None,
     max_open_ratio: float = 0.5,
     open_cap: int | None = None,
     val_ratio: float = 0.05,
@@ -646,6 +655,14 @@ def mix_datasets(
         open_path = Path(open_path)
         if not open_path.is_file():
             raise FileNotFoundError(f"Open SFT dataset not found: {open_path}")
+    if extra_capri_train_path is not None:
+        extra_capri_train_path = Path(extra_capri_train_path)
+        if not extra_capri_train_path.is_file():
+            raise FileNotFoundError(f"Extra Capri train SFT dataset not found: {extra_capri_train_path}")
+        if not open_train_only:
+            raise ValueError(
+                "extra_capri_train_path requires open_train_only=True so val.jsonl stays byte-identical to base split"
+            )
     if not 0.0 <= max_open_ratio < 1.0:
         raise ValueError(f"max_open_ratio must be in [0.0, 1.0), got {max_open_ratio}")
     if open_cap is not None and open_cap < 0:
@@ -676,6 +693,7 @@ def mix_datasets(
     reply_skeleton_counts: Counter[tuple[str, str, str]] = Counter()
     last_user_prompt_counts: Counter[tuple[str, str, str]] = Counter()
     capri_rejections: Counter[str] = Counter()
+    extra_capri_rejections: Counter[str] = Counter()
     open_rejections: Counter[str] = Counter()
     leakage_records: list[dict[str, Any]] = []
 
@@ -696,6 +714,31 @@ def mix_datasets(
         rejection_counts=capri_rejections,
         leakage_records=leakage_records,
     )
+
+    # 1b. Ingest optional Stage B3 / extra Capri train-only records (strict B-12 tools, zero v1 skeleton/last-user overlap).
+    extra_capri_input = 0
+    extra_capri_kept: list[_PreparedRecord] = []
+    if extra_capri_train_path is not None:
+        base_v1_skeleton_hashes = {item.reply_skeleton_hash for item in capri_kept}
+        base_v1_last_user_hashes = {compute_last_user_prompt_hash(item.record) for item in capri_kept}
+        extra_capri_input, extra_capri_kept = _ingest_source(
+            extra_capri_train_path,
+            origin="capri",
+            strict_b12_tools=True,
+            allow_terminal_tool_call=False,
+            max_tokens=max_tokens,
+            tokenizer_dir=tokenizer_dir,
+            guard=guard,
+            seen_user_hashes=seen_user_hashes,
+            reply_skeleton_counts=reply_skeleton_counts,
+            max_per_reply_skeleton=max_per_reply_skeleton,
+            last_user_prompt_counts=last_user_prompt_counts,
+            max_per_last_user_prompt=max_per_last_user_prompt,
+            rejection_counts=extra_capri_rejections,
+            leakage_records=leakage_records,
+            forbidden_reply_skeleton_hashes=base_v1_skeleton_hashes,
+            forbidden_last_user_hashes=base_v1_last_user_hashes,
+        )
 
     # 2. Ingest optional open records (relaxed tool schemas, terminal tool calls allowed).
     open_input = 0
@@ -757,10 +800,11 @@ def mix_datasets(
             val_ratio=val_ratio,
             rng=rng,
         )
-        # 4b. Apply open ratio & cap relative to Capri train rows using an independent RNG.
-        if capri_train_items and max_open_ratio > 0.0:
+        # 4b. Apply open ratio & cap relative to Capri train rows (base + extra) using an independent RNG.
+        all_capri_train_items = [*capri_train_items, *extra_capri_kept]
+        if all_capri_train_items and max_open_ratio > 0.0:
             max_open_by_ratio = int(
-                len(capri_train_items) * max_open_ratio / (1.0 - max_open_ratio)
+                len(all_capri_train_items) * max_open_ratio / (1.0 - max_open_ratio)
             )
         else:
             max_open_by_ratio = 0
@@ -771,10 +815,10 @@ def mix_datasets(
         open_kept = _stratified_downsample(open_eligible, open_limit, open_rng)
         open_downsampled = len(open_eligible) - len(open_kept)
 
-        train_items = [*capri_train_items, *open_kept]
+        train_items = [*all_capri_train_items, *open_kept]
         open_rng.shuffle(train_items)
         train_group_count = len({item.group_key for item in train_items})
-        combined = [*capri_kept, *open_kept]
+        combined = [*capri_kept, *extra_capri_kept, *open_kept]
     else:
         # 3b. Apply mixing ratio / open cap before joint stratified grouped split.
         if capri_kept and max_open_ratio > 0.0:
@@ -809,7 +853,7 @@ def mix_datasets(
     _write_jsonl(val_path, val_items)
 
     token_counts = [item.token_count for item in combined if item.token_count is not None]
-    total_rejections = capri_rejections + open_rejections
+    total_rejections = capri_rejections + extra_capri_rejections + open_rejections
     total_kept = len(combined)
 
     unique_reply_skeletons = len({item.reply_skeleton_hash for item in combined})
@@ -846,6 +890,7 @@ def mix_datasets(
     report: dict[str, Any] = {
         "config": {
             "capri_path": str(capri_path),
+            "extra_capri_train_path": str(extra_capri_train_path) if extra_capri_train_path is not None else None,
             "open_path": str(open_path) if open_path is not None else None,
             "out_dir": str(out_dir),
             "max_open_ratio": max_open_ratio,
@@ -868,6 +913,9 @@ def mix_datasets(
                 v["surviving_rows"] for v in excluded_subtypes.values()
             ),
             "capri_rejected": sum(capri_rejections.values()),
+            "extra_capri_train_input": extra_capri_input,
+            "extra_capri_train_kept": len(extra_capri_kept),
+            "extra_capri_train_rejected": sum(extra_capri_rejections.values()),
             "open_input": open_input,
             "open_eligible": len(open_eligible),
             "open_kept": len(open_kept),
@@ -889,6 +937,7 @@ def mix_datasets(
         "excluded_subtypes": excluded_subtypes,
         "rejection_reasons": {
             "capri": dict(sorted(capri_rejections.items())),
+            "extra_capri_train": dict(sorted(extra_capri_rejections.items())),
             "open": dict(sorted(open_rejections.items())),
             "total": dict(sorted(total_rejections.items())),
         },
@@ -954,6 +1003,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         required=True,
         help="Path to Capri synthetic SFT JSONL file",
+    )
+    parser.add_argument(
+        "--extra-capri-train",
+        dest="extra_capri_train_path",
+        type=Path,
+        default=None,
+        help="Optional extra Capri JSONL (e.g. Stage B3) placed strictly in train.jsonl (requires --open-train-only).",
     )
     parser.add_argument(
         "--open",
@@ -1051,6 +1107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             capri_path=args.capri,
             out_dir=args.out_dir,
             open_path=args.open_path,
+            extra_capri_train_path=args.extra_capri_train_path,
             max_open_ratio=args.max_open_ratio,
             open_cap=args.open_cap,
             val_ratio=args.val_ratio,

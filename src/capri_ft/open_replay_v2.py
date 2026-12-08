@@ -265,6 +265,9 @@ def map_aya_uk_replay_record(
     lang_alt = record.get("lang")
     if lang_alt is not None and str(lang_alt).strip().lower() not in {"ukr", "uk"}:
         return None
+    ann_type = str(record.get("annotation_type") or "").strip().lower()
+    if "re-annotation" in ann_type:
+        return None
 
     user_raw = record.get("inputs") or record.get("prompt") or record.get("user")
     asst_raw = record.get("targets") or record.get("response") or record.get("assistant")
@@ -330,6 +333,9 @@ def extract_oasst2_en_dialogues(
         if str(row.get("lang") or "").strip().lower() != "en":
             continue
         if row.get("deleted") is True or row.get("review_result") is False:
+            continue
+        raw_syn = row.get("synthetic")
+        if raw_syn is True or (isinstance(raw_syn, str) and raw_syn.strip().lower() == "true"):
             continue
         msg_id = row.get("message_id")
         text = row.get("text")
@@ -415,6 +421,9 @@ def map_oasst2_en_replay_record(
     if not isinstance(record, dict):
         return None
     if record.get("lang") is not None and str(record["lang"]).strip().lower() != "en":
+        return None
+    raw_syn = record.get("synthetic")
+    if raw_syn is True or (isinstance(raw_syn, str) and raw_syn.strip().lower() == "true"):
         return None
 
     turns: list[tuple[str, str]] = []

@@ -1180,6 +1180,194 @@ def build_sft_job_spec(
     }
 
 
+def build_stage_b3_synth_job_spec(
+    *,
+    project: str,
+    region: str,
+    image_uri: str,
+    gcs_root: str,
+    shard_id: str,
+    stage_b3_gcs: str = "",
+    service_account: str = "",
+    attempt_num: int = 1,
+    teacher_model: str = "gemma4:26b",
+    temperature: float = 0.7,
+    reasoning_effort: str = "none",
+    concurrency: int = 4,
+    max_scenario_attempts: int = 3,
+    pool_profile: str = "stage_b3",
+    synth_seed: int = 0,
+    shard_deadline_sec: float = 5400.0,
+    spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
+    allow_lower_spot_rate: bool = False,
+    data_gcs_root: str = "",
+    boot_disk_gb: int = 150,
+) -> dict[str, Any]:
+    """Build one Vertex AI Spot A100 CustomJob spec for a Stage B3 Ollama/gemma4:26b synthesis shard."""
+    from capri_ft.stage_b3 import STAGE_B3_SHARDS
+
+    assert_approved_project(project)
+    sa = validate_worker_service_account(service_account)
+    validate_capri_gcs_uri(gcs_root)
+    b3_gcs = (stage_b3_gcs or f"{gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
+    validate_capri_gcs_uri(b3_gcs)
+    if data_gcs_root:
+        validate_capri_gcs_uri(data_gcs_root)
+    if shard_id not in STAGE_B3_SHARDS:
+        raise ValueError(f"Unknown Stage B3 shard {shard_id!r}; expected one of {sorted(STAGE_B3_SHARDS)}")
+    _validate_positive_float("shard_deadline_sec", shard_deadline_sec)
+    rate = validate_spot_rate(spot_usd_per_hour, allow_lower_spot_rate=allow_lower_spot_rate)
+
+    request_id = f"req-{uuid.uuid4().hex[:16]}"
+    shard_slug = sanitize_label_value(shard_id)
+    display_name = sanitize_capri_display_name(f"capri-b3-synth-{shard_slug}-a{int(attempt_num)}")
+    labels = {
+        "project": "capri",
+        "mode": "stage-b3-synth",
+        "capri_shard": shard_slug,
+        "gpu": "a100-spot",
+        "capri_attempt": str(int(attempt_num)),
+        "capri_request_id": request_id,
+    }
+
+    container_args: list[str] = [
+        "--mode",
+        "synth",
+        "--gcs-root",
+        gcs_root.rstrip("/"),
+        "--stage-b3-gcs",
+        b3_gcs,
+        "--synth-shard",
+        shard_id,
+        "--teacher-model",
+        str(teacher_model),
+        "--temperature",
+        str(temperature),
+        "--reasoning-effort",
+        str(reasoning_effort),
+        "--concurrency",
+        str(int(concurrency)),
+        "--max-scenario-attempts",
+        str(int(max_scenario_attempts)),
+        "--pool-profile",
+        str(pool_profile),
+        "--shard-deadline-sec",
+        str(int(shard_deadline_sec)),
+        "--vertex-region",
+        region,
+        "--vertex-job-id",
+        display_name,
+    ]
+    if synth_seed:
+        container_args.extend(["--synth-seed", str(int(synth_seed))])
+    if data_gcs_root:
+        container_args.extend(["--data-gcs-root", data_gcs_root.rstrip("/")])
+
+    m_dig = _IMAGE_DIGEST_RE.search(str(image_uri or "").strip())
+    dig_val = f"sha256:{m_dig.group(1)}" if m_dig else ""
+    env_vars: list[dict[str, Any]] = [
+        {"name": "CAPRI_GCS_ROOT", "value": gcs_root.rstrip("/")},
+        {"name": "CAPRI_VERTEX_REGION", "value": region},
+        {"name": "CAPRI_IMAGE_URI", "value": str(image_uri).strip()},
+        {"name": "CAPRI_IMAGE_DIGEST", "value": dig_val},
+    ]
+
+    sched_timeout_sec = int(math.ceil(float(shard_deadline_sec) + 300.0))
+    max_cost = _worst_case_cost_usd(sched_timeout_sec, rate)
+    job_spec_body: dict[str, Any] = {
+        "workerPoolSpecs": [
+            {
+                "machineSpec": {
+                    "machineType": DEFAULT_MACHINE_TYPE,
+                    "acceleratorType": DEFAULT_ACCELERATOR_TYPE,
+                    "acceleratorCount": 1,
+                },
+                "replicaCount": 1,
+                "diskSpec": {
+                    "bootDiskType": "pd-ssd",
+                    "bootDiskSizeGb": max(150, int(boot_disk_gb)),
+                },
+                "containerSpec": {
+                    "imageUri": image_uri,
+                    "args": container_args,
+                    "env": env_vars,
+                },
+            }
+        ],
+        "scheduling": {
+            "timeout": f"{sched_timeout_sec}s",
+            "strategy": "SPOT",
+        },
+    }
+    if sa:
+        job_spec_body["serviceAccount"] = sa
+    return {
+        "project": project,
+        "region": region,
+        "displayName": display_name,
+        "request_id": request_id,
+        "mode": "stage-b3-synth",
+        "round_id": "stage_b3_synth",
+        "shard_id": shard_id,
+        "service_account": sa,
+        "attempt_num": int(attempt_num),
+        "labels": labels,
+        "sched_timeout_sec": sched_timeout_sec,
+        "estimated_max_cost_usd": round(max_cost, 4),
+        "jobSpec": job_spec_body,
+    }
+
+
+def build_stage_b3_synth_round_specs(
+    *,
+    project: str,
+    regions: Sequence[str],
+    image_uri: str,
+    gcs_root: str,
+    stage_b3_gcs: str = "",
+    shards: Sequence[str] | None = None,
+    service_account: str = "",
+    teacher_model: str = "gemma4:26b",
+    temperature: float = 0.7,
+    reasoning_effort: str = "none",
+    concurrency: int = 4,
+    max_scenario_attempts: int = 3,
+    pool_profile: str = "stage_b3",
+    shard_deadline_sec: float = 5400.0,
+    spot_usd_per_hour: float = DEFAULT_SPOT_A100_USD_PER_HOUR,
+    allow_lower_spot_rate: bool = False,
+    data_gcs_root: str = "",
+) -> list[dict[str, Any]]:
+    """Build parallel Spot A100 CustomJob specs for all selected Stage B3 synthesis shards."""
+    from capri_ft.stage_b3 import STAGE_B3_SHARDS
+
+    region_list = _validate_regions(regions)
+    shard_ids = list(shards) if shards else list(STAGE_B3_SHARDS.keys())
+    return [
+        build_stage_b3_synth_job_spec(
+            project=project,
+            region=region_list[idx % len(region_list)],
+            image_uri=image_uri,
+            gcs_root=gcs_root,
+            shard_id=sid,
+            stage_b3_gcs=stage_b3_gcs,
+            service_account=service_account,
+            attempt_num=1,
+            teacher_model=teacher_model,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            concurrency=concurrency,
+            max_scenario_attempts=max_scenario_attempts,
+            pool_profile=pool_profile,
+            shard_deadline_sec=shard_deadline_sec,
+            spot_usd_per_hour=spot_usd_per_hour,
+            allow_lower_spot_rate=allow_lower_spot_rate,
+            data_gcs_root=data_gcs_root,
+        )
+        for idx, sid in enumerate(shard_ids)
+    ]
+
+
 def build_smoke_job_spec(
     *,
     project: str,
@@ -3213,7 +3401,7 @@ def _collect_ar_recipe_specs(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Capri Vertex AI Spot A100 Custom Jobs launcher.")
-    p.add_argument("--mode", default="", choices=("", "ar-round", "sft", "smoke", "cleanup", "watchdog"))
+    p.add_argument("--mode", default="", choices=("", "ar-round", "sft", "smoke", "stage-b3-synth", "cleanup", "watchdog"))
     p.add_argument("--cleanup", action="store_true", help="Cancel all unfinished launcher-created Capri jobs.")
     p.add_argument("--watchdog", action="store_true", help="Run independent watchdog over stuck PENDING, runtime-hung, and orphaned Capri jobs.")
     p.add_argument("--project", default=DEFAULT_GCP_PROJECT)
@@ -3253,6 +3441,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--baseline-recipe-id", default="")
     p.add_argument("--baseline-replica-recipe-id", default="")
     p.add_argument("--noise-replica-pairs", default="")
+    p.add_argument(
+        "--min-comparable-results",
+        type=int,
+        default=LOCKED_AR_MIN_COMPARABLE_RESULTS,
+        help=f"Minimum comparable OK/DISQUALIFIED results required for round DONE (default {LOCKED_AR_MIN_COMPARABLE_RESULTS}).",
+    )
+    # Stage B3 Synth args
+    p.add_argument("--stage-b3-gcs", default="")
+    p.add_argument("--synth-shards", default="", help="Optional comma-separated Stage B3 shard IDs (default: all 4).")
+    p.add_argument("--teacher-model", default="gemma4:26b")
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--shard-deadline-sec", type=float, default=5400.0)
+    p.add_argument("--pool-profile", choices=("default", "stage_b3"), default="stage_b3")
     # SFT / Smoke args
     p.add_argument("--config", default="")
     p.add_argument("--sft-deadline-sec", type=float, default=21600.0)
@@ -3264,10 +3465,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.mode = "watchdog"
     if not args.mode:
         p.error("--mode is required unless --cleanup or --watchdog is set")
-    if args.mode in ("ar-round", "sft", "smoke"):
+    if args.mode in ("ar-round", "sft", "smoke", "stage-b3-synth"):
         if not args.image_uri:
             p.error("--image-uri is required for --mode " + args.mode)
         args.service_account = validate_worker_service_account(args.service_account)
+    if args.min_comparable_results < 1:
+        p.error("--min-comparable-results must be >= 1")
     return args
 
 
@@ -3407,6 +3610,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             poll_interval_sec=args.poll_interval_sec,
             max_preemptions=args.max_preemptions,
             max_parallel=args.max_parallel,
+            min_comparable_results=args.min_comparable_results,
             data_gcs_root=args.data_gcs_root,
             private_gcs_prefix=args.private_gcs_prefix,
             baseline_recipe_id=args.baseline_recipe_id,
@@ -3417,6 +3621,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(summary, indent=2))
         return 0 if summary["status"] == "DONE" else 1
+
+    if args.mode == "stage-b3-synth":
+        eff_image_uri = args.image_uri if args.dry_run else resolve_image_digest(args.image_uri)[0]
+        shard_list = [s.strip() for s in str(args.synth_shards or "").split(",") if s.strip()] or None
+        jobs = build_stage_b3_synth_round_specs(
+            project=args.project,
+            regions=regions,
+            image_uri=eff_image_uri,
+            gcs_root=args.gcs_root,
+            stage_b3_gcs=args.stage_b3_gcs,
+            shards=shard_list,
+            service_account=args.service_account,
+            teacher_model=args.teacher_model,
+            temperature=args.temperature,
+            pool_profile=args.pool_profile,
+            shard_deadline_sec=args.shard_deadline_sec,
+            spot_usd_per_hour=rate,
+            allow_lower_spot_rate=args.allow_lower_spot_rate,
+            data_gcs_root=args.data_gcs_root,
+        )
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "mode": "stage-b3-synth",
+                        "project": args.project,
+                        "service_account": args.service_account or "(project-default)",
+                        "regions": regions,
+                        "spot_usd_per_hour": rate,
+                        "estimated_max_total_usd": round(sum(j["estimated_max_cost_usd"] for j in jobs), 4),
+                        "jobs": jobs,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        # Live parallel shard submission with preemption retry + resume
+        verify_smoke_passed_for_image(image_uri=eff_image_uri, gcs_root=args.gcs_root)
+        b3_gcs = (args.stage_b3_gcs or f"{args.gcs_root.rstrip('/')}/data/stage_B3").rstrip("/")
+        handles: dict[str, VertexJobHandle] = {}
+        for j in jobs:
+            h = gcloud_create_custom_job(j, registry=reg)
+            handles[j["shard_id"]] = h
+        results: dict[str, Any] = {}
+        while handles:
+            for sid, h in list(handles.items()):
+                desc = gcloud_describe_custom_job(h, project=args.project, registry=reg)
+                st = str(desc.get("state") or "")
+                if st in _TERMINAL_STATES:
+                    sh_st = gcloud_read_json_uri(f"{b3_gcs}/shards/{sid}/shard_status.json")
+                    results[sid] = {"vertex_state": st, "shard_status": sh_st}
+                    handles.pop(sid, None)
+            if handles:
+                time.sleep(max(5.0, float(args.poll_interval_sec)))
+        all_ok = all((r.get("shard_status") or {}).get("status") == "OK" for r in results.values())
+        print(json.dumps({"status": "DONE" if all_ok else "INCOMPLETE", "shards": results}, indent=2))
+        return 0 if all_ok else 1
 
     if args.mode == "smoke":
         eff_deadline = min(float(args.smoke_deadline_sec), DEFAULT_SMOKE_DEADLINE_SEC)
